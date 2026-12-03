@@ -24,7 +24,8 @@ header{border-bottom:1px solid var(--card-border)}
 header>div{width:min(100% - 32px,1320px);min-height:72px;margin:auto;display:flex;align-items:center;justify-content:space-between;gap:12px}
 .brand{font-size:1rem;font-weight:700;letter-spacing:.13em;text-transform:uppercase}
 a{color:inherit}
-.site-link{display:inline-flex;align-items:center;min-height:44px;padding:8px 15px;border:1px solid var(--card-border);border-radius:999px;color:var(--muted-strong);font-size:.76rem;font-weight:700;letter-spacing:.08em;text-decoration:none;text-transform:uppercase}
+.actions{display:flex;align-items:center;gap:8px}
+.site-link{font-family:inherit;cursor:pointer;background:transparent;display:inline-flex;align-items:center;min-height:44px;padding:8px 15px;border:1px solid var(--card-border);border-radius:999px;color:var(--muted-strong);font-size:.76rem;font-weight:700;letter-spacing:.08em;text-decoration:none;text-transform:uppercase}
 .site-link:hover,select:hover{border-color:var(--foreground);color:var(--foreground)}
 :focus-visible{outline:2px solid var(--foreground);outline-offset:3px}
 .heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:8px 20px}
@@ -53,6 +54,8 @@ ul{padding:0;margin:0;list-style:none}
 [hidden]{display:none!important}
 @media(max-width:720px){
   .layout{grid-template-columns:1fr}
+  .site-link{padding-inline:8px;font-size:.67rem}
+  header>div{flex-wrap:wrap;padding-block:6px}
   main{padding-block:26px}
   .stats{gap:7px}
   .stats .card{padding:12px 8px}
@@ -62,7 +65,7 @@ ul{padding:0;margin:0;list-style:none}
 </style>
 </head>
 <body>
-<header><div><span class="brand">Tarkov Stats</span><a class="site-link" href="https://tarkovstats.ru/" rel="noreferrer">На сайт ↗</a></div></header>
+<header><div><span class="brand">Tarkov Stats</span><div class="actions"><button type="button" class="site-link" id="stop">Закрыть приложение</button><a class="site-link" href="https://tarkovstats.ru/" rel="noreferrer">На сайт ↗</a></div></div></header>
 <main>
 <div class="heading">
   <h1>Мои рейды</h1>
@@ -90,7 +93,7 @@ const clock = new Intl.DateTimeFormat('ru', {hour:'2-digit', minute:'2-digit'});
 const duration = minutes => minutes >= 60 ? Math.floor(minutes / 60) + ' ч ' + minutes % 60 + ' мин' : minutes + ' мин';
 const status = {ready:'', loading:'Читаем папку Logs…', path:'Папка Logs не найдена. Укажите её при запуске с параметром --logs.', error:'Не удалось прочитать все логи. Сохранённый журнал доступен.'};
 const sync = {off:'Локальный журнал', waiting:'Синхронизация ожидает', ok:'Синхронизация включена', auth:'Требуется действующий токен сайта', unavailable:'Сайт пока не принимает журнал', error:'Ошибка синхронизации, записи сохранены'};
-let data;
+let data, stopped = false;
 function node(tag, value, className) {
   const item = document.createElement(tag);
   item.textContent = value;
@@ -131,10 +134,12 @@ function render() {
   }));
 }
 async function refresh() {
+  if (stopped) return;
   try {
     const response = await fetch('/journal', {cache:'no-store'});
     if (!response.ok) throw new Error();
     data = await response.json();
+    if (stopped) return;
     const select = el('map'), selection = select.value;
     const maps = Array.from(new Set(data.raids.map(raid => raid.map))).sort((a,b) => (names[a] || a).localeCompare(names[b] || b, 'ru'));
     if (JSON.stringify(maps) !== select.dataset.maps) {
@@ -144,13 +149,26 @@ async function refresh() {
     }
     render();
   } catch {
-    el('status').textContent = 'Приложение недоступно. Запустите его снова.';
+    if (!stopped) el('status').textContent = 'Приложение недоступно. Запустите его снова.';
   } finally {
     setTimeout(refresh, 12000);
   }
 }
 el('period').addEventListener('change', render);
 el('map').addEventListener('change', render);
+el('stop').addEventListener('click', async () => {
+  const button = el('stop');
+  button.disabled = true;
+  try {
+    const response = await fetch('/stop', {method:'POST', headers:{'X-TarkovStats-Action':'stop'}});
+    if (response.status !== 204) throw new Error();
+    stopped = true;
+    el('status').textContent = 'Приложение закрыто.';
+  } catch {
+    el('status').textContent = 'Не удалось закрыть приложение.';
+    button.disabled = false;
+  }
+});
 refresh();
 </script>
 </body>

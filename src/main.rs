@@ -1,4 +1,8 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod logs;
+#[cfg(windows)]
+mod windows;
 
 use std::{
     env, fs,
@@ -7,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -15,13 +19,14 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
 const PORT: u16 = 47685;
+const URL: &str = "http://127.0.0.1:47685";
 const SYNC_URL: &str = "https://tarkovstats.ru/api/raids/import";
 const TOKEN_ENV: &str = "TARKOV_STATS_APP_TOKEN";
 
@@ -265,6 +270,10 @@ fn demo() -> Vec<logs::Raid> {
 async fn main() {
     if let Err(error) = run().await {
         eprintln!("Tarkov Stats: {error}");
+        #[cfg(all(windows, not(debug_assertions)))]
+        if !env::args_os().any(|arg| arg == "--no-browser" || arg == "--watch-game") {
+            windows::show_error(error);
+        }
         std::process::exit(1);
     }
 }
@@ -272,23 +281,45 @@ async fn main() {
 async fn run() -> Result<(), &'static str> {
     let mut demo_mode = false;
     let mut browser = true;
+    let mut watch_game = false;
     let mut folder = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--demo") => demo_mode = true,
             Some("--no-browser") => browser = false,
+            Some("--watch-game") => {
+                watch_game = true;
+                browser = false;
+            }
             Some("--logs") => {
                 folder = Some(PathBuf::from(
                     args.next().ok_or("Укажите папку после --logs.")?,
                 ))
             }
             Some("--help" | "-h") => {
-                println!("Tarkov Stats App [--logs <папка>] [--demo] [--no-browser]");
+                println!(
+                    "Tarkov Stats App [--logs <папка>] [--demo] [--no-browser] [--watch-game]"
+                );
                 return Ok(());
             }
             _ => return Err("Неизвестный параметр. Используйте --help."),
         }
+    }
+    #[cfg(windows)]
+    let _instance = match windows::instance()? {
+        Some(handle) => handle,
+        None => {
+            if browser && !demo_mode {
+                open_browser();
+            }
+            return Ok(());
+        }
+    };
+    #[cfg(windows)]
+    {
+        folder = folder.or_else(windows::logs_folder);
+        watch_game |= windows::watch_enabled();
     }
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))
         .await
@@ -331,34 +362,75 @@ async fn run() -> Result<(), &'static str> {
         },
     }));
     if !demo_mode {
-        let app = data.clone();
-        tokio::spawn(async move {
-            loop {
-                let (app, folder, token) = (app.clone(), folder.clone(), sync_token.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    tick(&app, folder.as_deref(), token.as_deref())
-                })
-                .await;
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
+        tokio::spawn(monitor(data.clone(), folder, sync_token, watch_game));
     }
-    let url = format!("http://127.0.0.1:{PORT}");
-    println!("Tarkov Stats открыт по адресу {url}. Для выхода нажмите Ctrl+C.");
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let signal = stop.clone();
     if browser {
-        #[cfg(windows)]
-        let _ = Command::new("explorer.exe")
-            .arg(&url)
-            .env_remove(TOKEN_ENV)
-            .spawn();
+        open_browser();
     }
+    println!("Tarkov Stats открыт по адресу {URL}.");
     axum::serve(
         listener,
         Router::new()
             .route("/", get(home))
             .route("/journal", get(journal))
+            .route(
+                "/stop",
+                post(move |headers: HeaderMap| async move {
+                    if !local(&headers)
+                        || headers
+                            .get("x-tarkovstats-action")
+                            .and_then(|v| v.to_str().ok())
+                            != Some("stop")
+                    {
+                        return StatusCode::FORBIDDEN;
+                    }
+                    signal.notify_one();
+                    StatusCode::NO_CONTENT
+                }),
+            )
             .with_state(data),
     )
+    .with_graceful_shutdown(async move { stop.notified().await })
     .await
     .map_err(|_| "Локальный журнал остановлен.")
+}
+
+fn open_browser() {
+    #[cfg(windows)]
+    let _ = Command::new("explorer.exe")
+        .arg(URL)
+        .env_remove(TOKEN_ENV)
+        .spawn();
+}
+
+async fn monitor(app: Shared, folder: Option<PathBuf>, token: Option<String>, watch_game: bool) {
+    const SCAN_INTERVAL: Duration = Duration::from_secs(30);
+    let mut last_scan: Option<Instant> = None;
+    let mut was_running = false;
+    loop {
+        #[cfg(windows)]
+        let running = !watch_game || windows::game_running();
+        #[cfg(not(windows))]
+        let running = true;
+        if last_scan.is_none()
+            || running != was_running
+            || running && last_scan.is_some_and(|last| last.elapsed() >= SCAN_INTERVAL)
+        {
+            let (app, folder, token) = (app.clone(), folder.clone(), token.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                tick(&app, folder.as_deref(), token.as_deref())
+            })
+            .await;
+            last_scan = Some(Instant::now());
+        }
+        was_running = running;
+        tokio::time::sleep(if watch_game {
+            Duration::from_secs(5)
+        } else {
+            SCAN_INTERVAL
+        })
+        .await;
+    }
 }
