@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr};
 
 use windows_sys::{
@@ -36,30 +38,48 @@ pub fn instance(demo: bool) -> Result<Option<Handle>, &'static str> {
     let mutex = unsafe { CreateMutexW(ptr::null(), 0, name) };
     let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if mutex.is_null() {
-        return Err("Не удалось запустить Tarkov Stats.");
+        return Err(text(
+            "Не удалось запустить Tarkov Stats.",
+            "Could not start Tarkov Stats.",
+        ));
     }
     let handle = Handle(mutex);
     Ok((!exists).then_some(handle))
 }
 
+static ENGLISH: OnceLock<bool> = OnceLock::new();
+
+pub fn set_english(english: bool) {
+    let _ = ENGLISH.set(english);
+}
+
+pub fn text<'a>(russian: &'a str, english: &'a str) -> &'a str {
+    if *ENGLISH.get_or_init(|| setting_string(w!("Language")).is_some_and(|lang| lang == "en")) {
+        english
+    } else {
+        russian
+    }
+}
+
 pub fn logs_folder() -> Option<PathBuf> {
+    setting_string(w!("LogsPath")).map(PathBuf::from)
+}
+
+fn setting_string(name: *const u16) -> Option<OsString> {
     let mut buffer = vec![0u16; 32768];
     let mut size = (buffer.len() * 2) as u32;
     let result = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             SETTINGS,
-            w!("LogsPath"),
+            name,
             RRF_RT_REG_SZ,
             ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
             &mut size,
         )
     };
-    (result == 0 && size >= 4).then(|| {
-        let path = OsString::from_wide(&buffer[..size as usize / 2 - 1]);
-        PathBuf::from(path)
-    })
+    (result == 0 && size >= 4).then(|| OsString::from_wide(&buffer[..size as usize / 2 - 1]))
 }
 
 pub fn watch_enabled() -> bool {

@@ -1,5 +1,5 @@
 ﻿#define AppName "Tarkov Stats"
-#define AppVersion "0.3.0"
+#define AppVersion "0.3.1"
 #define SettingsKey "Software\TarkovStatsApp"
 
 [Setup]
@@ -20,12 +20,37 @@ UninstallDisplayIcon={app}\tarkov-stats.ico
 OutputDir=..\target\installer
 OutputBaseFilename=TarkovStatsSetup
 AppMutex=Local\TarkovStatsApp
+ShowLanguageDialog=yes
+UsePreviousLanguage=no
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+russian.AppLanguage=ru
+english.AppLanguage=en
+russian.WatchGame=Автоматически собирать рейды, когда запущен Tarkov
+english.WatchGame=Automatically collect raids while Tarkov is running
+russian.StartupGroup=Автозапуск
+english.StartupGroup=Startup
+russian.OpenJournal=Открыть журнал Tarkov Stats
+english.OpenJournal=Open the Tarkov Stats journal
+russian.LogsTitle=Папка логов Tarkov
+english.LogsTitle=Tarkov logs folder
+russian.LogsDescription=Выберите папку, из которой приложение будет читать рейды.
+english.LogsDescription=Choose the folder where the app will read raid logs.
+russian.LogsInstructions=Подойдёт папка Logs или папка установки Escape from Tarkov. Для Steam логи обычно лежат в build\Logs.
+english.LogsInstructions=Choose the Logs folder or the Escape from Tarkov installation folder. Steam logs are usually in build\Logs.
+russian.LogsMissing=Укажите папку Logs игры. Если папки ещё нет, запустите Escape from Tarkov один раз.
+english.LogsMissing=Choose the game's Logs folder. If it does not exist yet, launch Escape from Tarkov once.
+russian.LogsRequired=Укажите существующую папку Logs игры.
+english.LogsRequired=Choose an existing game Logs folder.
+russian.StartupHelp=При входе в Windows Tarkov Stats запускается в фоне.%nОн ждёт запуска игры, читает журналы во время рейдов и проверяет последние записи после выхода.%nОтключить запуск можно в параметрах Windows, в разделе «Автозагрузка».
+english.StartupHelp=Tarkov Stats starts in the background when you sign in to Windows.%nIt waits for the game, reads logs during raids, and checks for final entries after you exit.%nYou can turn this off under Startup in Windows Settings.
 
 [Tasks]
-Name: "watchgame"; Description: "Автоматически собирать рейды, когда запущен Tarkov"; GroupDescription: "Автозапуск"
+Name: "watchgame"; Description: "{cm:WatchGame}"; GroupDescription: "{cm:StartupGroup}"
 
 [Files]
 Source: "..\target\release\tarkov-stats-app.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -42,24 +67,20 @@ Type: files; Name: "{userstartup}\Tarkov Stats.lnk"; Check: WatchDisabled
 [Registry]
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "WatchGame"; ValueData: "{code:WatchValue}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "Language"; ValueData: "{cm:AppLanguage}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [Run]
 Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--watch-game"; Tasks: watchgame; Flags: nowait runhidden skipifsilent
-Filename: "{app}\tarkov-stats-app.exe"; Description: "Открыть журнал Tarkov Stats"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: postinstall nowait skipifsilent
 
 [Code]
 var
   LogsPage: TInputDirWizardPage;
   StartupHelp: TNewButton;
 
-const
-  StartupExplanation = 'При входе в Windows Tarkov Stats запускается в фоне.'#13#10 +
-    'Он ждёт запуска игры, читает журналы во время рейдов и проверяет последние записи после выхода.'#13#10 +
-    'Отключить запуск можно в параметрах Windows, в разделе «Автозагрузка».';
-
 procedure ShowStartupHelp(Sender: TObject);
 begin
-  MsgBox(StartupExplanation, mbInformation, MB_OK);
+  MsgBox(ExpandConstant('{cm:StartupHelp}'), mbInformation, MB_OK);
 end;
 
 function GameLogsAt(const InstallPath: String): String;
@@ -206,10 +227,8 @@ procedure InitializeWizard();
 var
   Suggested: String;
 begin
-  LogsPage := CreateInputDirPage(wpSelectDir, 'Папка логов Tarkov',
-    'Выберите папку, из которой приложение будет читать рейды.',
-    'Подойдёт папка Logs или папка установки Escape from Tarkov. Для Steam логи обычно лежат в build\Logs.',
-    False, '');
+  LogsPage := CreateInputDirPage(wpSelectDir, CustomMessage('LogsTitle'),
+    CustomMessage('LogsDescription'), CustomMessage('LogsInstructions'), False, '');
   LogsPage.Add('');
   Suggested := ExpandConstant('{param:LOGSPATH|}');
   if Suggested = '' then
@@ -225,7 +244,7 @@ begin
   StartupHelp.Top := WizardForm.FinishedPage.ClientHeight - ScaleY(35);
   StartupHelp.Width := ScaleX(34);
   StartupHelp.Height := ScaleY(26);
-  StartupHelp.Hint := StartupExplanation;
+  StartupHelp.Hint := ExpandConstant('{cm:StartupHelp}');
   StartupHelp.ShowHint := True;
   StartupHelp.OnClick := @ShowStartupHelp;
 end;
@@ -239,14 +258,14 @@ begin
   Folder := ResolveLogFolder(LogsPage.Values[0]);
   Result := Folder <> '';
   if Result then LogsPage.Values[0] := Folder
-  else MsgBox('Укажите папку Logs игры. Если папки ещё нет, запустите Escape from Tarkov один раз.', mbError, MB_OK);
+  else MsgBox(CustomMessage('LogsMissing'), mbError, MB_OK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if ResolveLogFolder(LogsPage.Values[0]) = '' then
-    Result := 'Укажите существующую папку Logs игры.';
+    Result := CustomMessage('LogsRequired');
 end;
 
 function LogFolder(Param: String): String;

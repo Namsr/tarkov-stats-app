@@ -14,7 +14,7 @@ use windows_sys::{
     w,
 };
 
-use crate::{RaidRow, Shared, TOKEN_ENV, rows};
+use crate::{RaidRow, Shared, TOKEN_ENV, rows, text};
 
 const CLASS: *const u16 = w!("TarkovStatsJournalV3");
 const SHOW_JOURNAL: u32 = WM_APP + 1;
@@ -33,20 +33,20 @@ thread_local! {
     static UI: RefCell<Option<Journal>> = const { RefCell::new(None) };
 }
 
-const MAPS: &[(&str, &str)] = &[
-    ("streets", "Улицы Таркова"),
-    ("woods", "Лес"),
-    ("customs", "Таможня"),
-    ("labs", "Лаборатория"),
-    ("factory", "Завод"),
-    ("interchange", "Развязка"),
-    ("shoreline", "Берег"),
-    ("reserve", "Резерв"),
-    ("lighthouse", "Маяк"),
-    ("ground-zero", "Эпицентр"),
-    ("labyrinth", "Лабиринт"),
-    ("terminal", "Терминал"),
-    ("icebreaker", "Ледокол"),
+const MAPS: &[(&str, &str, &str)] = &[
+    ("streets", "Улицы Таркова", "Streets of Tarkov"),
+    ("woods", "Лес", "Woods"),
+    ("customs", "Таможня", "Customs"),
+    ("labs", "Лаборатория", "The Lab"),
+    ("factory", "Завод", "Factory"),
+    ("interchange", "Развязка", "Interchange"),
+    ("shoreline", "Берег", "Shoreline"),
+    ("reserve", "Резерв", "Reserve"),
+    ("lighthouse", "Маяк", "Lighthouse"),
+    ("ground-zero", "Эпицентр", "Ground Zero"),
+    ("labyrinth", "Лабиринт", "The Labyrinth"),
+    ("terminal", "Терминал", "Terminal"),
+    ("icebreaker", "Ледокол", "Icebreaker"),
 ];
 
 struct Journal {
@@ -94,8 +94,8 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn label(key: &str) -> &str {
     MAPS.iter()
-        .find(|(slug, _)| *slug == key)
-        .map_or(key, |(_, name)| name)
+        .find(|(slug, _, _)| *slug == key)
+        .map_or(key, |(_, ru, en)| text(ru, en))
 }
 
 pub fn activate() {
@@ -149,7 +149,10 @@ pub fn run(
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
-            return Err("Не удалось зарегистрировать окно журнала.");
+            return Err(text(
+                "Не удалось зарегистрировать окно журнала.",
+                "Could not register the journal window.",
+            ));
         }
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -158,7 +161,7 @@ pub fn run(
         let window = CreateWindowExW(
             0,
             class_name,
-            w!("Tarkov Stats — Мои рейды"),
+            wide(text("Tarkov Stats — Мои рейды", "Tarkov Stats — My raids")).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -170,7 +173,10 @@ pub fn run(
             ptr::null(),
         );
         if window.is_null() {
-            return Err("Не удалось открыть журнал Tarkov Stats.");
+            return Err(text(
+                "Не удалось открыть журнал Tarkov Stats.",
+                "Could not open the Tarkov Stats journal.",
+            ));
         }
         let dark: i32 = 1;
         DwmSetWindowAttribute(
@@ -366,7 +372,7 @@ impl Journal {
             window,
             instance,
             w!("COMBOBOX"),
-            "Период",
+            text("Период", "Period"),
             PERIOD,
             (CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32 | WS_VSCROLL,
         );
@@ -374,7 +380,7 @@ impl Journal {
             window,
             instance,
             w!("COMBOBOX"),
-            "Карта",
+            text("Карта", "Map"),
             MAP,
             (CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32 | WS_VSCROLL,
         );
@@ -382,7 +388,7 @@ impl Journal {
             window,
             instance,
             w!("BUTTON"),
-            "Закрыть приложение",
+            text("Закрыть приложение", "Quit application"),
             EXIT,
             BS_OWNERDRAW as u32,
         );
@@ -390,7 +396,7 @@ impl Journal {
             window,
             instance,
             w!("BUTTON"),
-            "На сайт",
+            text("На сайт", "Website"),
             SITE,
             BS_OWNERDRAW as u32,
         );
@@ -412,19 +418,25 @@ impl Journal {
         );
         let controls = [period, map, exit, site, history, maps];
         if controls.iter().any(|control| control.is_null()) {
-            return Err("Не удалось создать элементы журнала.");
+            return Err(text(
+                "Не удалось создать элементы журнала.",
+                "Could not create the journal controls.",
+            ));
         }
         let font = font(15, 400);
         for control in controls {
             set_font(control, font);
         }
-        for item in ["Последние 7 дней", "Последние 30 дней", "Весь журнал"]
-        {
+        for item in [
+            text("Последние 7 дней", "Last 7 days"),
+            text("Последние 30 дней", "Last 30 days"),
+            text("Весь журнал", "All raids"),
+        ] {
             add_option(period, item);
         }
-        add_option(map, "Все карты");
-        for (_, name) in MAPS {
-            add_option(map, name);
+        add_option(map, text("Все карты", "All maps"));
+        for (_, ru, en) in MAPS {
+            add_option(map, text(ru, en));
         }
         unsafe {
             SendMessageW(period, CB_SETCURSEL, 0, 0);
@@ -432,9 +444,13 @@ impl Journal {
         }
         prepare_list(
             history,
-            &["Дата и время", "Карта", "Длительность и перезаходы"],
+            &[
+                text("Дата и время", "Date and time"),
+                text("Карта", "Map"),
+                text("Длительность и перезаходы", "Duration and reconnects"),
+            ],
         );
-        prepare_list(maps, &["Карта", "Рейды"]);
+        prepare_list(maps, &[text("Карта", "Map"), text("Рейды", "Raids")]);
         Ok(Self {
             data,
             keep_running,
@@ -511,17 +527,32 @@ impl Journal {
     fn refresh(&mut self, window: HWND) {
         let snapshot = self.data.try_lock().ok().and_then(|app| {
             let status = if app.demo {
-                "Демонстрационные данные"
+                text("Демонстрационные данные", "Demo data")
             } else {
                 match (app.state, app.sync) {
-                    ("loading", _) => "Читаем папку Logs…",
-                    ("error", _) => "Ошибка чтения логов. Сохранённый журнал доступен.",
-                    ("path", _) => "Папка Logs не найдена. Укажите её в установщике.",
-                    (_, "auth") => "Требуется действующий токен сайта",
-                    (_, "unavailable") => "Сайт пока не принимает журнал",
-                    (_, "error") => "Ошибка синхронизации, записи сохранены",
-                    (_, "off") => "Локальный журнал",
-                    _ => "Синхронизация включена",
+                    ("loading", _) => text("Читаем папку Logs…", "Reading Logs…"),
+                    ("error", _) => text(
+                        "Ошибка чтения логов. Сохранённый журнал доступен.",
+                        "Could not read logs. The saved journal is still available.",
+                    ),
+                    ("path", _) => text(
+                        "Папка Logs не найдена. Укажите её в установщике.",
+                        "Logs folder not found. Select it in Setup.",
+                    ),
+                    (_, "auth") => text(
+                        "Требуется действующий токен сайта",
+                        "A valid website token is required",
+                    ),
+                    (_, "unavailable") => text(
+                        "Сайт пока не принимает журнал",
+                        "The website does not accept uploads yet",
+                    ),
+                    (_, "error") => text(
+                        "Ошибка синхронизации, записи сохранены",
+                        "Sync failed. Records were saved.",
+                    ),
+                    (_, "off") => text("Локальный журнал", "Local journal"),
+                    _ => text("Синхронизация включена", "Sync enabled"),
                 }
             };
             Some((status, rows(&app.db, false).ok()?))
@@ -579,22 +610,35 @@ impl Journal {
                 .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
                 .map(|end| (end - start).num_seconds())
                 .filter(|&value| value >= 0);
-            let mut details = length.map_or_else(|| "Конец не записан".into(), display_duration);
+            let mut details = length.map_or_else(
+                || text("Конец не записан", "End not recorded").into(),
+                display_duration,
+            );
             if let Some(length) = length {
                 has_end = true;
                 duration += length;
             }
             if raid.reconnects > 0 {
-                details.push_str(&format!("  ·  {} перез.", raid.reconnects));
+                details.push_str(&format!(
+                    "  ·  {} {}",
+                    raid.reconnects,
+                    text("перез.", "reconnects")
+                ));
                 if raid.fast_reconnects > 0 {
-                    details.push_str(&format!(" ({} быст.)", raid.fast_reconnects));
+                    details.push_str(&format!(
+                        " ({} {})",
+                        raid.fast_reconnects,
+                        text("быст.", "fast")
+                    ));
                 }
             }
             list_row(
                 self.history,
                 total,
                 &[
-                    &local.format("%d.%m  %H:%M").to_string(),
+                    &local
+                        .format(text("%d.%m  %H:%M", "%b %d  %H:%M"))
+                        .to_string(),
                     label(&raid.map),
                     &details,
                 ],
@@ -750,12 +794,23 @@ impl Journal {
                 },
                 self.border,
             );
-            draw("МОИ РЕЙДЫ", 18, 72, self.title, TEXT, width - 36);
+            draw(
+                text("МОИ РЕЙДЫ", "MY RAIDS"),
+                18,
+                72,
+                self.title,
+                TEXT,
+                width - 36,
+            );
             draw(&self.status, 20, 118, self.font, MUTED, width - 40);
             let card = (width - 56) / 3;
-            for (i, title) in ["Рейды", "Время рейдов", "Перезаходы"]
-                .into_iter()
-                .enumerate()
+            for (i, title) in [
+                text("Рейды", "Raids"),
+                text("Время рейдов", "Raid duration"),
+                text("Перезаходы", "Reconnects"),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let left = 18 + i as i32 * (card + 10);
                 let rect = RECT {
@@ -770,7 +825,10 @@ impl Journal {
                 draw(&self.totals[i], left + 10, 165, self.bold, TEXT, card - 17);
             }
             let (history, maps) = Self::panels(width, height);
-            for (panel, title) in [(history, "ИСТОРИЯ"), (maps, "ПО КАРТАМ")] {
+            for (panel, title) in [
+                (history, text("ИСТОРИЯ", "HISTORY")),
+                (maps, text("ПО КАРТАМ", "BY MAP")),
+            ] {
                 FillRect(dc, &panel, self.panel);
                 FrameRect(dc, &panel, self.border);
                 draw(
@@ -784,7 +842,7 @@ impl Journal {
             }
             let history_width = history.right - history.left - 36;
             draw(
-                "Дата и время",
+                text("Дата и время", "Date and time"),
                 history.left + 12,
                 history.top + 37,
                 self.font,
@@ -792,7 +850,7 @@ impl Journal {
                 106,
             );
             draw(
-                "Карта",
+                text("Карта", "Map"),
                 history.left + 120,
                 history.top + 37,
                 self.font,
@@ -801,7 +859,7 @@ impl Journal {
             );
             let third = history.left + 120 + (history_width / 3).clamp(128, 240);
             draw(
-                "Длительность",
+                text("Длительность", "Duration"),
                 third,
                 history.top + 37,
                 self.font,
@@ -809,7 +867,7 @@ impl Journal {
                 history.right - third - 11,
             );
             draw(
-                "Карта",
+                text("Карта", "Map"),
                 maps.left + 12,
                 maps.top + 37,
                 self.font,
@@ -817,7 +875,7 @@ impl Journal {
                 100,
             );
             draw(
-                "Рейды",
+                text("Рейды", "Raids"),
                 maps.right - 66,
                 maps.top + 37,
                 self.font,
@@ -861,8 +919,14 @@ fn draw_text(dc: HDC, text: &str, x: i32, y: i32, font: HFONT, color: u32, width
 fn display_duration(seconds: i64) -> String {
     let minutes = (seconds + 30) / 60;
     if minutes >= 60 {
-        format!("{} ч {} мин", minutes / 60, minutes % 60)
+        format!(
+            "{} {} {} {}",
+            minutes / 60,
+            text("ч", "h"),
+            minutes % 60,
+            text("мин", "min")
+        )
     } else {
-        format!("{minutes} мин")
+        format!("{minutes} {}", text("мин", "min"))
     }
 }

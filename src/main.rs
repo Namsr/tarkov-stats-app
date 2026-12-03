@@ -5,6 +5,12 @@ mod desktop;
 mod logs;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+use windows::text;
+#[cfg(not(windows))]
+fn text<'a>(_: &'a str, english: &'a str) -> &'a str {
+    english
+}
 
 use std::{
     env, fs,
@@ -236,18 +242,35 @@ fn run() -> Result<(), &'static str> {
                 watch_game = true;
                 visible = false;
             }
+            #[cfg(windows)]
+            Some("--lang") => match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+                Some("en") => windows::set_english(true),
+                Some("ru") => windows::set_english(false),
+                _ => {
+                    return Err(text(
+                        "Укажите ru или en после --lang.",
+                        "Specify ru or en after --lang.",
+                    ));
+                }
+            },
             Some("--logs") => {
-                folder = Some(PathBuf::from(
-                    args.next().ok_or("Укажите папку после --logs.")?,
-                ))
+                folder = Some(PathBuf::from(args.next().ok_or(text(
+                    "Укажите папку после --logs.",
+                    "Specify a folder after --logs.",
+                ))?))
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Tarkov Stats App [--logs <папка>] [--demo] [--background] [--watch-game]"
+                    "Tarkov Stats App [--logs <folder>] [--lang ru|en] [--demo] [--background] [--watch-game]"
                 );
                 return Ok(());
             }
-            _ => return Err("Неизвестный параметр. Используйте --help."),
+            _ => {
+                return Err(text(
+                    "Неизвестный параметр. Используйте --help.",
+                    "Unknown argument. Use --help.",
+                ));
+            }
         }
     }
     #[cfg(windows)]
@@ -280,16 +303,33 @@ fn run() -> Result<(), &'static str> {
     } else {
         let store = env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .ok_or("Папка LOCALAPPDATA недоступна.")?
+            .ok_or(text(
+                "Папка LOCALAPPDATA недоступна.",
+                "The LOCALAPPDATA folder is unavailable.",
+            ))?
             .join("TarkovStatsApp");
-        fs::create_dir_all(&store).map_err(|_| "Не удалось создать папку приложения.")?;
+        fs::create_dir_all(&store).map_err(|_| {
+            text(
+                "Не удалось создать папку приложения.",
+                "Could not create the application folder.",
+            )
+        })?;
         Connection::open(store.join("journal.db"))
     }
-    .map_err(|_| "Не удалось открыть журнал.")?;
-    db.execute_batch(SCHEMA)
-        .map_err(|_| "Не удалось подготовить журнал.")?;
+    .map_err(|_| text("Не удалось открыть журнал.", "Could not open the journal."))?;
+    db.execute_batch(SCHEMA).map_err(|_| {
+        text(
+            "Не удалось подготовить журнал.",
+            "Could not initialize the journal.",
+        )
+    })?;
     if demo_mode {
-        save(&mut db, demo()).map_err(|_| "Не удалось загрузить демонстрацию.")?;
+        save(&mut db, demo()).map_err(|_| {
+            text(
+                "Не удалось загрузить демонстрацию.",
+                "Could not load the demo.",
+            )
+        })?;
     }
     let sync_token = if demo_mode { None } else { token() };
     let data = Arc::new(Mutex::new(App {
