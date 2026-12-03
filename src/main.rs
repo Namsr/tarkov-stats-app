@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod desktop;
 mod logs;
 #[cfg(windows)]
 mod windows;
@@ -7,26 +9,16 @@ mod windows;
 use std::{
     env, fs,
     io::{self, Write},
-    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use axum::{
-    Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
-    routing::{get, post},
-};
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-const PORT: u16 = 47685;
-const URL: &str = "http://127.0.0.1:47685";
 const SYNC_URL: &str = "https://tarkovstats.ru/api/raids/import";
 const TOKEN_ENV: &str = "TARKOV_STATS_APP_TOKEN";
 
@@ -37,13 +29,14 @@ const SCHEMA: &str = "
         dirty INTEGER NOT NULL DEFAULT 1
     )";
 
-#[derive(Serialize)]
-struct Journal {
-    demo: bool,
-    state: &'static str,
-    sync: &'static str,
-    pending: u32,
-    raids: Vec<serde_json::Value>,
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct RaidRow {
+    id: String,
+    map: String,
+    started_at: String,
+    ended_at: Option<String>,
+    reconnects: u32,
+    fast_reconnects: u32,
 }
 
 struct App {
@@ -83,7 +76,7 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
     transaction.commit()
 }
 
-fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<serde_json::Value>> {
+fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<RaidRow>> {
     let mut query = db.prepare(if pending {
         "SELECT id,map,started_at,ended_at,reconnects,fast_reconnects FROM raids WHERE dirty=1 ORDER BY started_at LIMIT 100"
     } else {
@@ -91,11 +84,14 @@ fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<serde_json::Valu
     })?;
     query
         .query_map([], |row| {
-            Ok(serde_json::json!({
-                "id":row.get::<_, String>(0)?, "map":row.get::<_,String>(1)?,
-                "started_at":row.get::<_,String>(2)?, "ended_at":row.get::<_,Option<String>>(3)?,
-                "reconnects":row.get::<_,u32>(4)?, "fast_reconnects":row.get::<_,u32>(5)?,
-            }))
+            Ok(RaidRow {
+                id: row.get(0)?,
+                map: row.get(1)?,
+                started_at: row.get(2)?,
+                ended_at: row.get(3)?,
+                reconnects: row.get(4)?,
+                fast_reconnects: row.get(5)?,
+            })
         })?
         .collect()
 }
@@ -109,7 +105,7 @@ fn token() -> Option<String> {
     })
 }
 
-fn upload(token: &str, records: &[serde_json::Value]) -> io::Result<u16> {
+fn upload(token: &str, records: &[RaidRow]) -> io::Result<u16> {
     let folder = env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -181,10 +177,7 @@ fn tick(data: &Shared, folder: Option<&Path>, sync_token: Option<&str>) {
             let cleared = (|| -> rusqlite::Result<()> {
                 let tx = app.db.transaction()?;
                 for record in &records {
-                    tx.execute(
-                        "UPDATE raids SET dirty=0 WHERE id=?1",
-                        [record["id"].as_str()],
-                    )?;
+                    tx.execute("UPDATE raids SET dirty=0 WHERE id=?1", [&record.id])?;
                 }
                 tx.commit()
             })();
@@ -194,55 +187,6 @@ fn tick(data: &Shared, folder: Option<&Path>, sync_token: Option<&str>) {
         Ok(404 | 405) => "unavailable",
         _ => "error",
     };
-}
-
-fn local(headers: &HeaderMap) -> bool {
-    headers.get("host").and_then(|value| value.to_str().ok()) == Some("127.0.0.1:47685")
-        && headers
-            .get("sec-fetch-site")
-            .and_then(|value| value.to_str().ok())
-            != Some("cross-site")
-}
-
-async fn home(headers: HeaderMap) -> impl IntoResponse {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    ([
-        ("cache-control", "no-store"),
-        ("referrer-policy", "no-referrer"),
-        ("x-frame-options", "DENY"),
-        ("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
-    ], Html(include_str!("index.html"))).into_response()
-}
-
-async fn journal(State(data): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(app) = data.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let (Ok(raids), Ok(pending)) = (
-        rows(&app.db, false),
-        app.db
-            .query_row("SELECT count(*) FROM raids WHERE dirty=1", [], |row| {
-                row.get(0)
-            }),
-    ) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    (
-        [("cache-control", "no-store")],
-        axum::Json(Journal {
-            demo: app.demo,
-            raids,
-            pending,
-            state: app.state,
-            sync: app.sync,
-        }),
-    )
-        .into_response()
 }
 
 fn demo() -> Vec<logs::Raid> {
@@ -268,29 +212,29 @@ fn demo() -> Vec<logs::Raid> {
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run().await {
+    if let Err(error) = run() {
         eprintln!("Tarkov Stats: {error}");
         #[cfg(all(windows, not(debug_assertions)))]
-        if !env::args_os().any(|arg| arg == "--no-browser" || arg == "--watch-game") {
+        if !env::args_os().any(|arg| arg == "--background" || arg == "--watch-game") {
             windows::show_error(error);
         }
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), &'static str> {
+fn run() -> Result<(), &'static str> {
     let mut demo_mode = false;
-    let mut browser = true;
+    let mut visible = true;
     let mut watch_game = false;
     let mut folder = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--demo") => demo_mode = true,
-            Some("--no-browser") => browser = false,
+            Some("--background" | "--no-browser") => visible = false,
             Some("--watch-game") => {
                 watch_game = true;
-                browser = false;
+                visible = false;
             }
             Some("--logs") => {
                 folder = Some(PathBuf::from(
@@ -299,7 +243,7 @@ async fn run() -> Result<(), &'static str> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Tarkov Stats App [--logs <папка>] [--demo] [--no-browser] [--watch-game]"
+                    "Tarkov Stats App [--logs <папка>] [--demo] [--background] [--watch-game]"
                 );
                 return Ok(());
             }
@@ -307,11 +251,11 @@ async fn run() -> Result<(), &'static str> {
         }
     }
     #[cfg(windows)]
-    let _instance = match windows::instance()? {
+    let _instance = match windows::instance(demo_mode)? {
         Some(handle) => handle,
         None => {
-            if browser && !demo_mode {
-                open_browser();
+            if visible && !demo_mode {
+                desktop::activate();
             }
             return Ok(());
         }
@@ -321,9 +265,6 @@ async fn run() -> Result<(), &'static str> {
         folder = folder.or_else(windows::logs_folder);
         watch_game |= windows::watch_enabled();
     }
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))
-        .await
-        .map_err(|_| "Порт 47685 уже занят или недоступен. Проверьте, запущено ли приложение.")?;
     folder = folder.or_else(|| {
         [
             r"C:\SteamLibrary\steamapps\common\Escape from Tarkov\build\Logs",
@@ -364,45 +305,10 @@ async fn run() -> Result<(), &'static str> {
     if !demo_mode {
         tokio::spawn(monitor(data.clone(), folder, sync_token, watch_game));
     }
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let signal = stop.clone();
-    if browser {
-        open_browser();
-    }
-    println!("Tarkov Stats открыт по адресу {URL}.");
-    axum::serve(
-        listener,
-        Router::new()
-            .route("/", get(home))
-            .route("/journal", get(journal))
-            .route(
-                "/stop",
-                post(move |headers: HeaderMap| async move {
-                    if !local(&headers)
-                        || headers
-                            .get("x-tarkovstats-action")
-                            .and_then(|v| v.to_str().ok())
-                            != Some("stop")
-                    {
-                        return StatusCode::FORBIDDEN;
-                    }
-                    signal.notify_one();
-                    StatusCode::NO_CONTENT
-                }),
-            )
-            .with_state(data),
-    )
-    .with_graceful_shutdown(async move { stop.notified().await })
-    .await
-    .map_err(|_| "Локальный журнал остановлен.")
-}
-
-fn open_browser() {
     #[cfg(windows)]
-    let _ = Command::new("explorer.exe")
-        .arg(URL)
-        .env_remove(TOKEN_ENV)
-        .spawn();
+    return desktop::run(data, visible, watch_game && !demo_mode, demo_mode);
+    #[cfg(not(windows))]
+    Err("Tarkov Stats поддерживает Windows.")
 }
 
 async fn monitor(app: Shared, folder: Option<PathBuf>, token: Option<String>, watch_game: bool) {

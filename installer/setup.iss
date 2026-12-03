@@ -1,5 +1,5 @@
 ﻿#define AppName "Tarkov Stats"
-#define AppVersion "0.2.0"
+#define AppVersion "0.3.0"
 #define SettingsKey "Software\TarkovStatsApp"
 
 [Setup]
@@ -25,7 +25,7 @@ AppMutex=Local\TarkovStatsApp
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
-Name: "watchgame"; Description: "Автоматически собирать рейды, когда запущен Tarkov"; GroupDescription: "Автозапуск"; Flags: unchecked
+Name: "watchgame"; Description: "Автоматически собирать рейды, когда запущен Tarkov"; GroupDescription: "Автозапуск"
 
 [Files]
 Source: "..\target\release\tarkov-stats-app.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -50,6 +50,17 @@ Filename: "{app}\tarkov-stats-app.exe"; Description: "Открыть журна�
 [Code]
 var
   LogsPage: TInputDirWizardPage;
+  StartupHelp: TNewButton;
+
+const
+  StartupExplanation = 'При входе в Windows Tarkov Stats запускается в фоне.'#13#10 +
+    'Он ждёт запуска игры, читает журналы во время рейдов и проверяет последние записи после выхода.'#13#10 +
+    'Отключить запуск можно в параметрах Windows, в разделе «Автозагрузка».';
+
+procedure ShowStartupHelp(Sender: TObject);
+begin
+  MsgBox(StartupExplanation, mbInformation, MB_OK);
+end;
 
 function GameLogsAt(const InstallPath: String): String;
 var
@@ -205,6 +216,18 @@ begin
     RegQueryStringValue(HKCU, '{#SettingsKey}', 'LogsPath', Suggested);
   if Suggested = '' then Suggested := DetectLogs();
   LogsPage.Values[0] := Suggested;
+
+  WizardForm.ShowHint := True;
+  StartupHelp := TNewButton.Create(WizardForm);
+  StartupHelp.Parent := WizardForm.FinishedPage;
+  StartupHelp.Caption := '?';
+  StartupHelp.Left := WizardForm.FinishedLabel.Left;
+  StartupHelp.Top := WizardForm.FinishedPage.ClientHeight - ScaleY(35);
+  StartupHelp.Width := ScaleX(34);
+  StartupHelp.Height := ScaleY(26);
+  StartupHelp.Hint := StartupExplanation;
+  StartupHelp.ShowHint := True;
+  StartupHelp.OnClick := @ShowStartupHelp;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;

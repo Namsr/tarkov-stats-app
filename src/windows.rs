@@ -27,8 +27,13 @@ impl Drop for Handle {
     }
 }
 
-pub fn instance() -> Result<Option<Handle>, &'static str> {
-    let mutex = unsafe { CreateMutexW(ptr::null(), 0, w!("Local\\TarkovStatsApp")) };
+pub fn instance(demo: bool) -> Result<Option<Handle>, &'static str> {
+    let name = if demo {
+        w!("Local\\TarkovStatsDemo")
+    } else {
+        w!("Local\\TarkovStatsApp")
+    };
+    let mutex = unsafe { CreateMutexW(ptr::null(), 0, name) };
     let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if mutex.is_null() {
         return Err("Не удалось запустить Tarkov Stats.");
