@@ -5,45 +5,69 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Мои рейды · Tarkov Stats</title>
 <style>
-:root{color-scheme:dark;--bg:#101210;--panel:#1a1e19;--border:#343c32;--muted:#aab2a3;--accent:#d9ec9d;--ink:#f3f5ed}
+:root{
+  color-scheme:dark;
+  --background:#090909;
+  --foreground:#f5f5f2;
+  --card-bg:#111111;
+  --card-border:#30302e;
+  --input-bg:#171715;
+  --muted:#989892;
+  --muted-strong:#d1d1cb;
+  --body-font:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --mono-font:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
-main,header>div{max-width:1120px;padding-inline:24px;margin:auto}
-header{border-bottom:1px solid var(--border);background:#161916}
-header>div{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:64px}
-.brand{font-weight:760;letter-spacing:.14em;text-transform:uppercase}
-a{color:var(--accent)}
-:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
-main{padding-block:42px}
-h1{font-size:clamp(36px,6vw,58px);letter-spacing:-.055em;line-height:1.04;margin:0 0 12px}
-h2{font-size:23px;margin:0 0 14px;letter-spacing:-.025em}
+body{margin:0;background:var(--background);color:var(--foreground);font:15px/1.5 var(--body-font)}
+main{width:min(100% - 32px,1240px);margin-inline:auto;padding-block:38px}
+header{border-bottom:1px solid var(--card-border)}
+header>div{width:min(100% - 32px,1320px);min-height:72px;margin:auto;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brand{font-size:1rem;font-weight:700;letter-spacing:.13em;text-transform:uppercase}
+a{color:inherit}
+.site-link{display:inline-flex;align-items:center;min-height:44px;padding:8px 15px;border:1px solid var(--card-border);border-radius:999px;color:var(--muted-strong);font-size:.76rem;font-weight:700;letter-spacing:.08em;text-decoration:none;text-transform:uppercase}
+.site-link:hover,select:hover{border-color:var(--foreground);color:var(--foreground)}
+:focus-visible{outline:2px solid var(--foreground);outline-offset:3px}
+.heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:8px 20px}
+h1{font-size:clamp(28px,5vw,47px);font-weight:750;line-height:1.04;letter-spacing:.025em;margin:0;text-transform:uppercase}
+h2{font-size:1.05rem;font-weight:700;letter-spacing:.045em;text-transform:uppercase;margin:0 0 10px}
 p{margin:0;color:var(--muted)}
-.status{margin-top:16px;color:var(--accent)}
+.status{font-size:.8rem}
 .status:empty{display:none}
-.stats{margin-block:28px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
-.card{background:var(--panel);padding:16px 21px;border:1px solid var(--border);border-radius:8px}
-.stats .card strong{display:block;color:var(--accent);font-size:29px;font-variant-numeric:tabular-nums}
-.card span{color:var(--muted)}
-.filters{display:flex;flex-wrap:wrap;gap:12px 20px;margin-block:0 18px}
-label{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--muted)}
-select{font:inherit;background:var(--panel);color:var(--ink);border:1px solid var(--border);padding:8px;border-radius:6px;max-width:100%}
-.layout{display:grid;grid-template-columns:1fr minmax(210px,270px);gap:22px;align-items:start}
-.day{margin:16px 0 6px;font-size:15px;color:var(--accent)}
-.raid,.bar-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border)}
-.raid small{display:block;color:var(--muted)}
-.raid>span,.bar-row>span{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted);font-size:14px}
+.stats{margin-block:24px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.card{background:var(--card-bg);padding:16px;border:1px solid var(--card-border);border-radius:12px}
+.stats .card{position:relative;min-width:0;border-radius:10px}
+.stats .card::before{content:"";position:absolute;inset:0 auto auto 0;width:38px;height:1px;background:var(--foreground)}
+.stats .card strong{display:block;font-size:clamp(1.45rem,2vw,2.1rem);font-variant-numeric:tabular-nums;letter-spacing:.025em;line-height:1.1}
+.stats .card span{display:block;margin-top:8px;color:var(--muted);font-size:.7rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+.filters{display:flex;flex-wrap:wrap;gap:8px 20px;margin-block:0 16px}
+label{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--muted);font-size:.8rem}
+select{font:inherit;background:var(--input-bg);color:var(--muted-strong);border:1px solid var(--card-border);padding:8px 12px;border-radius:999px;max-width:100%;min-height:40px}
+.layout{display:grid;grid-template-columns:1fr minmax(210px,270px);gap:14px;align-items:start}
+.day{margin:14px 0 0;padding:6px 0;border-bottom:1px solid var(--card-border);font-size:.74rem;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.raid,.bar-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--card-border)}
+.raid strong,.bar-row strong{font-weight:600}
+.raid small{display:block;color:var(--muted);font: .75rem var(--mono-font)}
+.raid>span,.bar-row>span{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted-strong);font-size:.8rem}
 aside .bar-row:last-child,.day+ul li:last-child{border-bottom:0}
 ul{padding:0;margin:0;list-style:none}
 [hidden]{display:none!important}
-@media(max-width:720px){.layout{grid-template-columns:1fr}main{padding-block:27px}.stats{gap:7px}.card{padding:12px;font-size:13px}.stats .card strong{font-size:22px}}
+@media(max-width:720px){
+  .layout{grid-template-columns:1fr}
+  main{padding-block:26px}
+  .stats{gap:7px}
+  .stats .card{padding:12px 8px}
+  .stats .card strong{font-size:clamp(1rem,4vw,1.35rem)}
+  .stats .card span{font-size:.66rem;letter-spacing:.025em}
+}
 </style>
 </head>
 <body>
-<header><div><span class="brand">Tarkov Stats</span><a href="https://tarkovstats.ru/" rel="noreferrer">Перейти на сайт ↗</a></div></header>
+<header><div><span class="brand">Tarkov Stats</span><a class="site-link" href="https://tarkovstats.ru/" rel="noreferrer">На сайт ↗</a></div></header>
 <main>
-<h1>Мои рейды</h1>
-<p>История рейдов из логов Escape from Tarkov.</p>
-<p id="status" class="status" role="status">Загружаем журнал…</p>
+<div class="heading">
+  <h1>Мои рейды</h1>
+  <p id="status" class="status" role="status">Загружаем журнал…</p>
+</div>
 <div class="stats" aria-label="Сводка по выбранным рейдам">
   <div class="card"><strong id="total">—</strong><span>Рейды</span></div>
   <div class="card"><strong id="minutes">—</strong><span>Время по рейдам с завершением</span></div>
