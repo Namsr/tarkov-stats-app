@@ -1,0 +1,10 @@
+/target/
+/.env
+/.env.*
+/Logs/
+/*.log
+*.db
+*.db-*
+*.sqlite*
+*.pem
+*.key
