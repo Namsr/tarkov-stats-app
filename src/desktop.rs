@@ -132,6 +132,20 @@ impl Stats {
     }
 }
 
+fn journal_revision(db: &rusqlite::Connection) -> rusqlite::Result<(u64, i64)> {
+    Ok((
+        db.total_changes(),
+        db.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+    ))
+}
+
+fn map_anchor(previous: &[(String, u32)], top: usize, maps: &[(String, u32)]) -> usize {
+    previous
+        .get(top)
+        .and_then(|(id, _)| maps.iter().position(|m| m.0 == *id))
+        .unwrap_or(top.min(maps.len().saturating_sub(1)))
+}
+
 fn rank_maps(
     stats: &BTreeMap<String, Stats>,
     mode: usize,
@@ -141,8 +155,7 @@ fn rank_maps(
         .iter()
         .map(|(slug, v)| (slug.clone(), v.raids))
         .collect();
-    // Keep the complete PvE catalogue. Short lists retain the remaining maps at the bottom.
-    if mode != ARENA && (mode == 3 || counts.len() < 5) {
+    if mode != ARENA {
         for (slug, _, _) in MAPS {
             counts.entry((*slug).to_owned()).or_default();
         }
@@ -267,7 +280,10 @@ struct Journal {
     raids: Vec<RaidRow>,
     status: String,
     summary: [Stats; 3],
+    period_label: HWND,
     period: HWND,
+    regular_period: usize,
+    db_revision: Option<(u64, i64)>,
     season_picker: HWND,
     season_start: NaiveDate,
     role: usize,
@@ -356,6 +372,7 @@ fn label(key: &str) -> &str {
     match key {
         "arena-bay5" => return "Bay 5",
         "arena-bowl" => return "Bowl",
+        "arena-equator" => return "Equator",
         "arena-autoservice" => return text("Автосервис", "Auto Service"),
         _ => {}
     }
@@ -576,7 +593,10 @@ unsafe extern "system" fn handle_message(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    if wp == 0 && matches!(message, WM_DRAWITEM | WM_MEASUREITEM) && tray::menu_draw(message, lp) {
+    if wp == 0
+        && matches!(message, WM_DRAWITEM | WM_MEASUREITEM)
+        && (tray::menu_draw(message, lp) || map_menu_draw(message, lp))
+    {
         return 1;
     }
     if tray::handle(window, message, wp, lp) {
@@ -738,6 +758,16 @@ fn set_caption(window: HWND, title: &str) {
     }
 }
 
+fn set_period(control: HWND, index: usize) {
+    unsafe {
+        // Avoid native intermediate painting during the owner-drawn selection change.
+        SendMessageW(control, WM_SETREDRAW, 0, 0);
+        SendMessageW(control, CB_SETCURSEL, index, 0);
+        SendMessageW(control, WM_SETREDRAW, 1, 0);
+        InvalidateRect(control, ptr::null(), 0);
+    }
+}
+
 fn add_option(window: HWND, text: &str) {
     unsafe { SendMessageW(window, CB_ADDSTRING, 0, wide(text).as_ptr() as LPARAM) };
 }
@@ -804,6 +834,10 @@ unsafe extern "system" fn toggle_style(
                     7 => text("Ошибка передачи данных", "Upload failed"),
                     _ => text("Аккаунт не подключён", "No account connected"),
                 },
+                COMBAT if !crate::windows::combat_details_enabled() => text(
+                    "Без имён, оружия и дистанции",
+                    "No names, weapons or distances",
+                ),
                 COMBAT => text(
                     "Имена, оружие и попадания локально",
                     "Names, weapons and hits stored locally",
@@ -1051,6 +1085,23 @@ impl Journal {
         keep_running: bool,
         demo: bool,
     ) -> Result<Self, &'static str> {
+        // Native UI Automation associates a combo with the preceding static label.
+        let period_label = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                wide(text("Период", "Period")).as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                0,
+                0,
+                window,
+                184 as HMENU,
+                instance,
+                ptr::null(),
+            )
+        };
         let period = child(
             window,
             instance,
@@ -1302,6 +1353,9 @@ impl Journal {
             status: String::new(),
             summary: Default::default(),
             period,
+            period_label,
+            regular_period: 0,
+            db_revision: None,
             season_picker,
             season_start,
             role: 0,
@@ -1877,6 +1931,7 @@ impl Journal {
             return;
         }
         crate::windows::set_english(english);
+        set_caption(self.period_label, text("Период", "Period"));
 
         self.update_label();
         if !self.demo {
@@ -1994,11 +2049,18 @@ impl Journal {
                     _ => text("Синхронизация включена", "Sync enabled"),
                 }
             };
-            let mut rows = rows(&app.db, false).ok()?;
-            rows.extend_from_slice(&app.arena);
-            Some((status, rows, app.sync))
+            // Arena is loaded once at startup. Track both local and external SQLite writes.
+            let revision = journal_revision(&app.db).ok();
+            let raids = if revision.is_some() && self.db_revision == revision {
+                None
+            } else {
+                let mut raids = rows(&app.db, false).ok()?;
+                raids.extend_from_slice(&app.arena);
+                Some(raids)
+            };
+            Some((status, raids, app.sync, revision))
         });
-        if let Some((status, raids, account)) = snapshot {
+        if let Some((status, raids, account, revision)) = snapshot {
             if self.account != account {
                 self.account = account;
                 self.update_sync_hint();
@@ -2014,8 +2076,11 @@ impl Journal {
                 self.status = status.into();
                 unsafe { InvalidateRect(window, ptr::null(), 0) };
             }
-            if self.raids != raids || self.today != Local::now().date_naive() {
+            self.db_revision = revision;
+            if let Some(raids) = raids.filter(|raids| *raids != self.raids) {
                 self.raids = raids;
+                self.filter(window);
+            } else if self.today != Local::now().date_naive() {
                 self.filter(window);
             }
         }
@@ -2069,6 +2134,7 @@ impl Journal {
                 SendMessageW(control, WM_SETREDRAW, 0, 0);
             }
         }
+        let top = unsafe { SendMessageW(self.maps, LVM_GETTOPINDEX, 0, 0) } as usize;
         self.entries.clear();
         for (raid_index, raid) in self.raids.iter().enumerate() {
             let Ok(start) = DateTime::parse_from_rfc3339(&raid.started_at) else {
@@ -2107,7 +2173,17 @@ impl Journal {
             if day == self.today {
                 self.summary[2].add(raid, length);
             }
-            let mut details = format!("{} · {}", result_label(raid), duration_label(raid));
+            let mut details = if let Some(m) = &raid.arena {
+                format!(
+                    "{}: {} · {}: {}",
+                    text("Смерти", "Deaths"),
+                    m.deaths,
+                    text("Время", "Time"),
+                    duration_label(raid)
+                )
+            } else {
+                format!("{} · {}", result_label(raid), duration_label(raid))
+            };
             if raid.reconnects > 0 {
                 details.push_str(&format!(
                     "  ·  {} {}",
@@ -2122,12 +2198,14 @@ impl Journal {
                     ));
                 }
             }
-            details.push_str(&format!(
-                " · {} · {} {}",
-                role_label(raid),
-                text("Убийства", "Kills"),
-                kill_count(raid)
-            ));
+            if raid.arena.is_none() {
+                details.push_str(&format!(
+                    " · {} · {} {}",
+                    role_label(raid),
+                    text("Убийства", "Kills"),
+                    kill_count(raid)
+                ));
+            }
             self.entries.push(raid_index);
             list_row(
                 self.history,
@@ -2142,19 +2220,10 @@ impl Journal {
             );
         }
         let maps = rank_maps(&self.map_stats, self.mode, self.chosen.as_deref());
-        let reordered = self
-            .ranked_maps
-            .iter()
-            .map(|m| &m.0)
-            .ne(maps.iter().map(|m| &m.0));
+        let anchor = map_anchor(&self.ranked_maps, top, &maps);
         self.ranked_maps = maps;
         for (index, (slug, count)) in self.ranked_maps.iter().enumerate() {
             list_row(self.maps, index, &[label(slug), &count.to_string()]);
-        }
-        if reordered && !self.ranked_maps.is_empty() {
-            unsafe {
-                SendMessageW(self.maps, LVM_ENSUREVISIBLE, 0, 0);
-            }
         }
         self.calendar_start =
             self.month - Days::new(self.month.weekday().num_days_from_monday().into());
@@ -2191,6 +2260,10 @@ impl Journal {
                 let old = SendMessageW(control, LVM_GETITEMCOUNT, 0, 0) as usize;
                 for i in (len..old).rev() {
                     SendMessageW(control, LVM_DELETEITEM, i, 0);
+                }
+                // Scroll while redraw is suspended so ListView cannot copy stale tiles.
+                if control == self.maps && anchor != top && len > 0 {
+                    scroll::restore_top(self.maps, self.bars[1], anchor);
                 }
                 SendMessageW(control, WM_SETREDRAW, 1, 0);
                 InvalidateRect(control, ptr::null(), 0);
@@ -2320,13 +2393,14 @@ impl Journal {
                     (id, 0) if (MODE..MODE + 5).contains(&id) => {
                         let mode = (id - MODE) as usize;
                         if self.mode != mode || self.base_mode != mode {
-                            self.mode = mode;
-                            self.base_mode = mode;
-                            if mode == 2 {
-                                SendMessageW(self.period, CB_SETCURSEL, 2, 0);
-                            } else if SendMessageW(self.period, CB_GETCURSEL, 0, 0) == 2 {
-                                SendMessageW(self.period, CB_SETCURSEL, 0, 0);
+                            let current = SendMessageW(self.period, CB_GETCURSEL, 0, 0) as usize;
+                            if mode == 2 && self.base_mode != 2 {
+                                self.regular_period = current;
+                                set_period(self.period, 2);
+                            } else if self.base_mode == 2 && mode != 2 {
+                                set_period(self.period, self.regular_period);
                             }
+                            self.base_mode = mode;
                             self.month = self.today.with_day(1).unwrap();
                             self.chosen = None;
                             self.selected_day = None;
@@ -2727,6 +2801,30 @@ impl Journal {
                 },
                 WM_NOTIFY => {
                     let notification = &*(lp as *const NMHDR);
+                    if notification.idFrom == SEASON as usize && notification.code == DTN_DROPDOWN {
+                        let calendar =
+                            SendMessageW(self.season_picker, DTM_GETMONTHCAL, 0, 0) as HWND;
+                        if !calendar.is_null() {
+                            // The themed calendar ignores MCM_SETCOLOR.
+                            SetWindowTheme(calendar, w!(""), w!(""));
+                            for (part, color) in [
+                                (MCSC_BACKGROUND, PANEL),
+                                (MCSC_MONTHBK, PANEL),
+                                (MCSC_TEXT, TEXT),
+                                (MCSC_TITLEBK, 0x9e958a),
+                                (MCSC_TITLETEXT, BACKGROUND),
+                                (MCSC_TRAILINGTEXT, MUTED),
+                            ] {
+                                SendMessageW(
+                                    calendar,
+                                    MCM_SETCOLOR,
+                                    part as usize,
+                                    color as LPARAM,
+                                );
+                            }
+                        }
+                        return Some(0);
+                    }
                     if notification.idFrom == SEASON as usize
                         && notification.code == DTN_DATETIMECHANGE
                     {
@@ -3603,6 +3701,61 @@ impl Journal {
 mod dashboard_tests {
     use super::*;
     #[test]
+    fn journal_revision_tracks_new_rows_and_updates() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE raids (id TEXT, map TEXT)")
+            .unwrap();
+        let initial = journal_revision(&db).unwrap();
+        assert_eq!(initial, journal_revision(&db).unwrap());
+        db.execute_batch("INSERT INTO raids VALUES ('1','woods')")
+            .unwrap();
+        let added = journal_revision(&db).unwrap();
+        assert_ne!(initial, added);
+        db.execute_batch("UPDATE raids SET map='customs'").unwrap();
+        assert_ne!(added, journal_revision(&db).unwrap());
+    }
+
+    #[test]
+    fn catalogue_includes_zero_counts_only_for_eft() {
+        for n in [0, 1, 4, 5, 6] {
+            let stats = MAPS
+                .iter()
+                .take(n)
+                .map(|(slug, _, _)| {
+                    (
+                        slug.to_string(),
+                        Stats {
+                            raids: 1,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            for mode in 0..ARENA {
+                let maps = rank_maps(&stats, mode, None);
+                assert_eq!(maps.len(), MAPS.len());
+                assert_eq!(maps.iter().filter(|m| m.1 == 1).count(), n);
+                assert!(maps[n..].iter().all(|m| m.1 == 0));
+            }
+            assert_eq!(rank_maps(&stats, ARENA, None).len(), n);
+        }
+    }
+
+    #[test]
+    fn map_scroll_tracks_identity_and_clamps_missing_rows() {
+        let previous = [
+            ("woods".into(), 10),
+            ("labs".into(), 8),
+            ("factory".into(), 1),
+        ];
+        let next = [("labs".into(), 5), ("woods".into(), 3)];
+        assert_eq!(map_anchor(&previous, 0, &next), 1);
+        assert_eq!(map_anchor(&previous, 1, &next), 0);
+        assert_eq!(map_anchor(&previous, 2, &next), 1);
+        assert_eq!(map_anchor(&previous, 2, &[]), 0);
+    }
+
+    #[test]
     fn map_order_uses_filtered_totals() {
         let stats = [
             ("customs", 17),
@@ -3624,7 +3777,7 @@ mod dashboard_tests {
         .collect();
         let pvp = rank_maps(&stats, 2, None);
         assert_eq!(pvp[0].0, "customs");
-        assert_eq!(pvp.len(), 5);
+        assert_eq!(pvp.len(), MAPS.len());
         let pve = rank_maps(&BTreeMap::new(), 3, None);
         assert_eq!(pve.len(), MAPS.len());
         assert!(pve.iter().all(|m| m.1 == 0));

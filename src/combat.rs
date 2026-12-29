@@ -398,7 +398,15 @@ pub struct Kill {
 }
 
 impl Kill {
-    pub fn status(&mut self, raw: &str) {
+    pub fn status(&mut self, raw: &str, details: bool) {
+        let line = raw.to_lowercase().replace('ё', "е");
+        let body = body_part(&line);
+        if self.hit.is_none() {
+            self.hit = body.map(str::to_owned);
+        }
+        if !details {
+            return;
+        }
         if self.weapon.is_none()
             && let Some((_, tail)) = raw.split_once(['(', '['])
             && let Some((weapon, _)) = tail.split_once(',')
@@ -425,11 +433,6 @@ impl Kill {
             {
                 self.weapon = Some(weapon);
             }
-        }
-        let line = raw.to_lowercase().replace('ё', "е");
-        let body = body_part(&line);
-        if self.hit.is_none() {
-            self.hit = body.map(str::to_owned);
         }
         let clean = line.trim_end_matches([')', ']', '.', ' ']);
         if let Some(prefix) = clean.strip_suffix(['м', 'm']) {

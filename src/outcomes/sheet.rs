@@ -7,6 +7,9 @@ const COLS: usize = 4;
 const INTERVAL_MS: u128 = 250;
 
 pub(crate) fn enabled() -> bool {
+    if !crate::windows::combat_details_enabled() {
+        return false;
+    }
     static START: OnceLock<Option<Instant>> = OnceLock::new();
     START
         .get_or_init(|| {
