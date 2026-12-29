@@ -297,6 +297,37 @@ impl Canvas {
             }
         }
     }
+    pub fn ghost(&self, value: &str, r: RECT, font: HFONT) {
+        // Small symmetric kernel, using the cached text layout for all taps.
+        for (dx, dy, alpha) in [
+            (0, 0, 0.085),
+            (-1, 0, 0.055),
+            (1, 0, 0.055),
+            (0, 1, 0.045),
+            (0, -1, 0.045),
+            (-2, 0, 0.025),
+            (2, 0, 0.025),
+        ] {
+            unsafe {
+                self.surface.brush.SetOpacity(alpha);
+            }
+            self.text(
+                value,
+                RECT {
+                    left: r.left + dx,
+                    right: r.right + dx,
+                    top: r.top + dy,
+                    bottom: r.bottom + dy,
+                },
+                font,
+                MUTED,
+                false,
+            );
+        }
+        unsafe {
+            self.surface.brush.SetOpacity(1.0);
+        }
+    }
     pub fn map(&self, i: usize, x: i32, y: i32, width: i32) {
         let mut maps = self.surface.maps.borrow_mut();
         let (atlas, slot) = if i >= MAP_TILES.len() / MAP_TILE_BYTES {
