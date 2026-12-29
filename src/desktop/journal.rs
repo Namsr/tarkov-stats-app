@@ -301,7 +301,12 @@ impl Journal {
                     },
                 );
             }
-            set_caption(self.site, text("Войти", "Sign in"));
+            let account_label = if self.demo {
+                text("Войти", "Sign in").to_owned()
+            } else {
+                crate::app_auth::label()
+            };
+            set_caption(self.site, &account_label);
             for (i, &m) in self.modes.iter().enumerate() {
                 set_caption(m, mode_name(i));
             }

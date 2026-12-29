@@ -22,12 +22,16 @@ fn load(data: &Shared, mode: &str, map: Option<&str>) -> Option<String> {
     }
 
     for (key, label) in [
-        ("today", text("Сегодня", "Today")),
-        ("yesterday", text("Вчера", "Yesterday")),
+        ("today", text("Сегодня (UTC)", "Today (UTC)")),
+        ("yesterday", text("Вчера (UTC)", "Yesterday (UTC)")),
     ] {
         body.push_str(label);
         body.push_str(":\n");
-        for (n, row) in response[key].as_array()?.iter().take(3).enumerate() {
+        let day = response[key].as_array()?;
+        if day.is_empty() {
+            body.push_str(text("Недостаточно данных.\n", "Not enough data.\n"));
+        }
+        for (n, row) in day.iter().take(3).enumerate() {
             let map = row["map"]
                 .as_str()?
                 .chars()
