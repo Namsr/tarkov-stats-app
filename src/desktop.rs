@@ -410,8 +410,8 @@ pub fn run(
         let reply = show_message(
             ptr::null_mut(),
             text(
-                "Передавать статистику новых рейдов (карты, время, режим, исход, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
-                "Share statistics for new raids (maps, time, mode, outcomes, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+                "Передавать статистику новых рейдов (карты, время, режим, исход, опыт, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                "Share statistics for new raids (maps, time, mode, outcomes, XP, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
             ),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         );
@@ -2548,8 +2548,8 @@ impl Journal {
                                 show_message(
                                     window,
                                     text(
-                                        "Передавать статистику новых рейдов (карты, время, режим, исход, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
-                                        "Share statistics for new raids (maps, time, mode, outcomes, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+                                        "Передавать статистику новых рейдов (карты, время, режим, исход, опыт, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                                        "Share statistics for new raids (maps, time, mode, outcomes, XP, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
                                     ),
                                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                                 ) == IDYES

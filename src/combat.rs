@@ -16,6 +16,8 @@ pub struct Stats {
     pub meters: Option<u32>,
     pub seconds: Option<u32>,
     pub xp: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmc_level: Option<u32>,
     pub headshots: Option<u32>,
     pub health_centi: Option<u32>,
     pub fractures: Option<u32>,
@@ -200,6 +202,7 @@ impl Stats {
             self.meters,
             self.seconds,
             self.xp,
+            self.pmc_level,
             self.headshots,
             self.health_centi,
             self.fractures,
@@ -322,6 +325,7 @@ impl Confirm {
             field!(meters);
             field!(seconds);
             field!(xp);
+            field!(pmc_level);
             field!(damage);
         }
         self.previous = Some(s);
