@@ -241,12 +241,32 @@ fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
             text("Урон по телу", "Body damage"),
             c.and_then(|c| c.damage),
         ),
+        (
+            text("Поглощено бронёй", "Absorbed by armor"),
+            c.and_then(|c| c.armor_damage),
+        ),
         (text("Выстрелов", "Shots"), c.and_then(|c| c.shots)),
         (text("Попаданий", "Hits"), c.and_then(|c| c.hits)),
+        (
+            text("Смертельных попаданий", "Fatal hits"),
+            c.and_then(|c| c.fatal_hits),
+        ),
     ] {
         rows.push((name.to_owned(), num(n)));
     }
     if let Some(c) = c {
+        if let Some(bp) = c.accuracy_bp {
+            rows.push((
+                text("Общая точность (игра)", "Accuracy (game)").into(),
+                format!(
+                    "{} %",
+                    format!("{:.2}", bp as f64 / 100.)
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .replace(".", text(",", "."))
+                ),
+            ));
+        }
         if let (Some(h), Some(s)) = (c.hits, c.shots)
             && s > 0
         {

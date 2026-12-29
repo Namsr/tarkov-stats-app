@@ -13,6 +13,12 @@ pub struct Stats {
     pub shots: Option<u32>,
     pub hits: Option<u32>,
     pub damage: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor_damage: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatal_hits: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_bp: Option<u32>,
     pub meters: Option<u32>,
     pub seconds: Option<u32>,
     pub xp: Option<u32>,
@@ -230,6 +236,9 @@ impl Stats {
             self.shots,
             self.hits,
             self.damage,
+            self.armor_damage,
+            self.fatal_hits,
+            self.accuracy_bp,
             self.meters,
             self.seconds,
             self.xp,

@@ -162,7 +162,9 @@ impl Page {
         if let Some(xp) = self.gained() {
             s.xp = Some(xp);
         }
-        s.progress = s.xp.and_then(|xp| self.progress(xp));
+        if let Some(progress) = s.xp.and_then(|xp| self.progress(xp)) {
+            s.progress = Some(progress);
+        }
         // The base award precedes the first multiplication sign in the footer.
         if let Some(base) = self.base_xp() {
             s.xp_parts.insert("base".into(), base);

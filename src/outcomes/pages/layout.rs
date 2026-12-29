@@ -271,7 +271,7 @@ fn pmc_consensus(primary: &str, second: &str, third: &str) -> String {
             .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
         && primary.bytes().zip(second.bytes()).all(|(a, b)| {
             a == b
-                || [b"1Il".as_slice(), b"8Be", b"O0", b"S5", b"Z2"]
+                || [b"1Il".as_slice(), b"8Be", b"O0", b"S5", b"Z2", b"1d"]
                     .iter()
                     .any(|set| set.contains(&a) && set.contains(&b))
         })
@@ -451,6 +451,39 @@ impl Session {
                     }
                 }
             }
+            // Re-read a decimal range independently: the slashed zero often becomes a six.
+            if let Some(raw) = d
+                .distance
+                .as_ref()
+                .filter(|v| v.contains('6') && v.len() >= 3)
+                && let Some(reader) = readers.last()
+            {
+                let retry = |scale| {
+                    let mut line = p.region(1084, 246 + y - 18, 333, 36, scale);
+                    for v in &mut line.gray {
+                        *v = v.saturating_sub(110).saturating_mul(2);
+                    }
+                    line.words(reader)
+                        .ok()?
+                        .into_iter()
+                        .map(|w| w.2.replace(',', "."))
+                        .find(|v| {
+                            let digits = raw.replace('.', "");
+                            v.split_once('.').is_some_and(|(_, tail)| tail.len() == 1)
+                                && v.len() == digits.len() + 1
+                                && v != raw
+                                && v.bytes()
+                                    .filter(|b| *b != b'.')
+                                    .zip(digits.bytes())
+                                    .all(|(a, b)| a == b || (a == b'0' && b == b'6'))
+                        })
+                };
+                if let Some(first) = retry(3)
+                    && retry(4).as_ref() == Some(&first)
+                {
+                    d.distance = Some(first);
+                }
+            }
             let pmc = matches!(kind, "USEC" | "BEAR" | "PMC");
             if !self.omit_details && d.name.is_none() {
                 let mut options = names
@@ -499,7 +532,7 @@ impl Session {
                     && let Some(reader) = readers.last()
                 {
                     let retry = |scale, offset| {
-                        let mut crop = p.region(513, 246 + y - 17, 275, 34, scale);
+                        let mut crop = p.region(513, 246 + y - 18, 275, 36, scale);
                         if offset > 0 {
                             for pixel in &mut crop.gray {
                                 *pixel = pixel.saturating_sub(offset).saturating_mul(2);
@@ -513,9 +546,19 @@ impl Session {
                             .collect::<String>()
                             .replace(['—', '–'], "_")
                     };
-                    let second = retry(3, 0);
+                    let normalize = |v: String| {
+                        if primary.contains('_')
+                            && v.replace('-', "_").matches('_').count()
+                                == primary.matches('_').count()
+                        {
+                            v.replace('-', "_")
+                        } else {
+                            v
+                        }
+                    };
+                    let second = normalize(retry(3, 0));
                     if second.len() == primary.len() && second != primary {
-                        d.name = Some(pmc_consensus(primary, &second, &retry(4, 110)));
+                        d.name = Some(pmc_consensus(primary, &second, &normalize(retry(2, 110))));
                     }
                 }
             }
@@ -595,7 +638,7 @@ impl Session {
         }
         let mut best = Stats::default();
         let mut kind = "";
-        let mut terminal = false;
+        let mut menu = false;
         for reader in readers {
             let Ok(mut lines) = p.lines(reader) else {
                 continue;
@@ -631,19 +674,23 @@ impl Session {
                 "опыта получено",
                 "exp received",
                 "experience received",
-            ]) && ended
-                || self.seen
-                    && has(&["убежище", "hideout"])
-                    && has(&["торговля", "trading", "персонаж", "character"])
-                    && !ended
+            ]) && (ended || has(&["боевой опыт", "combat experience", "combat exp"]))
             {
-                if ended && self.xp_kills.is_none() {
-                    p.read_experience(readers, &mut self.confirmed.result);
+                self.seen = true;
+                p.read_experience(readers, &mut self.confirmed.result);
+                if self.xp_kills.is_none() || self.confirmed.result.headshots.is_none() {
                     let [kills, headshots] = experience_total(p, readers);
-                    self.xp_kills = kills;
+                    self.xp_kills = kills.or(self.xp_kills);
                     self.confirmed.result.headshots = headshots.or(self.confirmed.result.headshots);
                 }
-                terminal = true;
+                return "end";
+            }
+            if self.seen
+                && has(&["убежище", "hideout"])
+                && has(&["торговля", "trading", "персонаж", "character"])
+                && !ended
+            {
+                menu = true;
                 continue;
             }
             if !ended
@@ -732,7 +779,11 @@ impl Session {
             }
         }
         self.confirmed.observe(best);
-        if terminal { "end" } else { kind }
+        if menu && kind.is_empty() {
+            "menu"
+        } else {
+            kind
+        }
     }
 }
 #[cfg(test)]
@@ -993,15 +1044,38 @@ impl Page {
                 .join(" ")
                 .to_lowercase()
                 .replace('ё', "е");
-            if label == "боеприпасов израсходовано" && s.shots.is_none() {
-                s.shots = self
-                    .number_range(1140, y - 15, 105, 30, 11, 16)
-                    .filter(|v| *v < 10000);
+            let value = self.small_number(y);
+            // Never interpret the fractional tail of a distance or accuracy as an integer.
+            if label.contains("общая точность")
+                || label.contains("overall accuracy")
+                || label == "accuracy"
+            {
+                if let Some(bp) = value
+                    .as_deref()
+                    .and_then(|v| match v {
+                        "0" => Some(0),
+                        "1" => Some(10000),
+                        _ => fixed(v, 4),
+                    })
+                    .filter(|v| *v <= 10000)
+                {
+                    s.accuracy_bp = Some(bp);
+                }
+                continue;
             }
-            let Some(value) = self.small_number(y) else {
+            let decimal = label.contains("здоровья восстановлено")
+                || label.contains("health restored")
+                || label.contains("км пройдено")
+                || label.contains("distance traveled");
+            let Some(value) = value.or_else(|| {
+                if decimal {
+                    return None;
+                }
+                self.number_range(1140, y - 15, 105, 30, 11, 16)
+                    .map(|v| v.to_string())
+            }) else {
                 continue;
             };
-
             if label.contains("здоровья восстановлено") || label.contains("health restored")
             {
                 if let Some(v) = fixed(&value, 2) {
@@ -1031,6 +1105,17 @@ impl Page {
                 "damage dealt to the body",
             ]) {
                 &mut s.damage
+            } else if has(&[
+                "урон поглощенный броней",
+                "урон поглощённый бронёй",
+                "damage absorbed by armor",
+                "damage absorbed by armour",
+                "damage dealt to armor",
+            ]) {
+                &mut s.armor_damage
+            } else if has(&["смертельных попаданий", "fatal hits", "lethal hits"]) && n <= 1000
+            {
+                &mut s.fatal_hits
             } else if has(&["переломов", "fractures"]) {
                 &mut s.fractures
             } else if has(&["тел обыскано", "bodies looted", "bodies searched"]) {
@@ -1364,4 +1449,58 @@ fn local_page_storage_replay() {
         let img = load_frame(&out.join("TarkovStatsApp/Autoscreen"), &file);
         assert!(img.w > 0 && img.h > 0);
     }
+}
+#[test]
+#[ignore = "uses the local screenshot setting and saved example pages with an isolated LOCALAPPDATA"]
+fn rapid_menu_replay() {
+    let out = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(out.ends_with("raid-capture-qa"));
+    let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
+    let end = Utc::now();
+    let mut collector = Collector::start(end, Instant::now());
+    for name in ["outcome", "kills", "stats", "end"] {
+        let page = load_frame(&root, &format!("{name}-1798564550900.png"));
+        if name == "end" {
+            let mut blank = load_frame(&root, "stats-1798564550900.png");
+            blank.gray.fill(245);
+            assert!(
+                collector
+                    .tx
+                    .as_ref()
+                    .unwrap()
+                    .send((Instant::now(), blank))
+                    .is_ok()
+            );
+        }
+        assert!(
+            collector
+                .tx
+                .as_ref()
+                .unwrap()
+                .send((Instant::now(), page))
+                .is_ok()
+        );
+    }
+    drop(collector.tx.take());
+    let stats = collector.worker.join().unwrap();
+
+    assert_eq!(
+        (stats.kills, stats.shots, stats.hits, stats.damage),
+        (Some(3), Some(96), Some(13), Some(345))
+    );
+    assert_eq!(
+        (stats.armor_damage, stats.fatal_hits, stats.accuracy_bp),
+        (Some(226), Some(3), Some(900))
+    );
+    assert!(stats.details[0].name.as_ref().unwrap().starts_with('d'));
+    assert_eq!(stats.details[0].distance.as_deref(), Some("60.1"));
+    let dir = out.join("TarkovStatsApp/Autoscreen");
+    assert!(
+        !dir.join(format!("end-{}.png", end.timestamp_millis()))
+            .exists()
+    );
+    assert!(std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+        let file = e.file_name().to_string_lossy().into_owned();
+        file.starts_with("unknown-") && file.ends_with(&format!("-{}.png", end.timestamp_millis()))
+    }));
 }
