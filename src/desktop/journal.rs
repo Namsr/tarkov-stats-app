@@ -1,4 +1,21 @@
 use super::*;
+
+// The account button is owner drawn; its actual HWND caption is the handoff
+// code/status set by refresh(), not a permanently hard-coded sign-in label.
+fn account_button_presentation(caption: &str) -> (String, bool) {
+    let sign_in = text("Войти", "Sign in");
+    let account = text("Аккаунт", "Account");
+    let caption = if caption.is_empty() { sign_in } else { caption };
+    let icon = caption == sign_in || caption == account;
+    (
+        if icon {
+            format!("      {caption}")
+        } else {
+            caption.to_owned()
+        },
+        icon,
+    )
+}
 pub(super) const DAY_TIP: u32 = WM_APP + 47;
 pub(super) unsafe extern "system" fn day_events(
     hwnd: HWND,
@@ -565,8 +582,16 @@ impl Journal {
         if id == SETTINGS && !self.settings_open {
             render::gear(dc, 20., 18., c, if hot { BORDER } else { base });
         } else {
+            let (site_title, site_icon) = if id == SITE {
+                let mut value = [0u16; 64];
+                let n = unsafe { GetWindowTextW(self.site, value.as_mut_ptr(), value.len() as i32) }
+                    .max(0) as usize;
+                account_button_presentation(&String::from_utf16_lossy(&value[..n]))
+            } else {
+                (String::new(), false)
+            };
             let title = match id {
-                SITE => text("      Войти", "      Sign in").to_owned(),
+                SITE => site_title,
                 SETTINGS => "←".into(),
                 ABOUT => "?".into(),
                 EARLIER | KPREV => "‹".into(),
@@ -590,7 +615,7 @@ impl Journal {
                 }
                 _ => extra_label((id - ROLE) as usize).into(),
             };
-            if id == SITE {
+            if id == SITE && site_icon {
                 render::user_icon(dc, 17., 17., c, if hot { BORDER } else { base });
             }
             dc.text(
@@ -1148,5 +1173,26 @@ impl Journal {
                 a,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod account_button_tests {
+    use super::*;
+    #[test]
+    fn native_owner_draw_keeps_all_confirmation_digits_visible() {
+        let (caption, icon) = account_button_presentation("F3A10BCD");
+        assert_eq!(caption, "F3A10BCD");
+        assert!(
+            !icon,
+            "the code gets the entire 94px header, without the icon"
+        );
+        assert_eq!(
+            account_button_presentation(text("Войти", "Sign in")).1,
+            true
+        );
+        let (caption, icon) = account_button_presentation(text("Подключаем…", "Connecting…"));
+        assert!(!caption.is_empty());
+        assert!(!icon);
     }
 }
