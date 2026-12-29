@@ -278,7 +278,7 @@ fn paint_motion(list: HWND, m: Motion) -> bool {
 }
 // Keep native selection, scroll and hit testing. Paint the dirty rows in one
 // buffered pass so ListView cannot expose an erased background between them.
-fn paint_maps(list: HWND) -> bool {
+fn paint_list(list: HWND) -> bool {
     UI.with(|ui| unsafe {
         let Ok(ui) = ui.try_borrow() else {
             return false;
@@ -288,11 +288,22 @@ fn paint_maps(list: HWND) -> bool {
         GetClientRect(list, &mut client);
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(list, &mut ps);
-        let painted = if let Some(dc) = Canvas::begin(hdc, client, Layer::Locations) {
+        let history = list == j.history;
+        let layer = if history {
+            Layer::History
+        } else {
+            Layer::Locations
+        };
+        let painted = if let Some(dc) = Canvas::begin(hdc, client, layer) {
             fill(&dc, &logical(client), PANEL);
             let width = list_width_px(list);
             let first = SendMessageW(list, LVM_GETTOPINDEX, 0, 0) as usize;
-            for index in first..j.ranked_maps.len() {
+            let count = if history {
+                j.entries.len()
+            } else {
+                j.ranked_maps.len()
+            };
+            for index in first..count {
                 let mut row = RECT::default();
                 if SendMessageW(list, LVM_GETITEMRECT, index, &mut row as *mut _ as LPARAM) == 0
                     || row.top >= client.bottom
@@ -301,7 +312,21 @@ fn paint_maps(list: HWND) -> bool {
                 }
                 row.right = width;
                 if RectVisible(hdc, &row) != 0 {
-                    j.location_row(&dc, row, index);
+                    if history {
+                        let raid = &j.raids[j.entries[index]];
+                        if let Ok(start) = DateTime::parse_from_rfc3339(&raid.started_at) {
+                            j.history_row(
+                                &dc,
+                                logical(row),
+                                dip(width),
+                                raid,
+                                start.with_timezone(&Local),
+                                index,
+                            );
+                        }
+                    } else {
+                        j.location_row(&dc, row, index);
+                    }
                 }
             }
             true
@@ -325,11 +350,24 @@ unsafe extern "system" fn list_events(
 ) -> LRESULT {
     unsafe {
         let bar = data as HWND;
-        if GetDlgCtrlID(list) == MAPS_LIST as i32 {
-            if msg == WM_ERASEBKGND {
-                return 1;
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
+        if msg == WM_PAINT {
+            // Focus and selection changes can synchronously paint inside a mutable
+            // Journal borrow. Preserve the last frame until the owner is available.
+            if UI.with(|ui| ui.try_borrow().is_err()) {
+                defer_paint(list);
+                ValidateRect(list, ptr::null());
+                return 0;
             }
-            if msg == WM_PAINT && paint_maps(list) {
+            if GetDlgCtrlID(list) == HISTORY as i32
+                && let Some(m) = MOTION.get()
+                && paint_motion(list, m)
+            {
+                return 0;
+            }
+            if paint_list(list) {
                 return 0;
             }
         }
@@ -359,12 +397,6 @@ unsafe extern "system" fn list_events(
                     }
                     InvalidateRect(bar, ptr::null(), 0);
                 }
-                return 0;
-            }
-            if msg == WM_PAINT
-                && let Some(m) = MOTION.get()
-                && paint_motion(list, m)
-            {
                 return 0;
             }
             if matches!(

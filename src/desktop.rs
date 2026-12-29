@@ -66,6 +66,9 @@ struct Stats {
     counts: [u32; 5],
     kills: u32,
     known_kills: u32,
+    kd_raids: u32,
+    kd_kills: u32,
+    kd_deaths: u32,
     approx: bool,
     raids: u32,
     deaths: u32,
@@ -83,6 +86,11 @@ impl Stats {
         if let Some(k) = r.combat.as_ref().and_then(|c| c.kills) {
             self.kills += k;
             self.known_kills += 1;
+            if outcome_index(r).is_some() && r.arena.is_none() {
+                self.kd_raids += 1;
+                self.kd_kills += k;
+                self.kd_deaths += u32::from(r.outcome.as_deref() == Some("killed"));
+            }
         }
         if length.is_some() && actual(r).is_none() {
             self.approx = true;
@@ -99,6 +107,12 @@ impl Stats {
             self.seconds += t;
             self.timed += 1;
         }
+    }
+    fn kd(self) -> String {
+        if self.kd_deaths == 0 {
+            return "—".into();
+        }
+        format!("{:.2}", self.kd_kills as f64 / self.kd_deaths as f64)
     }
     fn rate(self) -> String {
         let known = self.wins + self.losses;
@@ -259,7 +273,25 @@ const TILE_MAPS: &[&str] = &[
 ];
 
 thread_local! {
+    static DEFERRED_PAINT: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static UI: RefCell<Option<Journal>> = const { RefCell::new(None) };
+}
+
+fn defer_paint(control: HWND) {
+    DEFERRED_PAINT.with_borrow_mut(|pending| {
+        if !pending.contains(&control) {
+            pending.push(control);
+        }
+    });
+}
+fn flush_paint(window: HWND) {
+    DEFERRED_PAINT.with_borrow_mut(|pending| unsafe {
+        for child in pending.drain(..) {
+            if child == window || IsChild(window, child) != 0 {
+                InvalidateRect(child, ptr::null(), 0);
+            }
+        }
+    });
 }
 
 const MAPS: &[(&str, &str, &str)] = &[
@@ -302,7 +334,9 @@ struct Journal {
     manual_check: bool,
     hover: Option<usize>,
     xp_animation: Option<std::time::Instant>,
-    kill_page: usize,
+    detail_offset: usize,
+    kill_wheel: i32,
+    filters: FilterMotion,
     chosen: Option<String>,
     modes: [HWND; 5],
     has_arena: bool,
@@ -526,6 +560,8 @@ pub fn run(
         }
         let mut message = MSG::default();
         loop {
+            // Keyboard shortcuts can change the view outside handle_message.
+            flush_paint(window);
             let result = GetMessageW(&mut message, ptr::null_mut(), 0, 0);
             if result <= 0 {
                 break;
@@ -722,11 +758,24 @@ unsafe extern "system" fn handle_message(
         }
     }
     UI.with(|slot| {
-        if let Ok(mut ui) = slot.try_borrow_mut()
-            && let Some(ui) = ui.as_mut()
-            && let Some(result) = ui.message(window, message, wp, lp)
-        {
-            return result;
+        if let Ok(mut ui) = slot.try_borrow_mut() {
+            let result = ui.as_mut().and_then(|j| j.message(window, message, wp, lp));
+            drop(ui);
+            flush_paint(window);
+            if let Some(result) = result {
+                return result;
+            }
+        } else if message == WM_PAINT || (message == WM_DRAWITEM && wp != 0 && lp != 0) {
+            // Avoid painting half-applied filters or spinning a nested dialog loop.
+            unsafe {
+                if message == WM_PAINT {
+                    ValidateRect(window, ptr::null());
+                    defer_paint(window);
+                } else {
+                    defer_paint((*(lp as *const DRAWITEMSTRUCT)).hwndItem);
+                }
+            }
+            return 1;
         }
         unsafe { DefWindowProcW(window, message, wp, lp) }
     })
@@ -800,7 +849,15 @@ fn set_font(window: HWND, font: HFONT) {
 
 fn set_caption(window: HWND, title: &str) {
     unsafe {
-        SetWindowTextW(window, wide(title).as_ptr());
+        let caption = wide(title);
+        let mut current = [0u16; 128];
+        if caption.len() > current.len() || {
+            let n =
+                GetWindowTextW(window, current.as_mut_ptr(), current.len() as i32).max(0) as usize;
+            current[..=n] != caption[..]
+        } {
+            SetWindowTextW(window, caption.as_ptr());
+        }
         InvalidateRect(window, ptr::null(), 0);
     }
 }
@@ -1400,7 +1457,9 @@ impl Journal {
             manual_check: false,
             hover: None,
             xp_animation: None,
-            kill_page: 0,
+            detail_offset: 0,
+            kill_wheel: 0,
+            filters: FilterMotion::default(),
             chosen: None,
             mode,
             modes,
@@ -2225,7 +2284,7 @@ impl Journal {
                 self.history,
                 LVM_SETITEMCOUNT,
                 self.entries.len(),
-                (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
+                LVSICF_NOINVALIDATEALL as LPARAM,
             );
             InvalidateRect(self.history, ptr::null(), 0);
         }
@@ -2282,6 +2341,7 @@ impl Journal {
             }
             self.highlighted_map.clone_from(&self.chosen);
         }
+        self.update_filter_motion(window);
         self.calendar_start =
             self.month - Days::new(self.month.weekday().num_days_from_monday().into());
         for (index, &control) in self.calendar.iter().enumerate() {
@@ -2430,10 +2490,27 @@ impl Journal {
             match message {
                 WM_SIZE => {
                     if wp as u32 != SIZE_MINIMIZED {
+                        let (w, h) = size(window);
+                        self.detail_offset = self.detail_offset.min(self.last_offset(w, h));
                         self.layout(window);
                     }
                 }
                 WM_PAINT => self.paint(window),
+                WM_MOUSEWHEEL
+                    if self.detail.is_some() && !self.settings_open && !self.show_stats =>
+                {
+                    let mut pt = POINT {
+                        x: lp as i16 as i32,
+                        y: (lp >> 16) as i16 as i32,
+                    };
+                    ScreenToClient(window, &mut pt);
+                    let (w, h) = size(window);
+                    let edge = ((w - 880) / 2).max(16);
+                    if (edge..w - edge).contains(&dip(pt.x)) && (345..h).contains(&dip(pt.y)) {
+                        self.scroll_kills(window, w, h, (wp >> 16) as i16 as i32);
+                    }
+                    return Some(0);
+                }
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.detail.is_some() => return Some(0),
                 DAY_TIP => self.day_tip(window, wp, lp != 0),
                 SHARE_DELETE_COMPLETE => {
@@ -2452,6 +2529,7 @@ impl Journal {
                         if wp != 0 { MB_OK } else { MB_OK | MB_ICONERROR },
                     );
                 }
+                WM_TIMER if wp == FILTER_TIMER => self.tick_filters(window),
                 WM_TIMER if wp == 4 => self.tick(window),
                 WM_TIMER if wp == FADE => {
                     if let Some((start, hiding)) = self.fade {
@@ -2612,8 +2690,9 @@ impl Journal {
                             && self.selected_day.is_none()
                         {
                             if !self.entries.is_empty() {
+                                scroll::cancel_history(self.history);
                                 let mut state = LVITEMW {
-                                    state: LVIS_SELECTED | LVIS_FOCUSED,
+                                    state: LVIS_FOCUSED,
                                     stateMask: LVIS_SELECTED | LVIS_FOCUSED,
                                     ..Default::default()
                                 };
@@ -2625,6 +2704,7 @@ impl Journal {
                                 );
                                 SendMessageW(self.history, LVM_ENSUREVISIBLE, 0, 0);
                                 focus_control(self.history);
+                                InvalidateRect(self.history, ptr::null(), 0);
                             }
                             return Some(0);
                         }
@@ -2723,7 +2803,8 @@ impl Journal {
                     }
                     (KILLS_TAB | STATS_TAB, 0) if self.detail.is_some() => {
                         self.show_stats = wp as u16 == STATS_TAB;
-                        self.kill_page = 0;
+                        self.detail_offset = 0;
+                        self.kill_wheel = 0;
                         self.show_page();
                         InvalidateRect(window, ptr::null(), 0);
                     }
@@ -3144,6 +3225,16 @@ impl Journal {
                         self.update_icon(canvas, bounds, focused, selected);
                         return Some(1);
                     }
+                    if (MODE..MODE + 5).contains(&id) || (ROLE..=172).contains(&id) {
+                        self.draw_filter(
+                            canvas,
+                            bounds,
+                            id,
+                            focused,
+                            item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0,
+                        );
+                        return Some(1);
+                    }
                     if self.draw_extra(
                         canvas,
                         bounds,
@@ -3177,47 +3268,6 @@ impl Journal {
                             if active { TEXT } else { MUTED },
                             true,
                         );
-                        return Some(1);
-                    }
-                    if (MODE..MODE + 5).contains(&id)
-                        && (self.design != 0 || self.has_arena && size(window).0 < 560)
-                    {
-                        let dc = canvas;
-                        let rect = bounds;
-                        let active = self.mode == (id - MODE) as usize;
-                        fill(dc, &rect, BACKGROUND);
-                        if self.design == 1 {
-                            rounded(
-                                dc,
-                                rect,
-                                if active || selected { BORDER } else { INPUT },
-                                if active { MUTED } else { INPUT },
-                                12,
-                            );
-                        } else {
-                            fill(
-                                dc,
-                                &RECT {
-                                    top: rect.bottom - if active { 2 } else { 1 },
-                                    ..rect
-                                },
-                                if active { TEXT } else { BORDER },
-                            );
-                        }
-                        dc.text(
-                            mode_name((id - MODE) as usize),
-                            rect,
-                            if rect.right < 90 {
-                                self.small
-                            } else {
-                                self.font
-                            },
-                            if active || selected { TEXT } else { MUTED },
-                            true,
-                        );
-                        if focused {
-                            frame(dc, &rect, TEXT);
-                        }
                         return Some(1);
                     }
                     let header_link = matches!(item.CtlID as u16, SITE | HOME | PROFILE);
@@ -3641,7 +3691,8 @@ impl Journal {
             return;
         };
         self.show_stats = false;
-        self.kill_page = 0;
+        self.detail_offset = 0;
+        self.kill_wheel = 0;
         self.xp_animation = None;
         unsafe {
             KillTimer(window, 4);
@@ -4050,6 +4101,23 @@ mod dashboard_tests {
         let mut s = Stats::default();
         s.add(&row, None);
         assert_eq!(s.rate(), "—");
+        let mut sample = Stats::default();
+        row.combat = Some(crate::combat::Stats {
+            kills: Some(5),
+            ..Default::default()
+        });
+        sample.add(&row, None);
+        row.outcome = Some("survived".into());
+        sample.add(&row, None);
+        assert_eq!(sample.kd(), "—");
+        row.outcome = Some("killed".into());
+        sample.add(&row, None);
+        row.combat = None;
+        sample.add(&row, None);
+        assert_eq!(
+            (sample.kd(), sample.kd_raids, sample.raids),
+            ("10.00".into(), 2, 4)
+        );
         row.outcome = Some("killed".into());
         s.add(&row, Some(580));
         assert_eq!(s.color(), RED);

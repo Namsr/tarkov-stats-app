@@ -61,7 +61,7 @@ impl Journal {
             stats: self.detail.is_some() && self.show_stats,
             settings: self.settings_open,
             page: if self.detail.is_some() {
-                self.kill_page
+                self.detail_offset
             } else {
                 0
             },
@@ -149,16 +149,15 @@ impl Journal {
         self.detail = v.raid;
         self.settings_open = v.settings;
         self.show_stats = v.stats;
-        self.kill_page = v.page;
+        self.detail_offset = v.page;
+        self.kill_wheel = 0;
         self.xp_animation = None;
         unsafe {
             KillTimer(window, 4);
         }
         self.filter(window);
         let (w, h) = size(window);
-        self.kill_page = self
-            .kill_page
-            .min(self.detail_pages(w, h).saturating_sub(1));
+        self.detail_offset = self.detail_offset.min(self.last_offset(w, h));
         unsafe {
             let target = if self.settings_open {
                 self.setting_buttons[0]
