@@ -1,0 +1,623 @@
+use crate::{RaidRow, Shared, TOKEN_ENV, windows};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, Write},
+    os::windows::process::CommandExt,
+    process::{Command, Stdio},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+const BASE: &str = "https://tarkovstats.ru/api/app/v2";
+const VERSION: u32 = 2;
+#[repr(C)]
+struct Blob {
+    size: u32,
+    ptr: *mut u8,
+}
+#[link(name = "crypt32")]
+unsafe extern "system" {
+    fn CryptProtectData(
+        input: *const Blob,
+        desc: *const u16,
+        entropy: *const Blob,
+        res: *mut core::ffi::c_void,
+        prompt: *mut core::ffi::c_void,
+        flags: u32,
+        out: *mut Blob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        input: *const Blob,
+        desc: *mut *mut u16,
+        entropy: *const Blob,
+        res: *mut core::ffi::c_void,
+        prompt: *mut core::ffi::c_void,
+        flags: u32,
+        out: *mut Blob,
+    ) -> i32;
+}
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(alg: *mut core::ffi::c_void, out: *mut u8, size: u32, flags: u32) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LocalFree(h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+pub(crate) fn random(out: &mut [u8]) -> io::Result<()> {
+    if unsafe { BCryptGenRandom(std::ptr::null_mut(), out.as_mut_ptr(), out.len() as u32, 2) } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other("random"))
+    }
+}
+pub(crate) fn crypt(bytes: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
+    let input = Blob {
+        size: bytes.len() as u32,
+        ptr: bytes.as_ptr() as *mut u8,
+    };
+    let mut out = Blob {
+        size: 0,
+        ptr: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        if encrypt {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                1,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                1,
+                &mut out,
+            )
+        }
+    };
+    if ok == 0 || out.ptr.is_null() {
+        return Err(io::Error::other("protected credential"));
+    }
+    let data = unsafe {
+        let data = std::slice::from_raw_parts(out.ptr, out.size as usize).to_vec();
+        std::ptr::write_bytes(out.ptr, 0, out.size as usize);
+        LocalFree(out.ptr.cast());
+        data
+    };
+    Ok(data)
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS share_changed(id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS share_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);")?;
+    for table in [
+        "raids",
+        "raid_screen",
+        "raid_combat",
+        "network_ends",
+        "outcomes",
+        "raid_metrics",
+        "excluded_raids",
+    ] {
+        for (event, reference) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
+            db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS share_{table}_{event} AFTER {event} ON {table} BEGIN INSERT INTO share_changed(id) VALUES ({reference}.id) ON CONFLICT(id) DO NOTHING; END;"))?;
+        }
+    }
+    Ok(())
+}
+fn credential(db: &Connection) -> Option<Vec<u8>> {
+    let b: Vec<u8> = db
+        .query_row(
+            "SELECT credential FROM share_v2 WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let clear = crypt(&b, false).ok()?;
+    (clear.len() == 80).then_some(clear)
+}
+fn token(key: &[u8]) -> String {
+    format!("{}.{}", hex(&key[..16]), hex(&key[16..48]))
+}
+static DELETING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn begin_delete(shared: &Shared) -> bool {
+    use std::sync::atomic::Ordering;
+    if DELETING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    if disable(shared) {
+        true
+    } else {
+        DELETING.store(false, Ordering::Release);
+        false
+    }
+}
+pub fn enable(shared: &Shared) -> bool {
+    if DELETING.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let Ok(app) = shared.lock() else { return false };
+    if app.demo {
+        return false;
+    }
+    let cutoff = Utc::now().timestamp_millis();
+    let result = if credential(&app.db).is_some() {
+        app.db
+            .execute("UPDATE share_v2 SET cutoff=? WHERE singleton=1", [cutoff])
+    } else {
+        // Fail closed on an unreadable existing credential rather than silently changing identity.
+        if app
+            .db
+            .query_row("SELECT count(*) FROM share_v2", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(1)
+            != 0
+        {
+            return false;
+        }
+        let mut key = [0u8; 80];
+        if random(&mut key).is_err() {
+            return false;
+        }
+        let Ok(blob) = crypt(&key, true) else {
+            return false;
+        };
+        key.fill(0);
+        app.db.execute(
+            "INSERT INTO share_v2(singleton,cutoff,credential) VALUES(1,?,?)",
+            params![cutoff, blob],
+        )
+    };
+    result.is_ok()
+        && app.db.execute("DELETE FROM share_changed", []).is_ok()
+        && windows::save_sync(true)
+}
+pub fn disable(_shared: &Shared) -> bool {
+    windows::save_sync(false)
+}
+fn ms(s: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|x| x.timestamp_millis())
+}
+fn one<'a>(s: Option<&'a str>, allowed: &[&str]) -> Option<&'a str> {
+    s.filter(|s| allowed.contains(s))
+}
+fn hit(s: Option<&str>) -> Option<&str> {
+    one(
+        s,
+        &[
+            "eyes",
+            "neck",
+            "head_neck",
+            "thorax_neck",
+            "throat",
+            "head_throat",
+            "thorax_throat",
+            "body",
+            "top",
+            "jaw",
+            "ears",
+            "nape",
+            "face",
+            "head",
+            "groin",
+            "buttocks",
+            "thorax_back",
+            "stomach_back",
+            "thorax_front",
+            "stomach_front",
+            "thorax_left",
+            "stomach_left",
+            "thorax_right",
+            "stomach_right",
+            "thorax",
+            "stomach",
+            "left_arm",
+            "right_arm",
+            "left_leg",
+            "right_leg",
+            "arm",
+            "leg",
+            "left_pit",
+            "right_pit",
+            "pit",
+        ],
+    )
+}
+fn weapon(s: Option<&str>) -> Option<String> {
+    let code = s?.trim().to_ascii_uppercase();
+    include_str!("telemetry_weapons_v1.txt")
+        .lines()
+        .any(|allowed| allowed == code)
+        .then_some(code)
+}
+
+fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
+    let start = ms(&r.started_at)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"tarkov-app-raid-v2\0");
+    hasher.update(&key[48..80]);
+    hasher.update(r.id.as_bytes());
+    let stats=r.combat.as_ref().map(|s|{
+  let mut counts=std::collections::BTreeMap::new();
+  for f in &s.victims{let f=one(Some(f),&["USEC","BEAR","SCAV","PMC","BOSS","SNIPER","RAIDER","ROGUE","GUARD","CULTIST","UNTAR","BLACK_DIVISION","INFECTED","GOON","UNKNOWN"]).unwrap_or("UNKNOWN");*counts.entry(f).or_insert(0u32)+=1;}
+  let victims=counts.into_iter().map(|(faction,count)|json!({"faction":faction,"count":count})).collect::<Vec<_>>();
+  let details=s.details.iter().take(100).map(|d|json!({"index":d.index,"weapon":weapon(d.weapon.as_deref()),"elapsed":d.elapsed,"hit":hit(d.hit.as_deref()),"distance_dm":d.distance.as_ref().and_then(|x|x.replace(',',".").parse::<f64>().ok()).filter(|x|x.is_finite()&&*x>=0.0&&*x<=10000.0).map(|x|(x*10.0).round() as u32)})).collect::<Vec<_>>();
+  json!({"kills":s.kills,"shots":s.shots,"hits":s.hits,"damage":s.damage,"meters":s.meters,"seconds":s.seconds,"xp":s.xp,"headshots":s.headshots,"health_centi":s.health_centi,"fractures":s.fractures,"bodies":s.bodies,"safes":s.safes,"weapons":s.weapons,"mods":s.mods,"gear":s.gear,"fatal_hit":hit(s.fatal_hit.as_deref()),"victims":victims,"details":details})
+ });
+    Some(
+        json!({"id":hex(&hasher.finalize()),"map":one(Some(&r.map),&["streets","customs","woods","factory","interchange","shoreline","reserve","lighthouse","ground-zero","labs","labyrinth","terminal","icebreaker"])?,"mode":match r.mode.as_deref(){Some("Regular")=>Some("regular"),Some("Pve")=>Some("pve"),Some("PvpSeason")=>Some("seasonal"),_=>None},"started_at":start,"ended_at":r.ended_at.as_deref().and_then(ms),"estimated_end":r.estimated_end.as_deref().and_then(ms),"reconnects":r.reconnects,"fast_reconnects":r.fast_reconnects,"outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),"role":one(r.role.as_deref(),&["pmc","scav"]),"screen_seconds":r.screen_seconds,"preparation":r.preparation.and_then(|n|u32::try_from(n).ok()),"stats":stats}),
+    )
+}
+fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()> {
+    let ids: Vec<String> = {
+        let mut s = db.prepare("SELECT id FROM share_changed ORDER BY id LIMIT 250")?;
+        s.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let rows = crate::rows_selected(db, false, true)?;
+    let tx = db.transaction()?;
+    for r in rows {
+        if !ms(&r.started_at).is_some_and(|x| x >= cutoff) {
+            continue;
+        }
+        let Some(p) = payload(&r, key) else { continue };
+        let canonical = p.to_string();
+        let digest = hex(&Sha256::digest(canonical.as_bytes()));
+        tx.execute("INSERT INTO share_outbox(id,revision,payload,digest) VALUES(?,1,?,?) ON CONFLICT(id) DO UPDATE SET revision=revision+1,payload=excluded.payload,digest=excluded.digest,poison=0 WHERE digest<>excluded.digest",params![r.id,canonical,digest])?;
+    }
+    for id in ids {
+        tx.execute("DELETE FROM share_changed WHERE id=?", [id])?;
+    }
+    tx.commit()
+}
+fn pending(db: &Connection, limit: u32) -> rusqlite::Result<Vec<(String, i64, Value)>> {
+    let mut s=db.prepare("SELECT id,revision,payload FROM share_outbox WHERE revision>acked AND poison<>revision AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY id LIMIT ?")?;
+    s.query_map([limit], |r| {
+        let id = r.get(0)?;
+        let rev = r.get::<_, i64>(1)?;
+        let p: String = r.get(2)?;
+        let mut v = serde_json::from_str::<Value>(&p)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        v["revision"] = json!(rev);
+        Ok((id, rev, v))
+    })?
+    .collect()
+}
+struct Reply {
+    code: u16,
+    body: String,
+    retry: Option<u64>,
+}
+static SEND: Mutex<()> = Mutex::new(());
+fn request(path: &str, token: &str, body: Option<Value>) -> io::Result<Reply> {
+    request_inner(path, token, body, false)
+}
+fn request_inner(
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+    explicit_delete: bool,
+) -> io::Result<Reply> {
+    let _guard = SEND.lock().map_err(|_| io::Error::other("busy"))?;
+    if !explicit_delete && !windows::sync_enabled() {
+        return Err(io::Error::other("offline"));
+    }
+    let exe = std::path::PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or(io::Error::other("Windows"))?,
+    )
+    .join("System32/curl.exe");
+    let mut c = Command::new(exe);
+    c.args([
+        "-q",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "8",
+        "--max-time",
+        "25",
+        "--max-filesize",
+        "262144",
+        "--silent",
+        "--write-out",
+        "\n%{http_code}\n%header{retry-after}",
+        "--config",
+        "-",
+    ])
+    .creation_flags(0x08000000)
+    .env_remove(TOKEN_ENV)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut config =
+        format!("url = \"{BASE}/{path}\"\nheader = \"Authorization: Bearer {token}\"\n");
+    if let Some(b) = body {
+        let escaped = b.to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        config.push_str(&format!(
+            "header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n"
+        ));
+    }
+    let mut child = c.spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or(io::Error::other("stdin"))?
+        .write_all(config.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("transport"));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut parts = raw.rsplitn(3, '\n');
+    let retry = parts.next().and_then(|x| x.trim().parse::<u64>().ok());
+    let code = parts
+        .next()
+        .and_then(|x| x.trim().parse().ok())
+        .ok_or(io::Error::other("status"))?;
+    let body = parts.next().unwrap_or("").to_string();
+    Ok(Reply { code, body, retry })
+}
+static BACKOFF: Mutex<(Option<Instant>, u32, bool)> = Mutex::new((None, 0, false));
+pub fn tick(shared: &Shared) {
+    if !windows::sync_enabled() {
+        if let Ok(mut a) = shared.lock() {
+            a.sync = "off";
+        }
+        return;
+    }
+    let Ok(mut back) = BACKOFF.lock() else { return };
+    if back.0.is_some_and(|next| Instant::now() < next) {
+        return;
+    }
+    let Ok(mut a) = shared.lock() else { return };
+    if a.demo {
+        return;
+    }
+    let Some(key) = credential(&a.db) else {
+        a.sync = "auth";
+        return;
+    };
+    let Ok((cutoff, reg)) = a.db.query_row(
+        "SELECT cutoff,registered FROM share_v2 WHERE singleton=1",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+    ) else {
+        return;
+    };
+    if snapshot(&mut a.db, &key, cutoff).is_err() {
+        a.sync = "error";
+        return;
+    }
+    let Ok(batch) = pending(&a.db, if back.2 { 1 } else { 25 }) else {
+        a.sync = "error";
+        return;
+    };
+    drop(a);
+    let bearer = token(&key);
+    let response = if !reg {
+        request("register", &bearer, Some(json!({"version":VERSION})))
+    } else if batch.is_empty() {
+        if let Ok(mut a) = shared.lock() {
+            let poisoned=a.db.query_row("SELECT EXISTS(SELECT 1 FROM share_outbox WHERE poison=revision AND revision>acked)",[],|r|r.get::<_,bool>(0)).unwrap_or(true);
+            a.sync = if poisoned { "error" } else { "ok" };
+        }
+        return;
+    } else {
+        request(
+            "raids",
+            &bearer,
+            Some(
+                json!({"version":VERSION,"raids":batch.iter().map(|(_,_,v)|v).collect::<Vec<_>>()}),
+            ),
+        )
+    };
+    let Ok(mut a) = shared.lock() else { return };
+    // A reply from an old installation must never acknowledge a new one
+    // created after explicit deletion/reset.
+    if !credential(&a.db).is_some_and(|current| current[..48] == key[..48]) {
+        return;
+    }
+    match response {
+        Ok(Reply {
+            code: 200 | 204, ..
+        }) => {
+            let ack = if !reg {
+                a.db.execute("UPDATE share_v2 SET registered=1", [])
+                    .map(|_| ())
+            } else {
+                (|| -> rusqlite::Result<()> {
+                    let tx = a.db.transaction()?;
+                    for (id, rev, _) in &batch {
+                        tx.execute(
+                            "UPDATE share_outbox SET acked=max(acked,?), payload=CASE WHEN revision=? THEN '' ELSE payload END WHERE id=?",
+                            params![rev,rev,id],
+                        )?;
+                    }
+                    tx.commit()
+                })()
+            };
+            if ack.is_err() {
+                a.sync = "error";
+                return;
+            }
+            back.0 = None;
+            back.1 = 0;
+            back.2 = false;
+            a.sync = "ok";
+        }
+        Ok(Reply {
+            code: 400 | 409 | 422,
+            ..
+        }) if reg && !batch.is_empty() => {
+            if batch.len() == 1 {
+                let (id, rev, _) = &batch[0];
+                let _ = a.db.execute(
+                    "UPDATE share_outbox SET poison=? WHERE id=? AND revision=?",
+                    params![rev, id, rev],
+                );
+                back.2 = false;
+            } else {
+                back.2 = true;
+            }
+            back.0 = Some(Instant::now() + Duration::from_secs(5));
+            a.sync = "error";
+        }
+        response => {
+            let (code, retry) = response.map(|r| (r.code, r.retry)).unwrap_or((0, None));
+            back.1 = (back.1 + 1).min(8);
+            let mut jitter = [0u8; 1];
+            let _ = random(&mut jitter);
+            let delay =
+                (5u64 << back.1).max(retry.unwrap_or(0).min(3600)) + u64::from(jitter[0] % 5);
+            back.0 = Some(Instant::now() + Duration::from_secs(delay));
+            a.sync = match code {
+                401 | 403 => "auth",
+                404 | 405 => "unavailable",
+                _ => "error",
+            };
+        }
+    }
+}
+pub fn stats(shared: &Shared, mode: &str, map: Option<&str>) -> Option<Value> {
+    if !windows::sync_enabled() {
+        return None;
+    }
+    let a = shared.lock().ok()?;
+    if a.demo
+        || !a
+            .db
+            .query_row(
+                "SELECT registered FROM share_v2 WHERE singleton=1",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .ok()?
+    {
+        return None;
+    }
+    let key = credential(&a.db)?;
+    drop(a);
+    let map = one(
+        map,
+        &[
+            "streets",
+            "customs",
+            "woods",
+            "factory",
+            "interchange",
+            "shoreline",
+            "reserve",
+            "lighthouse",
+            "ground-zero",
+            "labs",
+            "labyrinth",
+            "terminal",
+            "icebreaker",
+        ],
+    );
+    let path = match map {
+        Some(m) => format!("stats?mode={mode}&map={m}"),
+        None => format!("stats?mode={mode}"),
+    };
+    let r = request(&path, &token(&key), None).ok()?;
+    (r.code == 200)
+        .then(|| serde_json::from_str(&r.body).ok())
+        .flatten()
+}
+pub fn delete(shared: &Shared) -> bool {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DELETING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _reset = Reset;
+    // Opt-out first. The explicitly approved deletion request is the only allowed
+    // network action after disabling sharing; it never re-enables uploads.
+    if !windows::save_sync(false) {
+        return false;
+    }
+    let Ok(a) = shared.lock() else {
+        return false;
+    };
+    let Some(key) = credential(&a.db) else {
+        return false;
+    };
+    drop(a);
+    if !request_inner(
+        "delete",
+        &token(&key),
+        Some(json!({"version":VERSION})),
+        true,
+    )
+    .is_ok_and(|r| r.code == 204)
+    {
+        return false;
+    }
+    let Ok(mut a) = shared.lock() else {
+        return false;
+    };
+    let Ok(tx) = a.db.transaction() else {
+        return false;
+    };
+    tx.execute("DELETE FROM share_outbox", []).is_ok()
+        && tx.execute("DELETE FROM share_v2", []).is_ok()
+        && tx.commit().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::SCHEMA).unwrap();
+        schema(&db).unwrap();
+        db
+    }
+    #[test]
+    fn private_fields_and_revisions() {
+        let mut d = db();
+        d.execute("INSERT INTO raids VALUES ('private-raid','woods','2026-12-29T05:10:00+00:00',NULL,0,0,1)",[]).unwrap();
+        d.execute("INSERT INTO raid_combat VALUES ('private-raid',?)",[r#"{"victims":["BEAR"],"details":[{"index":1,"name":"SECRET_VICTIM","weapon":"SECRET_OCR","elapsed":7,"hit":"head","distance":"12.3"}],"kills":1}"#]).unwrap();
+        let key = [33; 80];
+        snapshot(&mut d, &key, ms("2026-12-29T05:00:00+00:00").unwrap()).unwrap();
+        let p = pending(&d, 25).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].1, 1);
+        let body = p[0].2.to_string();
+        for text in ["SECRET_VICTIM", "SECRET_OCR", "private-raid"] {
+            assert!(!body.contains(text));
+        }
+        assert_eq!(p[0].2["stats"]["details"][0]["distance_dm"], 123);
+        assert!(p[0].2["stats"]["details"][0]["weapon"].is_null());
+        d.execute("UPDATE raids SET reconnects=1", []).unwrap();
+        snapshot(&mut d, &key, 0).unwrap();
+        let p = pending(&d, 25).unwrap();
+        assert_eq!(p[0].1, 2);
+        d.execute("UPDATE share_outbox SET acked=1", []).unwrap();
+        assert_eq!(pending(&d, 25).unwrap()[0].1, 2);
+        snapshot(&mut d, &key, 0).unwrap();
+        assert_eq!(pending(&d, 25).unwrap()[0].1, 2);
+    }
+    #[test]
+    fn historical_and_excluded_not_sent() {
+        let mut d = db();
+        d.execute("INSERT INTO raids VALUES ('old','woods','2026-12-28T05:10:00+00:00',NULL,0,0,1),('excluded','woods','2026-12-30T05:10:00+00:00',NULL,0,0,1)",[]).unwrap();
+        d.execute("INSERT INTO excluded_raids VALUES ('excluded')", [])
+            .unwrap();
+        snapshot(&mut d, &[42; 80], ms("2026-12-29T05:00:00+00:00").unwrap()).unwrap();
+        assert!(pending(&d, 25).unwrap().is_empty());
+    }
+}

@@ -156,11 +156,21 @@ pub fn watch_preference() -> Option<bool> {
 }
 
 pub fn sync_enabled() -> bool {
+    setting_flag(w!("SyncConsentV2")).unwrap_or(false)
+}
+
+pub fn sharing_prompt_pending() -> bool {
     setting_flag(w!("SyncEnabled")).unwrap_or(false)
+        && !setting_flag(w!("SyncPromptedV2")).unwrap_or(false)
+        && !sync_enabled()
+}
+
+pub fn sharing_prompt_done() {
+    write_flag(w!("SyncPromptedV2"), true);
 }
 
 pub fn save_sync(enabled: bool) -> bool {
-    write_flag(w!("SyncEnabled"), enabled)
+    write_flag(w!("SyncConsentV2"), enabled)
 }
 
 pub const RETENTION_DAYS: [u32; 4] = [3, 7, 14, 30];
