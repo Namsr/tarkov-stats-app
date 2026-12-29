@@ -43,6 +43,7 @@ const SCHEMA: &str = "
         ended_at TEXT, reconnects INTEGER NOT NULL, fast_reconnects INTEGER NOT NULL,
         dirty INTEGER NOT NULL DEFAULT 1
     );
+    CREATE TABLE IF NOT EXISTS raid_party(id TEXT PRIMARY KEY REFERENCES raids(id), in_party INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS network_ends (
         id TEXT PRIMARY KEY REFERENCES raids(id), estimated_end TEXT NOT NULL
     );
@@ -71,6 +72,8 @@ struct RaidRow {
     screen_seconds: Option<u32>,
     #[serde(skip)]
     mode: Option<String>,
+    #[serde(skip)]
+    in_party: Option<bool>,
     #[serde(skip)]
     preparation: Option<i64>,
     #[serde(skip)]
@@ -123,6 +126,7 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
              ((excluded.rtt IS NOT NULL AND (excluded.rtt IS NOT rtt OR excluded.sent IS NOT sent OR excluded.received IS NOT received)) OR
               (rtt IS NULL AND (excluded.mode IS NOT NULL AND mode IS NULL OR excluded.preparation IS NOT NULL AND preparation IS NULL))))"
         )?;
+        let mut party=transaction.prepare_cached("INSERT INTO raid_party VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET in_party=excluded.in_party WHERE in_party<>excluded.in_party")?;
         for raid in raids {
             let changed = insert.execute(params![
                 raid.id,
@@ -133,6 +137,9 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
                 raid.fast_reconnects
             ])?;
             let m = raid.metrics;
+            if let Some(v) = m.in_party {
+                party.execute(params![raid.id, v])?;
+            }
             metrics.execute(params![
                 raid.id,
                 m.mode,
@@ -157,11 +164,11 @@ fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<RaidRow>> {
 }
 fn rows_selected(db: &Connection, pending: bool, sharing: bool) -> rusqlite::Result<Vec<RaidRow>> {
     let mut query = db.prepare(if sharing {
-        "SELECT id,map,started_at,ended_at,raids.reconnects,fast_reconnects,estimated_end,outcome,mode,preparation,rtt,sent,received,raid_combat.data,role,seconds FROM raids LEFT JOIN raid_screen USING(id) LEFT JOIN raid_combat USING(id) LEFT JOIN network_ends USING(id) LEFT JOIN outcomes USING(id) LEFT JOIN raid_metrics USING(id) WHERE id IN (SELECT id FROM share_changed ORDER BY id LIMIT 250) AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at"
+        "SELECT id,map,started_at,ended_at,raids.reconnects,fast_reconnects,estimated_end,outcome,mode,preparation,rtt,sent,received,raid_combat.data,role,seconds,in_party FROM raids LEFT JOIN raid_party USING(id) LEFT JOIN raid_screen USING(id) LEFT JOIN raid_combat USING(id) LEFT JOIN network_ends USING(id) LEFT JOIN outcomes USING(id) LEFT JOIN raid_metrics USING(id) WHERE id IN (SELECT id FROM share_changed ORDER BY id LIMIT 250) AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at"
     } else if pending {
-        "SELECT id,map,started_at,ended_at,reconnects,fast_reconnects,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM raids WHERE dirty=1 AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at LIMIT 100"
+        "SELECT id,map,started_at,ended_at,reconnects,fast_reconnects,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM raids WHERE dirty=1 AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at LIMIT 100"
     } else {
-        "SELECT id,map,started_at,ended_at,raids.reconnects,fast_reconnects,estimated_end,outcome,mode,preparation,rtt,sent,received,raid_combat.data,role,seconds FROM raids LEFT JOIN raid_screen USING(id) LEFT JOIN raid_combat USING(id) LEFT JOIN network_ends USING(id) LEFT JOIN outcomes USING(id) LEFT JOIN raid_metrics USING(id) WHERE id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at DESC"
+        "SELECT id,map,started_at,ended_at,raids.reconnects,fast_reconnects,estimated_end,outcome,mode,preparation,rtt,sent,received,raid_combat.data,role,seconds,in_party FROM raids LEFT JOIN raid_party USING(id) LEFT JOIN raid_screen USING(id) LEFT JOIN raid_combat USING(id) LEFT JOIN network_ends USING(id) LEFT JOIN outcomes USING(id) LEFT JOIN raid_metrics USING(id) WHERE id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at DESC"
     })?;
     query
         .query_map([], |row| {
@@ -178,6 +185,7 @@ fn rows_selected(db: &Connection, pending: bool, sharing: bool) -> rusqlite::Res
                     .get::<_, Option<String>>(13)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
                 mode: row.get(8)?,
+                in_party: row.get(16)?,
                 preparation: row.get(9)?,
                 arena: None,
                 network: match row.get::<_, Option<f64>>(10)? {
@@ -251,7 +259,10 @@ fn demo() -> Vec<logs::Raid> {
             map,
             started_at: start,
             estimated_end: None,
-            metrics: logs::Metrics::default(),
+            metrics: logs::Metrics {
+                in_party: Some(i % 2 == 0),
+                ..Default::default()
+            },
             ended_at: (i != 2).then_some(start + ChronoDuration::minutes(11 + i as i64 * 3)),
             reconnects: if i == 0 { 2 } else { 0 },
             fast_reconnects: u32::from(i == 0),
@@ -424,7 +435,9 @@ fn run() -> Result<(), &'static str> {
                WHEN substr(id,-1) IN ('1','3') THEN 'killed' ELSE 'survived' END
              FROM raids WHERE id LIKE 'demo-%-%' AND id NOT LIKE 'demo-1_-%'"
         )).and_then(|_| {
-             let stats= combat::Stats{kills:Some(2),shots:Some(17),hits:Some(6),damage:Some(324),xp:Some(1370),pmc_level:Some(52),
+             let stats= combat::Stats{kills:Some(2),shots:Some(17),hits:Some(6),damage:Some(324),xp:Some(7865),pmc_level:Some(23),headshots:Some(1),
+             progress:Some(combat::Progress{level:23,total:685693,remaining:55457,before_bp:2539,after_bp:3465}),
+             xp_parts:[("combat",2782),("eliminations",1530),("headshots",962),("streak",252),("heavy_damage",38),("exploration",300),("exit",300),("healing",248),("treatment",166),("food",13),("bonus_pct",12)].into_iter().map(|(k,v)|(k.to_owned(),v)).collect(),
              victims:vec!["BEAR".into(),"SCAV".into()],
              details:[("North_7",164,"head","4"),("Степан Тихий",500,"right_arm","7.9")].into_iter().enumerate().map(|(i,(name,time,hit,distance))|combat::Kill{index:i as u32+1,name:Some(name.into()),weapon:Some("HK 417A2".into()),elapsed:Some(time),hit:Some(hit.into()),distance:Some(distance.into())}).collect(),..Default::default()};
              db.execute("INSERT INTO raid_combat VALUES ('demo-0',?1)",[serde_json::to_string(&stats).unwrap()])

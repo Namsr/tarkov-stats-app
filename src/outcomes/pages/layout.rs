@@ -207,6 +207,8 @@ fn experience_count(line: &str, head: bool) -> Option<u32> {
     let v = s[i + 1..i + 1 + end]
         .trim()
         .replace(['в', 'b'], "8")
+        .replace('з', "3")
+        .replace('б', "6")
         .parse::<u32>()
         .ok()?;
     (v > 0 && v <= 99).then_some(v)
@@ -583,9 +585,10 @@ impl Session {
                     && !ended
             {
                 if ended && self.xp_kills.is_none() {
+                    p.read_experience(readers, &mut self.confirmed.result);
                     let [kills, headshots] = experience_total(p, readers);
                     self.xp_kills = kills;
-                    self.confirmed.result.headshots = headshots;
+                    self.confirmed.result.headshots = headshots.or(self.confirmed.result.headshots);
                 }
                 terminal = true;
                 continue;
@@ -1228,3 +1231,5 @@ fn replay_details() {
         [164, 500, 622, 914, 919]
     );
 }
+
+mod experience;

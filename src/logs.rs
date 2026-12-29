@@ -20,6 +20,7 @@ pub struct Raid {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Metrics {
+    pub in_party: Option<bool>,
     pub mode: Option<&'static str>,
     pub preparation: Option<i64>,
     pub network: Option<(f64, u32, u32)>,
@@ -40,6 +41,8 @@ pub fn map_name(value: &str) -> Option<&'static str> {
         "labyrinth" => "labyrinth",
         "terminal" => "terminal",
         "icebreaker" => "icebreaker",
+        "end_of_line" | "endofline" | "endoftheline" | "end_of_the_line" | "end-of-the-line"
+        | "end of the line" => "end-of-the-line",
         _ => return None,
     })
 }
@@ -121,6 +124,7 @@ fn preset_map(msg: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 fn application(contents: &str, records: &mut Vec<Record>) {
     application_with_local(contents, &[], records);
 }
@@ -140,6 +144,40 @@ fn application_with_local(
     local: &[(DateTime<Utc>, LocalEvent)],
     records: &mut Vec<Record>,
 ) {
+    application_with_queue(contents, local, &[], records)
+}
+fn queue_event(line: &str) -> Option<(DateTime<Utc>, bool)> {
+    let party = if line
+        .trim_end()
+        .ends_with("|push-notifications|Got notification | GroupMatchStartGame")
+    {
+        true
+    } else if let Some((_, request)) = line.split_once("|backend|---> Request ") {
+        let url = request
+            .split_once("URL: ")?
+            .1
+            .trim_end()
+            .trim_end_matches('.');
+        if url.ends_with("/client/match/join") {
+            false
+        } else if url.ends_with("/client/match/group/start_game") {
+            true
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    Some((timestamp(line)?, party))
+}
+fn application_with_queue(
+    contents: &str,
+    local: &[(DateTime<Utc>, LocalEvent)],
+    events: &[(DateTime<Utc>, bool)],
+    records: &mut Vec<Record>,
+) {
+    let mut party = None;
+    let mut previous = None;
     let mut preset = None;
     let mut server = false;
     let mut matched = false;
@@ -156,6 +194,19 @@ fn application_with_local(
             preset = None;
             server = false;
             matched_at = timestamp(line);
+            // Never reuse a previous match or infer solo from a missing group event.
+            party = matched_at.and_then(|m| {
+                events
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| {
+                        *t <= m
+                            && previous.is_none_or(|prev| *t > prev)
+                            && (m - *t).num_seconds() < 600
+                    })
+                    .map(|e| e.1)
+            });
+            previous = matched_at;
         }
         if let Some(value) = msg.strip_prefix("Session mode: ") {
             mode = match value.trim() {
@@ -192,6 +243,7 @@ fn application_with_local(
                         fast,
                         estimate: None,
                         metrics: Metrics {
+                            in_party: party,
                             mode,
                             preparation: matched_at
                                 .map(|t| (time - t).num_seconds())
@@ -218,6 +270,7 @@ fn application_with_local(
                         fast: false,
                         estimate: None,
                         metrics: Metrics {
+                            in_party: Some(false),
                             mode,
                             preparation: Some((time - start).num_seconds()),
                             network: None,
@@ -352,6 +405,7 @@ pub fn scan_files(
         let mut apps = String::new();
         let mut network = String::new();
         let mut backend = Vec::new();
+        let mut queue = Vec::new();
         for file in files {
             if !file.file_type()?.is_file() {
                 continue;
@@ -386,32 +440,30 @@ pub fn scan_files(
                 let metadata = file.metadata()?;
                 let contents = fs::read(file.path())?;
                 let previous = records.len();
-                notifications(&String::from_utf8_lossy(&contents), &mut records);
+                let contents_text = String::from_utf8_lossy(&contents);
+                queue.extend(contents_text.lines().filter_map(queue_event));
+                notifications(&contents_text, &mut records);
                 if records.len() > previous && contents.ends_with(b"\n") {
                     processed(&file, &metadata);
                 }
             }
         }
         let first = records.len();
-        if apps.lines().any(|l| {
-            l.split_once("|application|Session mode: ")
-                .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("Pve"))
-        }) {
-            let mut local = Vec::new();
-            for path in backend {
-                if let Ok(bytes) = fs::read(path) {
-                    local.extend(
-                        String::from_utf8_lossy(&bytes)
-                            .lines()
-                            .filter_map(local_request),
-                    );
+        let mut local = Vec::new();
+        for path in backend {
+            if let Ok(bytes) = fs::read(path) {
+                for line in String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|l| l.contains("/client/match/"))
+                {
+                    local.extend(local_request(line));
+                    queue.extend(queue_event(line));
                 }
             }
-            local.sort_by_key(|e| e.0);
-            application_with_local(&apps, &local, &mut records);
-        } else {
-            application(&apps, &mut records);
         }
+        local.sort_by_key(|e| e.0);
+        queue.sort_by_key(|e| e.0);
+        application_with_queue(&apps, &local, &queue, &mut records);
         network_estimates(&network, &mut records[first..]);
     }
     Ok(assemble(records))
@@ -598,6 +650,65 @@ mod tests {
                 .unwrap()
                 .len(),
             6
+        );
+    }
+}
+
+#[test]
+fn end_of_line_preset_and_network_name() {
+    assert_eq!(
+        preset_map("scene preset path:maps/end_of_line_preset.bundle"),
+        Some("end-of-the-line")
+    );
+    assert_eq!(map_name("EndOfLine"), Some("end-of-the-line"));
+}
+
+#[test]
+fn party_is_bound_to_matching_and_not_inferred_from_invites() {
+    let app = "2026-12-04 10:00:00.000|1|Info|application|MatchingCompleted:1\n2026-12-04 10:00:01.000|1|Info|application|TRACE-NetworkGameCreate profileStatus : Location: TarkovStreets, shortId: 'DEMO01'\n2026-12-04 10:01:00.000|1|Info|application|GameStarted:1";
+    for (t, line, want) in [
+        (
+            "09:59",
+            "push-notifications|Got notification | GroupMatchStartGame",
+            Some(true),
+        ),
+        (
+            "09:59",
+            "backend|---> Request URL: https://test/client/match/join.",
+            Some(false),
+        ),
+        (
+            "09:59",
+            "push-notifications|Got notification | GroupMatchInviteAccept",
+            None,
+        ),
+        (
+            "09:01",
+            "push-notifications|Got notification | GroupMatchStartGame",
+            None,
+        ),
+    ] {
+        let mut records = vec![];
+        let q = queue_event(&format!("2026-12-04 {t}:00.000|1|Info|{line}"))
+            .into_iter()
+            .collect::<Vec<_>>();
+        application_with_queue(app, &[], &q, &mut records);
+        assert_eq!(assemble(records)[0].metrics.in_party, want);
+    }
+}
+
+#[test]
+#[ignore = "uses a local game log directory"]
+fn party_sample() {
+    let entries = scan(Path::new(&std::env::var("EFT_SAMPLE_LOGS").unwrap())).unwrap();
+    for value in [Some(true), Some(false), None] {
+        println!(
+            "in_party {:?}: {}",
+            value,
+            entries
+                .iter()
+                .filter(|r| r.metrics.in_party == value)
+                .count()
         );
     }
 }

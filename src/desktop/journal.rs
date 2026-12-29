@@ -210,9 +210,151 @@ fn col_x(space: i32) -> [i32; 6] {
     ]
 }
 fn per_page(w: i32, h: i32) -> usize {
-    ((h - 395) / if w < 800 { 56 } else { 40 }).max(1) as usize
+    ((h - 389) / if w < 800 { 56 } else { 40 }).max(1) as usize
+}
+fn grouped(n: u32) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{} {:03}", grouped(n / 1000), n % 1000)
+    }
+}
+fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
+    let mut rows = Vec::new();
+    let mut xp = Vec::new();
+    let c = r.combat.as_ref();
+    for (name, n) in [
+        (
+            text("Уничтожено противников", "Enemies killed"),
+            c.and_then(|c| c.kills),
+        ),
+        (
+            text("Попадания в голову", "Headshots"),
+            c.and_then(|c| c.headshots),
+        ),
+        (
+            text("Урон по телу", "Body damage"),
+            c.and_then(|c| c.damage),
+        ),
+        (text("Выстрелов", "Shots"), c.and_then(|c| c.shots)),
+        (text("Попаданий", "Hits"), c.and_then(|c| c.hits)),
+    ] {
+        rows.push((name.to_owned(), num(n)));
+    }
+    if let Some(c) = c {
+        if let (Some(h), Some(s)) = (c.hits, c.shots)
+            && s > 0
+        {
+            rows.push((
+                text("Точность", "Accuracy").into(),
+                format!("{:.1} %", 100. * h as f64 / s as f64).replace(".", text(",", ".")),
+            ));
+        }
+        if let Some(v) = c.meters {
+            rows.push((
+                text("Дистанция", "Distance").into(),
+                format!("{} {}", grouped(v), text("м", "m")),
+            ));
+        }
+        if r.outcome.as_deref() == Some("killed") && c.fatal_hit.is_some() {
+            rows.push((
+                text("Смертельное попадание", "Fatal hit").into(),
+                crate::combat::body_label(c.fatal_hit.as_deref()).into(),
+            ));
+        }
+        for &(key, ru, en) in crate::combat::XP_FIELDS {
+            if let Some(v) = c.xp_parts.get(key) {
+                let sub = matches!(
+                    key,
+                    "eliminations"
+                        | "headshots"
+                        | "streak"
+                        | "heavy_damage"
+                        | "exit"
+                        | "treatment"
+                        | "food"
+                        | "drink"
+                        | "search"
+                        | "items"
+                );
+                xp.push((
+                    format!("{}{}", if sub { "   " } else { "" }, text(ru, en)),
+                    if key == "bonus_pct" {
+                        format!("+{v} %")
+                    } else {
+                        format!("{} XP", grouped(*v))
+                    },
+                ));
+            }
+        }
+        for (name, value) in [
+            (text("Тел обыскано", "Bodies searched"), c.bodies),
+            (text("Сейфы", "Safes"), c.safes),
+            (text("Оружие", "Weapons"), c.weapons),
+            (text("Обвесы", "Mods"), c.mods),
+            (text("Снаряжение", "Gear"), c.gear),
+            (text("Переломы", "Fractures"), c.fractures),
+        ] {
+            if let Some(v) = value {
+                rows.push((name.into(), grouped(v)));
+            }
+        }
+        if let Some(v) = c.health_centi {
+            rows.push((
+                text("Восстановлено HP", "HP restored").into(),
+                format!("{}{}{:02}", v / 100, text(",", "."), v % 100),
+            ));
+        }
+        for line in c.faction_lines() {
+            rows.push((line, String::new()));
+        }
+    }
+    if xp.is_empty() {
+        xp.push((
+            text("Всего за рейд", "Raid total").into(),
+            c.and_then(|v| v.xp)
+                .map(|v| format!("{} XP", grouped(v)))
+                .unwrap_or_else(|| "—".into()),
+        ));
+    }
+    rows.push((
+        text("Подготовка", "Preparation").into(),
+        r.preparation.map(precise).unwrap_or_else(|| "—".into()),
+    ));
+    rows.push((
+        text("Перезаходы", "Reconnects").into(),
+        r.reconnects.to_string(),
+    ));
+    if let Some((ms, sent, received)) = r.network {
+        rows.push(("RTT".into(), format!("{ms:.0} ms")));
+        rows.push((
+            text("Отправлено / получено", "Sent / received").into(),
+            format!("{sent} / {received}"),
+        ));
+    }
+    [rows, xp]
+}
+fn report_size(h: i32) -> usize {
+    ((h - 350) / 30).max(1) as usize
+}
+fn report_pages(cols: &[Vec<(String, String)>; 2], w: i32, h: i32) -> usize {
+    let [a, b] = cols.each_ref().map(|c| c.len().div_ceil(report_size(h)));
+    if w < 710 { a + b } else { a.max(b) }
 }
 impl Journal {
+    fn detail_pages(&self, w: i32, h: i32) -> usize {
+        let Some(i) = self.position() else {
+            return 0;
+        };
+        let r = &self.raids[self.entries[i]];
+        if self.show_stats {
+            report_pages(&report_columns(r), w, h)
+        } else {
+            r.combat
+                .as_ref()
+                .map_or(0, |c| c.victims.len().div_ceil(per_page(w, h)))
+        }
+    }
     pub(super) fn cutoff(&self, period: isize) -> NaiveDate {
         match period {
             1 => self.today - Days::new(89),
@@ -327,6 +469,8 @@ impl Journal {
         place(self.all_days, w - 109, 151, 84, 26);
         place(self.density, w - 127, 370, 111, 28);
         place(self.history, left, 428, w - left - 16, h - 441);
+        place(self.kills_tab, edge, 245, 102, 38);
+        place(self.stats_tab, edge + 105, 245, 166, 38);
         place(self.nav[0], edge, 64, 155, 32);
         for i in 0..2 {
             let x = w - edge - 79 + i as i32 * 41;
@@ -339,14 +483,7 @@ impl Journal {
             let parent = GetParent(self.history);
             let (w, h) = size(parent);
             let overview = !self.settings_open && self.detail.is_none();
-            let paged = !self.expanded
-                && !self.settings_open
-                && self.position().is_some_and(|i| {
-                    self.raids[self.entries[i]]
-                        .combat
-                        .as_ref()
-                        .is_some_and(|c| c.victims.len() > per_page(w, h))
-                });
+            let paged = !self.settings_open && self.detail_pages(w, h) > 1;
             for (i, &hwnd) in self.extra.iter().enumerate() {
                 let visible = match i {
                     0..=2 => overview && self.mode != ARENA,
@@ -394,7 +531,13 @@ impl Journal {
         unsafe {
             match id {
                 ROLE..=172 => {
+                    if self.role == (id - ROLE) as usize {
+                        return;
+                    }
                     self.role = (id - ROLE) as usize;
+                    if !self.demo {
+                        crate::windows::save_journal_filters(self.role, self.base_mode);
+                    }
                     if let Some(d) = self.selected_day {
                         self.mode = self.mode_for_day(d);
                     }
@@ -479,10 +622,7 @@ impl Journal {
                 }
                 KPREV | KNEXT => {
                     let (w, h) = size(window);
-                    let pages = self
-                        .position()
-                        .and_then(|i| self.raids[self.entries[i]].combat.as_ref())
-                        .map_or(0, |c| c.victims.len().div_ceil(per_page(w, h)));
+                    let pages = self.detail_pages(w, h);
                     self.kill_page = if id == KPREV {
                         self.kill_page.saturating_sub(1)
                     } else {
@@ -1076,211 +1216,318 @@ impl Journal {
                     .to_string()
             })
             .unwrap_or_default();
-        let role = match r.combat.as_ref().and_then(|c| c.pmc_level) {
-            Some(n) if r.role.as_deref() == Some("pmc") => {
-                format!("{} · {} {n}", role_label(r), text("Ур.", "Lv."))
-            }
-            _ => role_label(r).to_string(),
+        let c = r.combat.as_ref();
+        let party = match r.in_party {
+            Some(true) => text("В группе", "Party"),
+            Some(false) => text("Соло", "Solo"),
+            None => text("Группа —", "Party —"),
         };
-        draw(label(&r.map), 0, 112, self.bold, TEXT, a - 177);
+        let meta = format!(
+            "{start}   {}   {}   {party}   {}",
+            mode_label(r),
+            role_label(r),
+            duration_label(r)
+        );
+        let wide = a >= 770;
+        draw(
+            label(&r.map),
+            0,
+            103,
+            self.bold,
+            TEXT,
+            if wide { a - 493 } else { a - 138 },
+        );
+        draw(
+            &meta,
+            if wide { a - 487 } else { 0 },
+            if wide { 114 } else { 138 },
+            self.small,
+            MUTED,
+            if wide { 393 } else { a },
+        );
         draw(
             result_label(r),
-            a - 170,
-            121,
-            self.heading,
-            outcome_index(r).map_or(MUTED, |n| INK[n]),
-            170,
-        );
-        let sep = if a < 580 { " · " } else { "     ·     " };
-        draw(
-            &format!(
-                "{start}{sep}{}{sep}{role}{sep}{}",
-                mode_label(r),
-                duration_label(r)
-            ),
-            0,
-            155,
+            a - 93,
+            114,
             self.font,
-            MUTED,
-            a,
+            outcome_index(r).map_or(MUTED, |n| INK[n]),
+            93,
         );
-        let c = r.combat.as_ref();
-        let fatal = if r.outcome.as_deref() == Some("killed") {
-            c.and_then(|c| c.fatal_hit.as_deref())
-        } else {
-            None
-        };
-        if fatal.is_some() {
-            draw(
-                &format!(
-                    "{}   {}",
-                    text("Смертельное попадание", "Fatal hit"),
-                    crate::combat::body_label(fatal)
-                ),
-                0,
-                181,
-                self.font,
-                RED,
-                a,
-            );
-        }
-        if let Some(c) = c {
-            draw(
-                &format!(
-                    "XP  {}{sep}{}  {}{sep}{}  {}{sep}{}  {}",
-                    num(c.xp),
-                    text("Урон", "Damage"),
-                    num(c.damage),
-                    text("Выстрелы", "Shots"),
-                    num(c.shots),
-                    text("Попадания", "Hits"),
-                    num(c.hits)
-                ),
-                0,
-                209,
-                self.small,
-                TEXT,
-                a,
-            );
-        }
-        fill(dc, &rect(x, 236, x + a, 237), BORDER);
+        let xp = c.and_then(|v| v.xp);
+        let progress = c
+            .and_then(|v| v.progress.as_ref())
+            .filter(|_| r.role.as_deref() != Some("scav"));
+        let level = progress.map(|p| p.level).or_else(|| {
+            c.and_then(|c| c.pmc_level)
+                .filter(|_| r.role.as_deref() == Some("pmc"))
+        });
+        let from = 45;
+        let to = a - 45;
+        let at = |bp: u32| from + ((to - from) as i64 * bp.min(10000) as i64 / 10000) as i32;
+        let end = progress.map_or(a / 2, |p| at(p.after_bp));
+        let y = if wide { 178 } else { 188 };
+        draw(&num(level), 0, y - 13, self.bold, TEXT, 45);
         draw(
-            &format!("{}   {}", text("Убийства", "Kills"), kill_count(r)),
-            0,
-            251,
-            self.heading,
+            &num(level.and_then(|l| l.checked_add(1))),
+            to + 8,
+            y - 13,
+            self.bold,
             TEXT,
-            a - 185,
+            45,
         );
-        if self.expanded {
+        fill(dc, &rect(x + from, y, x + to, y + 12), BORDER);
+        if let Some(p) = progress {
+            let start = at(p.before_bp).min(end);
+            if start > from {
+                fill(dc, &rect(x + from, y, x + start, y + 12), 0xa4aaa7);
+            }
+            if end > start {
+                fill(dc, &rect(x + start, y, x + end, y + 12), GREEN);
+            }
+            fill(dc, &rect(x + end - 1, y - 4, x + end + 1, y + 16), TEXT);
+            draw(
+                &format!("{}   {}", text("Опыт", "XP"), grouped(p.total)),
+                from,
+                y + 20,
+                self.small,
+                MUTED,
+                a / 2 - from,
+            );
             draw(
                 &format!(
-                    "{}   {}    ·    {}   {}",
-                    text("Подготовка", "Preparation"),
-                    r.preparation.map(precise).unwrap_or_else(|| "—".into()),
-                    text("Перезаходы", "Reconnects"),
-                    r.reconnects
+                    "{}   {} XP",
+                    text("Осталось", "Remaining"),
+                    grouped(p.remaining)
                 ),
-                0,
-                299,
-                self.font,
-                TEXT,
-                a,
+                (to - 158).max(a / 2),
+                y + 20,
+                self.small,
+                MUTED,
+                170,
             );
-            if let Some((ms, sent, received)) = r.network {
-                draw(
-                    &format!("RTT  {ms:.0} ms     ↑ {sent}     ↓ {received}"),
-                    0,
-                    326,
-                    self.font,
-                    TEXT,
-                    a,
-                );
-            }
-            if let Some(c) = c {
-                for (j, line) in c.lines().iter().enumerate() {
-                    draw(line, 0, 370 + j as i32 * 22, self.small, MUTED, a);
+        } else {
+            draw(
+                text(
+                    "Нет данных о прогрессе уровня",
+                    "Level progress unavailable",
+                ),
+                from,
+                y + 20,
+                self.small,
+                MUTED,
+                to - from,
+            );
+        }
+        let gain = (end - 70).clamp(from, to - 140);
+        dc.text(
+            &xp.map(|n| format!("+{} XP", grouped(n)))
+                .unwrap_or_else(|| "XP —".into()),
+            rect(x + gain, y - 30, x + gain + 140, y - 5),
+            self.heading,
+            if xp.is_some() { GREEN } else { MUTED },
+            true,
+        );
+        fill(dc, &rect(x, 283, x + a, 284), BORDER);
+        let pages = self.detail_pages(w, h);
+        let page = self.kill_page.min(pages.saturating_sub(1));
+        if pages > 1 {
+            draw(
+                &format!("{} / {}", page + 1, pages),
+                a - 134,
+                254,
+                self.small,
+                MUTED,
+                54,
+            );
+        }
+        if self.show_stats {
+            let columns = report_columns(r);
+            let n = report_size(h);
+            let narrow = w < 710;
+            let split = columns[0].len().div_ceil(n);
+            for (j, rows) in columns.iter().enumerate() {
+                if narrow && j != usize::from(page >= split) {
+                    continue;
                 }
-            }
-        } else if let Some(c) = c.filter(|c| !c.victims.is_empty()) {
-            let n = per_page(w, h);
-            let pages = c.victims.len().div_ceil(n);
-            let page = self.kill_page.min(pages - 1);
-            if pages > 1 {
+                let offset = if narrow && j == 1 { page - split } else { page };
+                let width = if narrow { a } else { (a - 26) / 2 };
+                let left = if narrow { 0 } else { j as i32 * (width + 26) };
+                if offset * n >= rows.len() {
+                    continue;
+                }
                 draw(
-                    &format!("{} / {}", page + 1, pages),
-                    a - 145,
-                    254,
-                    self.small,
-                    MUTED,
-                    60,
-                );
-            }
-            let narrow = w < 800;
-            let cols = if narrow {
-                [4, 75, 170, 75, a * 54 / 100, a - 65]
-            } else {
-                [6, 83, a * 23 / 100, a * 47 / 100, a * 67 / 100, a - 79]
-            };
-            let headings = [
-                text("Время", "Time"),
-                text("Фракция", "Faction"),
-                text("Имя", "Name"),
-                text("Оружие", "Weapon"),
-                text("Попадание", "Hit"),
-                text("Дистанция", "Distance"),
-            ];
-            for j in 0..if narrow { 3 } else { 6 } {
-                draw(
-                    headings[j],
-                    cols[j],
-                    288,
-                    self.small,
-                    MUTED,
-                    cols.get(j + 1).copied().unwrap_or(a) - cols[j],
-                );
-            }
-            for (j, f) in c.victims.iter().enumerate().skip(page * n).take(n) {
-                let k = c.details.get(j);
-                let y = 313 + (j % n) as i32 * if narrow { 56 } else { 40 };
-                fill(dc, &rect(x, y, x + a, y + 1), BORDER);
-                let faction = match f.as_str() {
-                    "SCAV" => text("Дикий", "Scav"),
-                    "PMC" => text("ЧВК", "PMC"),
-                    "UNKNOWN" => "—",
-                    v => v,
-                };
-                let time = k
-                    .and_then(|v| v.elapsed)
-                    .map(|n| precise(n.into()))
-                    .unwrap_or_else(|| "—".into());
-                let distance = k
-                    .and_then(|v| v.distance.as_ref())
-                    .map(|n| format!("{n} {}", text("м", "m")))
-                    .unwrap_or_else(|| "—".into());
-                for (b, v) in [
-                    time.as_str(),
-                    faction,
-                    k.and_then(|v| v.name.as_deref()).unwrap_or("—"),
-                    k.and_then(|v| v.weapon.as_deref()).unwrap_or("—"),
-                    k.map_or("—", |v| v.hit_label()),
-                    &distance,
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let right = if narrow && b == 2 {
-                        a
+                    if j == 0 {
+                        text("Боевая статистика", "Combat statistics")
                     } else {
-                        cols.get(b + 1).copied().unwrap_or(a)
+                        text("Начисление опыта", "XP breakdown")
+                    },
+                    left,
+                    296,
+                    self.heading,
+                    TEXT,
+                    width,
+                );
+                for (i, (key, value)) in rows.iter().skip(offset * n).take(n).enumerate() {
+                    let y = 331 + i as i32 * 30;
+                    let vv = if value.is_empty() {
+                        0
+                    } else if value.chars().count() > 12 {
+                        145
+                    } else {
+                        92
                     };
                     draw(
-                        v,
-                        cols[b],
-                        y + if narrow {
-                            if b >= 3 { 29 } else { 6 }
-                        } else {
-                            10
-                        },
+                        key,
+                        left,
+                        y,
                         self.small,
-                        if b == 2 { TEXT } else { MUTED },
-                        right - cols[b] - 3,
+                        if key.starts_with(' ') { MUTED } else { TEXT },
+                        width - vv,
+                    );
+                    draw(
+                        value,
+                        left + width - vv,
+                        y,
+                        self.small,
+                        if value.ends_with("XP") { GREEN } else { TEXT },
+                        vv,
+                    );
+                    fill(
+                        dc,
+                        &rect(x + left, y + 24, x + left + width, y + 25),
+                        BORDER,
                     );
                 }
             }
         } else {
-            draw(
-                if c.and_then(|v| v.kills) == Some(0) {
-                    text("Нет убийств", "No kills")
+            let metrics = [
+                (text("Убийства", "Kills"), kill_count(r)),
+                (
+                    text("В голову", "Headshots"),
+                    num(c.and_then(|v| v.headshots)),
+                ),
+                (text("Урон", "Damage"), num(c.and_then(|v| v.damage))),
+                (
+                    text("Попадания", "Hits"),
+                    format!(
+                        "{} / {}",
+                        num(c.and_then(|v| v.hits)),
+                        num(c.and_then(|v| v.shots))
+                    ),
+                ),
+            ];
+            for (i, (k, v)) in metrics.iter().enumerate() {
+                let l = i as i32 * a / 4;
+                draw(
+                    k,
+                    l,
+                    if a < 680 { 289 } else { 304 },
+                    self.small,
+                    MUTED,
+                    a / 4,
+                );
+                let d = if a < 680 { 0 } else { [72, 73, 45, 82][i] };
+                draw(
+                    v,
+                    l + d,
+                    if a < 680 { 308 } else { 300 },
+                    self.heading,
+                    TEXT,
+                    a / 4 - d,
+                );
+            }
+            if let Some(c) = c.filter(|c| !c.victims.is_empty()) {
+                let n = per_page(w, h);
+                let narrow = w < 800;
+                let cols = if narrow {
+                    [4, 75, 170, 75, a * 54 / 100, a - 65]
                 } else {
-                    text("Нет данных из списка убийств", "Kill list unavailable")
-                },
-                0,
-                300,
-                self.font,
-                MUTED,
-                a,
-            );
+                    [6, 83, a * 23 / 100, a * 47 / 100, a * 67 / 100, a - 79]
+                };
+                let headings = [
+                    text("Время", "Time"),
+                    text("Фракция", "Faction"),
+                    text("Имя", "Name"),
+                    text("Оружие", "Weapon"),
+                    text("Попадание", "Hit"),
+                    text("Дистанция", "Distance"),
+                ];
+                for j in 0..if narrow { 3 } else { 6 } {
+                    draw(
+                        headings[j],
+                        cols[j],
+                        348,
+                        self.small,
+                        MUTED,
+                        if narrow && j == 2 {
+                            a - cols[j]
+                        } else {
+                            cols.get(j + 1).copied().unwrap_or(a) - cols[j]
+                        },
+                    );
+                }
+                for (j, f) in c.victims.iter().enumerate().skip(page * n).take(n) {
+                    let k = c.details.get(j);
+                    let y = 373 + (j % n) as i32 * if narrow { 56 } else { 40 };
+                    fill(dc, &rect(x, y, x + a, y + 1), BORDER);
+                    let faction = match f.as_str() {
+                        "SCAV" => text("Дикий", "Scav"),
+                        "PMC" => text("ЧВК", "PMC"),
+                        "UNKNOWN" => "—",
+                        v => v,
+                    };
+                    let time = k
+                        .and_then(|v| v.elapsed)
+                        .map(|n| precise(n.into()))
+                        .unwrap_or_else(|| "—".into());
+                    let distance = k
+                        .and_then(|v| v.distance.as_ref())
+                        .map(|n| format!("{n} {}", text("м", "m")))
+                        .unwrap_or_else(|| "—".into());
+                    for (b, v) in [
+                        time.as_str(),
+                        faction,
+                        k.and_then(|v| v.name.as_deref()).unwrap_or("—"),
+                        k.and_then(|v| v.weapon.as_deref()).unwrap_or("—"),
+                        k.map_or("—", |v| v.hit_label()),
+                        &distance,
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let right = if narrow && b == 2 {
+                            a
+                        } else {
+                            cols.get(b + 1).copied().unwrap_or(a)
+                        };
+                        draw(
+                            v,
+                            cols[b],
+                            y + if narrow {
+                                if b >= 3 { 29 } else { 6 }
+                            } else {
+                                10
+                            },
+                            self.small,
+                            if b == 2 { TEXT } else { MUTED },
+                            right - cols[b] - 3,
+                        );
+                    }
+                }
+            } else {
+                draw(
+                    if c.and_then(|v| v.kills) == Some(0) {
+                        text("Нет убийств", "No kills")
+                    } else {
+                        text("Нет данных из списка убийств", "Kill list unavailable")
+                    },
+                    0,
+                    355,
+                    self.font,
+                    MUTED,
+                    a,
+                );
+            }
         }
         if actual(r).is_none() {
             draw(

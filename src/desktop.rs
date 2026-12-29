@@ -51,7 +51,8 @@ const PERIOD: u16 = 101;
 const MODE: u16 = 123;
 const STYLE: u16 = 128;
 const ENGLISH: u16 = 129;
-const NETWORK: u16 = 130;
+const KILLS_TAB: u16 = 140;
+const STATS_TAB: u16 = 130;
 const ARENA: usize = 4;
 const MODES: [&str; 5] = ["", "Regular", "PvpSeason", "Pve", "Arena"];
 const GREEN: u32 = 0x8cc961;
@@ -150,6 +151,7 @@ fn rank_maps(
     stats: &BTreeMap<String, Stats>,
     mode: usize,
     chosen: Option<&str>,
+    played: &std::collections::BTreeSet<&str>,
 ) -> Vec<(String, u32)> {
     let mut counts: BTreeMap<_, _> = stats
         .iter()
@@ -157,7 +159,9 @@ fn rank_maps(
         .collect();
     if mode != ARENA {
         for (slug, _, _) in MAPS {
-            counts.entry((*slug).to_owned()).or_default();
+            if played.len() < 5 || played.contains(slug) {
+                counts.entry((*slug).to_owned()).or_default();
+            }
         }
     }
     if let Some(slug) = chosen {
@@ -271,6 +275,7 @@ const MAPS: &[(&str, &str, &str)] = &[
     ("labyrinth", "Лабиринт", "The Labyrinth"),
     ("terminal", "Терминал", "Terminal"),
     ("icebreaker", "Ледокол", "Icebreaker"),
+    ("end-of-the-line", "End of the Line", "End of the Line"),
 ];
 
 struct Journal {
@@ -310,8 +315,9 @@ struct Journal {
     calendar: Vec<HWND>,
     setting_buttons: [HWND; 16],
     english: HWND,
-    network: HWND,
-    expanded: bool,
+    kills_tab: HWND,
+    stats_tab: HWND,
+    show_stats: bool,
 
     account: &'static str,
     retention: HWND,
@@ -410,8 +416,8 @@ pub fn run(
         let reply = show_message(
             ptr::null_mut(),
             text(
-                "Передавать статистику новых рейдов (карты, время, режим, исход, опыт, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
-                "Share statistics for new raids (maps, time, mode, outcomes, XP, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+                "Передавать статистику новых рейдов (карты, время, режим, соло или группа, исход, опыт по категориям, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                "Share statistics for new raids (maps, time, mode, solo or party, outcomes, XP breakdown, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
             ),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         );
@@ -553,7 +559,13 @@ pub fn run(
                     0x28 => 7,
                     _ => 0,
                 };
-                if step != 0 && matches!(id, BACK | NEXT | PREV | NETWORK | KPREV | KNEXT) {
+                if matches!(step, -1 | 1) && matches!(id, KILLS_TAB | STATS_TAB) {
+                    let tab = if step < 0 { KILLS_TAB } else { STATS_TAB };
+                    SendMessageW(window, WM_COMMAND, tab as usize, 0);
+                    native_focus(GetDlgItem(window, tab as i32));
+                    continue;
+                }
+                if step != 0 && matches!(id, BACK | NEXT | PREV | KPREV | KNEXT) {
                     SendMessageW(
                         window,
                         WM_COMMAND,
@@ -1143,7 +1155,8 @@ impl Journal {
         let density = button(DENSITY, list_label(2));
         let modes = std::array::from_fn(|i| button(MODE + i as u16, mode_name(i)));
         let english = button(ENGLISH, "EN");
-        let network = button(NETWORK, "");
+        let kills_tab = button(KILLS_TAB, "");
+        let stats_tab = button(STATS_TAB, "");
         let switch_design = button(STYLE, text("Стиль 3/3", "Style 3/3"));
         let site = button(SITE, text("Войти", "Sign in"));
         let season_picker = child(
@@ -1251,6 +1264,7 @@ impl Journal {
             "",
             HISTORY,
             LVS_REPORT
+                | LVS_OWNERDATA
                 | LVS_SHAREIMAGELISTS
                 | LVS_SINGLESEL
                 | LVS_SHOWSELALWAYS
@@ -1291,7 +1305,7 @@ impl Journal {
         .chain(extra)
         .chain(bars)
         .chain([update_button])
-        .chain([density, network, english]);
+        .chain([density, kills_tab, stats_tab, english]);
         if controls.clone().any(|control| control.is_null()) {
             return Err(text(
                 "Не удалось создать элементы журнала.",
@@ -1337,13 +1351,25 @@ impl Journal {
         prepare_list(maps, &[text("Карта", "Map"), text("Рейды", "Raids")]);
         let today = Local::now().date_naive();
         let has_arena = data.lock().is_ok_and(|app| !app.arena.is_empty());
+        let (role, mut mode) = if demo {
+            (0, 0)
+        } else {
+            crate::windows::journal_filters()
+        };
+        if mode == ARENA && !has_arena {
+            mode = 0;
+        }
+        if mode == 2 {
+            set_period(period, 2);
+        }
         let ui = Self {
             has_arena,
             design: 2,
             switch_design,
             english,
-            network,
-            expanded: false,
+            kills_tab,
+            stats_tab,
+            show_stats: false,
 
             account: "local",
             data,
@@ -1358,8 +1384,8 @@ impl Journal {
             db_revision: None,
             season_picker,
             season_start,
-            role: 0,
-            base_mode: 0,
+            role,
+            base_mode: mode,
             month: today.with_day(1).unwrap(),
             extra,
             update_button,
@@ -1369,7 +1395,7 @@ impl Journal {
             slide: None,
             kill_page: 0,
             chosen: None,
-            mode: 0,
+            mode,
             modes,
             site,
             home,
@@ -1435,7 +1461,7 @@ impl Journal {
 
     fn layout(&self, window: HWND) {
         let (width, height) = size(window);
-        let edge = ((width - 880) / 2).max(16);
+
         self.layout_journal(width, height);
         let [app, storage, actions] = Self::settings_panels(width);
         place(self.season_picker, app.right - 128, 68, 128, 30);
@@ -1506,7 +1532,7 @@ impl Journal {
             );
         }
         place(self.english, app.right - 83, app.top + 94, 65, 32);
-        place(self.network, edge, height - 45, 232, 32);
+
         place(self.extra[5], (width - 54) / 2, actions.top + 27, 54, 34);
         place(
             self.retention,
@@ -1640,7 +1666,7 @@ impl Journal {
                 },
             );
         }
-        self.network_label();
+        self.stats_tab_label();
         unsafe {
             ShowWindow(
                 self.english,
@@ -1650,18 +1676,21 @@ impl Journal {
                     SW_HIDE
                 },
             );
-            ShowWindow(
-                self.network,
-                if !self.settings_open
-                    && self
-                        .position()
-                        .is_some_and(|p| self.raids[self.entries[p]].arena.is_none())
-                {
-                    SW_SHOWNA
-                } else {
-                    SW_HIDE
-                },
-            );
+            for tab in [self.kills_tab, self.stats_tab] {
+                ShowWindow(
+                    tab,
+                    if !self.settings_open
+                        && self
+                            .position()
+                            .is_some_and(|p| self.raids[self.entries[p]].arena.is_none())
+                    {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                InvalidateRect(tab, ptr::null(), 0);
+            }
         }
         let calendar_focus = self
             .selected_day
@@ -1800,17 +1829,10 @@ impl Journal {
             InvalidateRect(h, ptr::null(), 0);
         }
     }
-    fn network_label(&self) {
-        set_caption(
-            self.network,
-            if self.expanded {
-                text("−  Скрыть данные сети", "−  Hide network details")
-            } else {
-                text("+  Сетевые показатели", "+  Network details")
-            },
-        );
+    fn stats_tab_label(&self) {
+        set_caption(self.kills_tab, text("Убийства", "Kills"));
+        set_caption(self.stats_tab, text("Статистика и опыт", "Stats and XP"));
     }
-
     fn setting_labels(&self) {
         self.update_sync_hint();
         for (i, title, on) in [
@@ -2129,11 +2151,7 @@ impl Journal {
         self.calendar_counts.clear();
         self.map_stats.clear();
         self.summary = Default::default();
-        unsafe {
-            for control in [self.history, self.maps] {
-                SendMessageW(control, WM_SETREDRAW, 0, 0);
-            }
-        }
+        scroll::cancel_history(self.history);
         let top = unsafe { SendMessageW(self.maps, LVM_GETTOPINDEX, 0, 0) } as usize;
         self.entries.clear();
         for (raid_index, raid) in self.raids.iter().enumerate() {
@@ -2173,53 +2191,26 @@ impl Journal {
             if day == self.today {
                 self.summary[2].add(raid, length);
             }
-            let mut details = if let Some(m) = &raid.arena {
-                format!(
-                    "{}: {} · {}: {}",
-                    text("Смерти", "Deaths"),
-                    m.deaths,
-                    text("Время", "Time"),
-                    duration_label(raid)
-                )
-            } else {
-                format!("{} · {}", result_label(raid), duration_label(raid))
-            };
-            if raid.reconnects > 0 {
-                details.push_str(&format!(
-                    "  ·  {} {}",
-                    raid.reconnects,
-                    text("перез.", "reconnects")
-                ));
-                if raid.fast_reconnects > 0 {
-                    details.push_str(&format!(
-                        " ({} {})",
-                        raid.fast_reconnects,
-                        text("быст.", "fast")
-                    ));
-                }
-            }
-            if raid.arena.is_none() {
-                details.push_str(&format!(
-                    " · {} · {} {}",
-                    role_label(raid),
-                    text("Убийства", "Kills"),
-                    kill_count(raid)
-                ));
-            }
             self.entries.push(raid_index);
-            list_row(
-                self.history,
-                self.entries.len() - 1,
-                &[
-                    &local
-                        .format(text("%d.%m  %H:%M", "%b %d  %H:%M"))
-                        .to_string(),
-                    label(&raid.map),
-                    &details,
-                ],
-            );
         }
-        let maps = rank_maps(&self.map_stats, self.mode, self.chosen.as_deref());
+        // Keep the native control visible. Supply text on demand, even to
+        // accessibility clients, instead of replacing every row on each filter.
+        unsafe {
+            SendMessageW(
+                self.history,
+                LVM_SETITEMCOUNT,
+                self.entries.len(),
+                (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
+            );
+            InvalidateRect(self.history, ptr::null(), 0);
+        }
+        let played = self
+            .raids
+            .iter()
+            .filter(|r| r.arena.is_none())
+            .map(|r| r.map.as_str())
+            .collect();
+        let maps = rank_maps(&self.map_stats, self.mode, self.chosen.as_deref(), &played);
         let anchor = map_anchor(&self.ranked_maps, top, &maps);
         self.ranked_maps = maps;
         for (index, (slug, count)) in self.ranked_maps.iter().enumerate() {
@@ -2253,24 +2244,93 @@ impl Journal {
             self.detail = None;
         }
         unsafe {
-            for (control, len) in [
-                (self.history, self.entries.len()),
-                (self.maps, self.ranked_maps.len()),
-            ] {
+            {
+                let control = self.maps;
+                let len = self.ranked_maps.len();
                 let old = SendMessageW(control, LVM_GETITEMCOUNT, 0, 0) as usize;
                 for i in (len..old).rev() {
                     SendMessageW(control, LVM_DELETEITEM, i, 0);
                 }
-                // Scroll while redraw is suspended so ListView cannot copy stale tiles.
-                if control == self.maps && anchor != top && len > 0 {
+                // Keep the map anchor stable when counts change.
+                if anchor != top && len > 0 {
                     scroll::restore_top(self.maps, self.bars[1], anchor);
                 }
-                SendMessageW(control, WM_SETREDRAW, 1, 0);
                 InvalidateRect(control, ptr::null(), 0);
             }
             InvalidateRect(window, ptr::null(), 0);
         }
-        self.layout(window);
+        self.show_page();
+        unsafe {
+            RedrawWindow(
+                window,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    fn history_text(&self, item: &mut LVITEMW) {
+        if item.mask & LVIF_TEXT == 0 || item.cchTextMax < 1 || item.pszText.is_null() {
+            return;
+        }
+        let Some(&ri) = self.entries.get(item.iItem as usize) else {
+            return;
+        };
+        let raid = &self.raids[ri];
+        let value = match item.iSubItem {
+            0 => DateTime::parse_from_rfc3339(&raid.started_at)
+                .map(|d| {
+                    d.with_timezone(&Local)
+                        .format(text("%d.%m  %H:%M", "%b %d  %H:%M"))
+                        .to_string()
+                })
+                .unwrap_or_default(),
+            1 => label(&raid.map).to_string(),
+            _ => {
+                let mut details = if let Some(m) = &raid.arena {
+                    format!(
+                        "{}: {} · {}: {}",
+                        text("Смерти", "Deaths"),
+                        m.deaths,
+                        text("Время", "Time"),
+                        duration_label(raid)
+                    )
+                } else {
+                    format!("{} · {}", result_label(raid), duration_label(raid))
+                };
+                if raid.reconnects > 0 {
+                    details.push_str(&format!(
+                        "  ·  {} {}",
+                        raid.reconnects,
+                        text("перез.", "reconnects")
+                    ));
+                    if raid.fast_reconnects > 0 {
+                        details.push_str(&format!(
+                            " ({} {})",
+                            raid.fast_reconnects,
+                            text("быст.", "fast")
+                        ));
+                    }
+                }
+                if raid.arena.is_none() {
+                    details.push_str(&format!(
+                        " · {} · {} {}",
+                        role_label(raid),
+                        text("Убийства", "Kills"),
+                        kill_count(raid)
+                    ));
+                }
+                details
+            }
+        };
+        let buf = unsafe { std::slice::from_raw_parts_mut(item.pszText, item.cchTextMax as usize) };
+        let mut n = 0;
+        for v in value.encode_utf16().take(buf.len() - 1) {
+            buf[n] = v;
+            n += 1;
+        }
+        buf[n] = 0;
     }
 
     fn message(&mut self, window: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -2282,17 +2342,7 @@ impl Journal {
                     }
                 }
                 WM_PAINT => self.paint(window),
-                WM_MOUSEWHEEL if self.detail.is_some() && !self.settings_open => {
-                    let delta = (wp >> 16) as i16;
-                    if delta.unsigned_abs() >= 120 {
-                        PostMessageW(
-                            window,
-                            WM_COMMAND,
-                            if delta > 0 { PREV } else { NEXT } as usize,
-                            0,
-                        );
-                    }
-                }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.detail.is_some() => return Some(0),
                 DAY_TIP => self.day_tip(window, wp, lp != 0),
                 SHARE_DELETE_COMPLETE => {
                     self.sync = crate::windows::sync_enabled();
@@ -2401,6 +2451,9 @@ impl Journal {
                                 set_period(self.period, self.regular_period);
                             }
                             self.base_mode = mode;
+                            if !self.demo {
+                                crate::windows::save_journal_filters(self.role, mode);
+                            }
                             self.month = self.today.with_day(1).unwrap();
                             self.chosen = None;
                             self.selected_day = None;
@@ -2548,8 +2601,8 @@ impl Journal {
                                 show_message(
                                     window,
                                     text(
-                                        "Передавать статистику новых рейдов (карты, время, режим, исход, опыт, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
-                                        "Share statistics for new raids (maps, time, mode, outcomes, XP, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+                                        "Передавать статистику новых рейдов (карты, время, режим, соло или группа, исход, опыт по категориям, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                                        "Share statistics for new raids (maps, time, mode, solo or party, outcomes, XP breakdown, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
                                     ),
                                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                                 ) == IDYES
@@ -2574,8 +2627,9 @@ impl Journal {
                             self.change_language(window);
                         }
                     }
-                    (NETWORK, 0) if self.detail.is_some() => {
-                        self.expanded = !self.expanded;
+                    (KILLS_TAB | STATS_TAB, 0) if self.detail.is_some() => {
+                        self.show_stats = wp as u16 == STATS_TAB;
+                        self.kill_page = 0;
                         self.show_page();
                         InvalidateRect(window, ptr::null(), 0);
                     }
@@ -2849,6 +2903,10 @@ impl Journal {
                         return Some(0);
                     }
                     if notification.idFrom == HISTORY as usize {
+                        if notification.code == LVN_GETDISPINFOW {
+                            self.history_text(&mut (*(lp as *mut NMLVDISPINFOW)).item);
+                            return Some(0);
+                        }
                         if notification.code == NM_CUSTOMDRAW {
                             return Some(self.draw_history(&*(lp as *const NMLVCUSTOMDRAW)));
                         }
@@ -2918,6 +2976,45 @@ impl Journal {
                         return Some(1);
                     }
                     let id = item.CtlID as u16;
+                    if matches!(id, KILLS_TAB | STATS_TAB) {
+                        let active = (id == STATS_TAB) == self.show_stats;
+                        fill(
+                            canvas,
+                            &bounds,
+                            if active {
+                                0x201f16
+                            } else if selected {
+                                INPUT
+                            } else {
+                                PANEL
+                            },
+                        );
+                        canvas.text(
+                            if id == STATS_TAB {
+                                text("Статистика и опыт", "Stats and XP")
+                            } else {
+                                text("Убийства", "Kills")
+                            },
+                            bounds,
+                            self.font,
+                            if active { GREEN } else { TEXT },
+                            true,
+                        );
+                        if active {
+                            fill(
+                                canvas,
+                                &RECT {
+                                    top: bounds.bottom - 2,
+                                    ..bounds
+                                },
+                                GREEN,
+                            );
+                        }
+                        if focused {
+                            frame(canvas, &bounds, MUTED);
+                        }
+                        return Some(1);
+                    }
                     if id == UPDATE {
                         self.update_icon(canvas, bounds, focused, selected);
                         return Some(1);
@@ -3114,7 +3211,9 @@ impl Journal {
             }
             let y = (row.top + row.bottom) / 2;
             let wide = row.right > 170;
-            let with_tile = self.mode != ARENA && (wide || self.design == 2);
+            let with_tile = self.mode != ARENA
+                && (wide || self.design == 2)
+                && TILE_MAPS.contains(&slug.as_str());
             let x = if with_tile {
                 if wide { 42 } else { 33 }
             } else {
@@ -3439,9 +3538,7 @@ impl Journal {
         let Some(index) = self.entries.get(i) else {
             return;
         };
-        if self.detail.is_none() {
-            self.expanded = false;
-        }
+        self.show_stats = false;
         self.kill_page = 0;
         if motion_allowed() {
             self.slide = Some((
@@ -3716,7 +3813,7 @@ mod dashboard_tests {
     }
 
     #[test]
-    fn catalogue_includes_zero_counts_only_for_eft() {
+    fn catalogue_hides_unplayed_after_five_distinct_eft_maps() {
         for n in [0, 1, 4, 5, 6] {
             let stats = MAPS
                 .iter()
@@ -3731,13 +3828,19 @@ mod dashboard_tests {
                     )
                 })
                 .collect();
+            let played = MAPS.iter().take(n).map(|m| m.0).collect();
             for mode in 0..ARENA {
-                let maps = rank_maps(&stats, mode, None);
-                assert_eq!(maps.len(), MAPS.len());
+                let maps = rank_maps(&stats, mode, None, &played);
+                assert_eq!(maps.len(), if n < 5 { MAPS.len() } else { n });
+                assert_eq!(maps.iter().any(|m| m.0 == "end-of-the-line"), n < 5);
+                assert_eq!(
+                    rank_maps(&BTreeMap::new(), mode, None, &played).len(),
+                    maps.len()
+                );
                 assert_eq!(maps.iter().filter(|m| m.1 == 1).count(), n);
                 assert!(maps[n..].iter().all(|m| m.1 == 0));
             }
-            assert_eq!(rank_maps(&stats, ARENA, None).len(), n);
+            assert_eq!(rank_maps(&stats, ARENA, None, &played).len(), n);
         }
     }
 
@@ -3775,10 +3878,10 @@ mod dashboard_tests {
             )
         })
         .collect();
-        let pvp = rank_maps(&stats, 2, None);
+        let pvp = rank_maps(&stats, 2, None, &Default::default());
         assert_eq!(pvp[0].0, "customs");
         assert_eq!(pvp.len(), MAPS.len());
-        let pve = rank_maps(&BTreeMap::new(), 3, None);
+        let pve = rank_maps(&BTreeMap::new(), 3, None, &Default::default());
         assert_eq!(pve.len(), MAPS.len());
         assert!(pve.iter().all(|m| m.1 == 0));
     }
@@ -3795,6 +3898,7 @@ mod dashboard_tests {
             screen_seconds: None,
             outcome: None,
             mode: None,
+            in_party: None,
             preparation: None,
             network: None,
             arena: None,
