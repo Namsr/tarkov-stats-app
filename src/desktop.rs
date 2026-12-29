@@ -1947,6 +1947,15 @@ impl Journal {
     }
 
     fn refresh(&mut self, window: HWND) {
+        if !self.demo {
+            let auth_label = crate::app_auth::label();
+            let mut current = [0u16; 64];
+            let n = unsafe { GetWindowTextW(self.site, current.as_mut_ptr(), current.len() as i32) }
+                .max(0) as usize;
+            if String::from_utf16_lossy(&current[..n]) != auth_label {
+                set_caption(self.site, &auth_label);
+            }
+        }
         let snapshot = self.data.try_lock().ok().and_then(|app| {
             let status = if app.state == "preview" {
                 text("Предпросмотр · только чтение", "Read-only preview")
@@ -2370,7 +2379,7 @@ impl Journal {
                     (QUIT, 0) => {
                         DestroyWindow(window);
                     }
-                    (SITE, 0) => open_site(window),
+                    (SITE, 0) if !self.demo => crate::app_auth::show(window),
                     (PROFILE, 0) if self.sync && !self.demo => self.leaderboard(window),
                     (HOME | SETTINGS, 0) if self.settings_open || wp as u16 == SETTINGS => {
                         self.settings_page(window, !self.settings_open)
@@ -2447,14 +2456,12 @@ impl Journal {
                                 let handle = window as usize;
                                 std::thread::spawn(move || {
                                     let ok = crate::sync::delete(&data);
-                                    unsafe {
-                                        PostMessageW(
-                                            handle as HWND,
-                                            SHARE_DELETE_COMPLETE,
-                                            usize::from(ok),
-                                            0,
-                                        );
-                                    }
+                                    PostMessageW(
+                                        handle as HWND,
+                                        SHARE_DELETE_COMPLETE,
+                                        usize::from(ok),
+                                        0,
+                                    );
                                 });
                             }
                         }
@@ -3260,26 +3267,6 @@ fn saved_retention_index() -> usize {
         .iter()
         .position(|&value| value == days)
         .unwrap_or(1)
-}
-
-fn open_site(window: HWND) {
-    let opened = std::env::var_os("SystemRoot").is_some_and(|root| {
-        std::process::Command::new(std::path::PathBuf::from(root).join("explorer.exe"))
-            .arg("https://tarkovstats.ru/")
-            .env_remove(TOKEN_ENV)
-            .spawn()
-            .is_ok()
-    });
-    if !opened {
-        show_message(
-            window,
-            text(
-                "Не удалось открыть tarkovstats.ru.",
-                "Could not open tarkovstats.ru.",
-            ),
-            MB_ICONERROR,
-        );
-    }
 }
 
 fn draw_text(dc: &Canvas, value: &str, x: i32, y: i32, font: HFONT, c: u32, width: i32) {
