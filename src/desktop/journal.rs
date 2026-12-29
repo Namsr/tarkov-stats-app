@@ -1,4 +1,5 @@
 use super::*;
+const XP_DURATION_MS: u128 = 525;
 
 // The account button is owner drawn; its actual HWND caption is the handoff
 // code/status set by refresh(), not a permanently hard-coded sign-in label.
@@ -673,7 +674,7 @@ impl Journal {
     pub(super) fn tick(&mut self, window: HWND) {
         unsafe {
             if let Some(t) = self.xp_animation {
-                if t.elapsed().as_millis() >= 420 {
+                if t.elapsed().as_millis() >= XP_DURATION_MS {
                     self.xp_animation = None;
                     KillTimer(window, 4);
                 }
@@ -1301,7 +1302,7 @@ impl Journal {
         let from = 45;
         let to = a - 45;
         let at = |bp: u32| from + ((to - from) as i64 * bp.min(10000) as i64 / 10000) as i32;
-        let end = progress.map_or(a / 2, |p| at(p.after_bp));
+        let mut end = progress.map_or(a / 2, |p| at(p.after_bp));
         let y = if wide { 178 } else { 188 };
         draw(&num(level), 0, y - 13, self.bold, TEXT, 45);
         draw(
@@ -1315,8 +1316,8 @@ impl Journal {
         fill(dc, &rect(x + from, y, x + to, y + 12), BORDER);
         if let Some(p) = progress {
             let start = at(p.before_bp).min(end);
-            let end = self.xp_animation.map_or(end, |t| {
-                let elapsed = (t.elapsed().as_secs_f32() / 0.42).min(1.);
+            end = self.xp_animation.map_or(end, |t| {
+                let elapsed = (t.elapsed().as_secs_f32() * 1000. / XP_DURATION_MS as f32).min(1.);
                 start + ((end - start) as f32 * (1. - (1. - elapsed).powi(3))).round() as i32
             });
             if start > from {
@@ -1359,7 +1360,7 @@ impl Journal {
                 to - from,
             );
         }
-        let gain = (end - 70).clamp(from, to - 140);
+        let gain = (end - 70).clamp(0, a - 140);
         dc.text(
             &xp.map(|n| format!("+{} XP", grouped(n)))
                 .unwrap_or_else(|| "XP —".into()),
@@ -1499,10 +1500,18 @@ impl Journal {
                 let n = per_page(w, h);
                 let narrow = w < 800;
                 let cols = if narrow {
-                    [4, 75, 170, 75, a * 54 / 100, a - 65]
+                    [31, 99, 192, 99, a * 56 / 100, a - 65]
                 } else {
-                    [6, 83, a * 23 / 100, a * 47 / 100, a * 67 / 100, a - 79]
+                    [
+                        31,
+                        104,
+                        (a * 24 / 100).max(190),
+                        a * 47 / 100,
+                        a * 67 / 100,
+                        a - 79,
+                    ]
                 };
+                draw("№", 2, 348, self.small, MUTED, 26);
                 let headings = [
                     text("Время", "Time"),
                     text("Фракция", "Faction"),
@@ -1529,6 +1538,18 @@ impl Journal {
                     let k = c.details.get(j);
                     let y = 373 + (j % n) as i32 * if narrow { 56 } else { 40 };
                     fill(dc, &rect(x, y, x + a, y + 1), BORDER);
+                    let number = k
+                        .map(|k| k.index)
+                        .filter(|i| *i > 0)
+                        .unwrap_or(j as u32 + 1);
+                    draw(
+                        &number.to_string(),
+                        2,
+                        y + if narrow { 6 } else { 10 },
+                        self.small,
+                        MUTED,
+                        27,
+                    );
                     let faction = match f.as_str() {
                         "SCAV" => text("Дикий", "Scav"),
                         "PMC" => text("ЧВК", "PMC"),

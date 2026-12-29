@@ -1,6 +1,7 @@
 mod journal;
 mod navigation;
 mod scroll;
+mod support;
 mod update;
 use journal::*;
 use update::{UPDATE, Updates};
@@ -164,6 +165,10 @@ fn rank_maps(stats: &BTreeMap<String, Stats>, mode: usize) -> Vec<(String, u32)>
     maps.sort_by(|(a, ac), (b, bc)| bc.cmp(ac).then_with(|| label(a).cmp(label(b))));
     maps
 }
+fn scav_order(maps: &mut [(String, u32)], pmc: &BTreeMap<String, u32>) {
+    // rank_maps already orders ties by the active role's counts and label.
+    maps.sort_by_key(|(slug, _)| std::cmp::Reverse(pmc.get(slug).copied().unwrap_or_default()));
+}
 fn list_label(style: usize) -> &'static str {
     [
         text("Компактно", "Compact"),
@@ -212,6 +217,7 @@ const QUIT: u16 = 115;
 const CLEANUP: u16 = 116;
 const RETENTION: u16 = 117;
 const OCR: u16 = 118;
+const SUPPORT: u16 = 991;
 const RESET_LAYOUT: u16 = 990;
 const COMBAT: u16 = 131;
 const BG_CAPTURE: u16 = 132;
@@ -308,7 +314,7 @@ struct Journal {
     all_days: HWND,
     profile: HWND,
     calendar: Vec<HWND>,
-    setting_buttons: [HWND; 17],
+    setting_buttons: [HWND; 18],
     english: HWND,
     kills_tab: HWND,
     stats_tab: HWND,
@@ -331,6 +337,7 @@ struct Journal {
     today: NaiveDate,
     calendar_counts: BTreeMap<NaiveDate, Stats>,
     ranked_maps: Vec<(String, u32)>,
+    map_role: usize,
     highlighted_map: Option<String>,
     map_stats: BTreeMap<String, Stats>,
     bars: [HWND; 2],
@@ -1235,6 +1242,7 @@ impl Journal {
                 RESET_LAYOUT,
                 text("Сбросить калибровку", "Reset calibration"),
             ),
+            button(SUPPORT, text("Диагностика…", "Diagnostics…")),
         ];
         let retention = child(
             window,
@@ -1409,6 +1417,7 @@ impl Journal {
             today,
             calendar_counts: BTreeMap::new(),
             ranked_maps: Vec::new(),
+            map_role: 0,
             highlighted_map: None,
             map_stats: BTreeMap::new(),
             bars,
@@ -1456,6 +1465,13 @@ impl Journal {
         let [app, storage, actions] = Self::settings_panels(width);
         place(self.season_picker, app.right - 128, 68, 128, 30);
         let settings_width = app.right - app.left;
+        place(
+            self.setting_buttons[17],
+            storage.right - 317,
+            storage.top - 29,
+            120,
+            28,
+        );
         place(
             self.setting_buttons[16],
             storage.right - 192,
@@ -2161,6 +2177,7 @@ impl Journal {
             .filter(|day| (cutoff..=self.today).contains(day));
         self.calendar_counts.clear();
         self.map_stats.clear();
+        let mut pmc = BTreeMap::new();
         self.summary = Default::default();
         scroll::cancel_history(self.history);
         let top = unsafe { SendMessageW(self.maps, LVM_GETTOPINDEX, 0, 0) } as usize;
@@ -2173,9 +2190,18 @@ impl Journal {
             let day = local.date_naive();
             if !(cutoff..=self.today).contains(&day)
                 || (self.mode == ARENA) != raid.arena.is_some()
-                || !self.role_matches(raid)
                 || (self.mode != 0 && raid.mode.as_deref() != Some(MODES[self.mode]))
             {
+                continue;
+            }
+            if self.role == 2
+                && self.mode != ARENA
+                && raid.role.as_deref() == Some("pmc")
+                && self.selected_day.is_none_or(|d| d == day)
+            {
+                *pmc.entry(raid.map.clone()).or_insert(0u32) += 1;
+            }
+            if !self.role_matches(raid) {
                 continue;
             }
             if self.selected_day.is_none_or(|d| d == day) {
@@ -2215,7 +2241,10 @@ impl Journal {
             );
             InvalidateRect(self.history, ptr::null(), 0);
         }
-        let maps = rank_maps(&self.map_stats, self.mode);
+        let mut maps = rank_maps(&self.map_stats, self.mode);
+        if self.role == 2 && self.mode != ARENA {
+            scav_order(&mut maps, &pmc);
+        }
         if self
             .chosen
             .as_ref()
@@ -2226,12 +2255,18 @@ impl Journal {
             return;
         }
         let changed = self.ranked_maps != maps;
-        let anchor = map_anchor(&self.ranked_maps, top, &maps);
+        let switched = self.map_role != self.role;
+        self.map_role = self.role;
+        let anchor = if switched || top == 0 {
+            0
+        } else {
+            map_anchor(&self.ranked_maps, top, &maps)
+        };
         let resized = maps.len() != self.ranked_maps.len();
         if changed {
             self.ranked_maps = maps;
         }
-        if changed || self.highlighted_map != self.chosen {
+        if switched || changed || self.highlighted_map != self.chosen {
             self.highlighted_map.clone_from(&self.chosen);
             unsafe {
                 if resized {
@@ -2242,7 +2277,7 @@ impl Journal {
                         (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
                     );
                 }
-                if anchor != top && !self.ranked_maps.is_empty() {
+                if (switched || resized || anchor != top) && !self.ranked_maps.is_empty() {
                     scroll::restore_top(self.maps, self.bars[1], anchor);
                 }
                 InvalidateRect(self.maps, ptr::null(), 0);
@@ -2792,6 +2827,7 @@ impl Journal {
                         }
                         self.setting_labels();
                     }
+                    (SUPPORT, 0) => support::show(self, window),
                     (RESET_LAYOUT, 0) => {
                         if self.demo || crate::outcomes::reset_calibration() {
                             show_message(
@@ -3950,6 +3986,33 @@ mod dashboard_tests {
         }
     }
 
+    #[test]
+    fn scav_uses_pmc_order_and_independent_visibility() {
+        let pmc = BTreeMap::from([("woods".to_string(), 6), ("factory".to_string(), 12)]);
+        for n in 0..=5 {
+            let current = MAPS
+                .iter()
+                .take(n)
+                .map(|(slug, _, _)| {
+                    (
+                        slug.to_string(),
+                        Stats {
+                            raids: 1,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            let mut list = rank_maps(&current, 2);
+            scav_order(&mut list, &pmc);
+            assert_eq!(list.len(), if n < 5 { MAPS.len() } else { 5 });
+            assert_eq!(list.iter().map(|m| m.1).sum::<u32>(), n as u32);
+            if n == 0 {
+                assert_eq!(list[0].0, "factory");
+                assert_eq!(list[1].0, "woods");
+            }
+        }
+    }
     #[test]
     fn map_scroll_tracks_identity_and_clamps_missing_rows() {
         let previous = [
