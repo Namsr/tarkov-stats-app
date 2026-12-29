@@ -12,6 +12,8 @@ mod outcomes;
 #[cfg(windows)]
 mod ranking;
 #[cfg(windows)]
+mod sync;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows::text;
@@ -22,9 +24,7 @@ fn text<'a>(_: &'a str, english: &'a str) -> &'a str {
 
 use std::{
     env, fs,
-    io::{self, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -33,7 +33,6 @@ use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-const SYNC_URL: &str = "https://tarkovstats.ru/api/raids/import";
 const TOKEN_ENV: &str = "TARKOV_STATS_APP_TOKEN";
 
 const SCHEMA: &str = "
@@ -152,7 +151,12 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
 }
 
 fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<RaidRow>> {
-    let mut query = db.prepare(if pending {
+    rows_selected(db, pending, false)
+}
+fn rows_selected(db: &Connection, pending: bool, sharing: bool) -> rusqlite::Result<Vec<RaidRow>> {
+    let mut query = db.prepare(if sharing {
+        "SELECT id,map,started_at,ended_at,raids.reconnects,fast_reconnects,estimated_end,outcome,mode,preparation,rtt,sent,received,raid_combat.data,role,seconds FROM raids LEFT JOIN raid_screen USING(id) LEFT JOIN raid_combat USING(id) LEFT JOIN network_ends USING(id) LEFT JOIN outcomes USING(id) LEFT JOIN raid_metrics USING(id) WHERE id IN (SELECT id FROM share_changed ORDER BY id LIMIT 250) AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at"
+    } else if pending {
         "SELECT id,map,started_at,ended_at,reconnects,fast_reconnects,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM raids WHERE dirty=1 AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at LIMIT 100"
     } else {
         "SELECT id,map,started_at,ended_at,raids.reconnects,fast_reconnects,estimated_end,outcome,mode,preparation,rtt,sent,received,raid_combat.data,role,seconds FROM raids LEFT JOIN raid_screen USING(id) LEFT JOIN raid_combat USING(id) LEFT JOIN network_ends USING(id) LEFT JOIN outcomes USING(id) LEFT JOIN raid_metrics USING(id) WHERE id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at DESC"
@@ -185,63 +189,7 @@ fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<RaidRow>> {
         .collect()
 }
 
-fn token() -> Option<String> {
-    env::var(TOKEN_ENV).ok().filter(|value| {
-        (20..=512).contains(&value.len())
-            && value
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'-'))
-    })
-}
-
-fn upload(token: &str, records: &[RaidRow]) -> io::Result<u16> {
-    let folder = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let payload = serde_json::json!({"version":1,"raids":records}).to_string();
-    let mut command = Command::new(folder.join("System32/curl.exe"));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut child = command
-        .args([
-            "-q",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "25",
-            "--silent",
-            "--output",
-            "NUL",
-            "--write-out",
-            "%{http_code}",
-            "--config",
-            "-",
-        ])
-        .env_remove(TOKEN_ENV)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let escaped = payload.replace('\\', "\\\\").replace('"', "\\\"");
-    let result = child.stdin.take().ok_or_else(|| io::Error::other("stdin"))?.write_all(
-        format!("url = \"{SYNC_URL}\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n").as_bytes(),
-    );
-    let response = child.wait_with_output()?;
-    result?;
-    if !response.status.success() {
-        return Err(io::Error::other("transport"));
-    }
-    String::from_utf8_lossy(&response.stdout)
-        .parse()
-        .map_err(io::Error::other)
-}
-
-fn tick(data: &Shared, folder: Option<&Path>, sync_token: Option<&str>) {
+fn tick(data: &Shared, folder: Option<&Path>) {
     #[cfg(windows)]
     let mut processed = Vec::new();
     let scan = folder.map(|root| {
@@ -286,43 +234,7 @@ fn tick(data: &Shared, folder: Option<&Path>, sync_token: Option<&str>) {
             }
         }
     }
-    #[cfg(windows)]
-    if !windows::sync_enabled() {
-        app.sync = "off";
-        return;
-    }
-    let Some(sync_token) = sync_token else {
-        app.sync = "local";
-        return;
-    };
-    let Ok(records) = rows(&app.db, true) else {
-        app.sync = "error";
-        return;
-    };
-    if records.is_empty() {
-        if app.sync == "off" {
-            app.sync = "waiting";
-        }
-        return;
-    }
     drop(app);
-    let response = upload(sync_token, &records);
-    let Ok(mut app) = data.lock() else { return };
-    app.sync = match response {
-        Ok(200 | 204) => {
-            let cleared = (|| -> rusqlite::Result<()> {
-                let tx = app.db.transaction()?;
-                for record in &records {
-                    tx.execute("UPDATE raids SET dirty=0 WHERE id=?1", [&record.id])?;
-                }
-                tx.commit()
-            })();
-            if cleared.is_ok() { "ok" } else { "error" }
-        }
-        Ok(401 | 403) => "auth",
-        Ok(404 | 405) => "unavailable",
-        _ => "error",
-    };
 }
 
 fn demo() -> Vec<logs::Raid> {
@@ -521,7 +433,8 @@ fn run() -> Result<(), &'static str> {
             )
         })?;
     }
-    let sync_token = if demo_mode { None } else { token() };
+    #[cfg(windows)]
+    sync::schema(&db).map_err(|_| "Could not initialize sharing")?;
     let data = Arc::new(Mutex::new(App {
         arena: arena_root
             .as_deref()
@@ -538,13 +451,7 @@ fn run() -> Result<(), &'static str> {
         } else {
             "loading"
         },
-        sync: if !demo_mode && sync_token.is_none() {
-            "local"
-        } else if sync_token.is_some() {
-            "waiting"
-        } else {
-            "off"
-        },
+        sync: "off",
     }));
     #[cfg(windows)]
     let _watcher = if demo_mode {
@@ -555,7 +462,7 @@ fn run() -> Result<(), &'static str> {
             .map(|root| outcomes::start(data.clone(), root))
     };
     if !demo_mode {
-        tokio::spawn(monitor(data.clone(), folder, sync_token, watch_game));
+        tokio::spawn(monitor(data.clone(), folder, watch_game));
     }
     #[cfg(windows)]
     return desktop::run(data, visible, watch_game && !demo_mode, demo_mode);
@@ -563,9 +470,11 @@ fn run() -> Result<(), &'static str> {
     Err("Tarkov Stats поддерживает Windows.")
 }
 
-async fn monitor(app: Shared, folder: Option<PathBuf>, token: Option<String>, watch_game: bool) {
+async fn monitor(app: Shared, folder: Option<PathBuf>, watch_game: bool) {
     const SCAN_INTERVAL: Duration = Duration::from_secs(30);
     let mut last_scan: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut last_sync: Option<Instant> = None;
     let mut was_running = false;
     loop {
         #[cfg(windows)]
@@ -578,12 +487,15 @@ async fn monitor(app: Shared, folder: Option<PathBuf>, token: Option<String>, wa
             || running != was_running
             || running && last_scan.is_some_and(|last| last.elapsed() >= SCAN_INTERVAL)
         {
-            let (app, folder, token) = (app.clone(), folder.clone(), token.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                tick(&app, folder.as_deref(), token.as_deref())
-            })
-            .await;
+            let (app, folder) = (app.clone(), folder.clone());
+            let _ = tokio::task::spawn_blocking(move || tick(&app, folder.as_deref())).await;
             last_scan = Some(Instant::now());
+        }
+        #[cfg(windows)]
+        if last_sync.is_none_or(|last| last.elapsed() >= SCAN_INTERVAL) {
+            let data = app.clone();
+            let _ = tokio::task::spawn_blocking(move || sync::tick(&data)).await;
+            last_sync = Some(Instant::now());
         }
         was_running = running;
         tokio::time::sleep(if watch_game {

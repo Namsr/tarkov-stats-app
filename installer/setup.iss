@@ -108,6 +108,7 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; 
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "BackgroundOCR"; ValueData: "{code:Choice|2}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless"; ValueData: "{code:Choice|3}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncEnabled"; ValueData: "{code:Choice|4}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncConsentV2"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings and NoSharing
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CleanupEnabled"; ValueData: "{code:Choice|5}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RetentionDays"; ValueData: "{code:Choice|6}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
@@ -130,6 +131,11 @@ var
 function FreshSettings(): Boolean;
 begin
   Result := ExpandConstant('{param:APPUPDATE|0}') <> '1';
+end;
+
+function NoSharing(): Boolean;
+begin
+  Result := not Prefs.Values[4];
 end;
 
 function ReadChoice(Name: String): Boolean;
@@ -322,7 +328,7 @@ begin
   Prefs.Values[1] := ReadChoice('CombatOCR');
   Prefs.Values[2] := ReadChoice('BackgroundOCR');
   Prefs.Values[3] := ReadChoice('Borderless');
-  Prefs.Values[4] := ReadChoice('SyncEnabled');
+  Prefs.Values[4] := True; // Suggested only; APP requires explicit v2 confirmation before sharing.
   Prefs.Values[5] := ReadChoice('CleanupEnabled');
   DaysLabel := TNewStaticText.Create(Prefs);
   DaysLabel.Parent := Prefs.Surface;

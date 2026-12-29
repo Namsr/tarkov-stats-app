@@ -211,6 +211,8 @@ const NOTIFY_SAVED: u16 = 135;
 const QUIETER: u16 = 136;
 const TEST_SOUND: u16 = 137;
 const LOUDER: u16 = 138;
+const DELETE_SHARED: u16 = 139;
+const SHARE_DELETE_COMPLETE: u32 = WM_APP + 93;
 const BACK: u16 = 119;
 const PREV: u16 = 120;
 const NEXT: u16 = 121;
@@ -290,7 +292,7 @@ struct Journal {
     all_days: HWND,
     profile: HWND,
     calendar: Vec<HWND>,
-    setting_buttons: [HWND; 15],
+    setting_buttons: [HWND; 16],
     english: HWND,
     network: HWND,
     expanded: bool,
@@ -387,6 +389,20 @@ pub fn run(
     keep_running: bool,
     demo: bool,
 ) -> Result<(), &'static str> {
+    if !demo && visible && crate::windows::sharing_prompt_pending() {
+        let reply = show_message(
+            ptr::null_mut(),
+            text(
+                "Передавать статистику новых рейдов (карты, время, режим, исход, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                "Share statistics for new raids (maps, time, mode, outcomes, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+            ),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        );
+        crate::windows::sharing_prompt_done();
+        if reply == IDYES {
+            let _ = crate::sync::enable(&data);
+        }
+    }
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let class_name = if demo { w!("TarkovStatsDemoV3") } else { CLASS };
@@ -1164,6 +1180,10 @@ impl Journal {
             button(QUIETER, ""),
             button(TEST_SOUND, ""),
             button(LOUDER, ""),
+            button(
+                DELETE_SHARED,
+                text("Удалить данные с сайта", "Delete shared data"),
+            ),
         ];
         let retention = child(
             window,
@@ -1378,10 +1398,21 @@ impl Journal {
                 self.setting_buttons[i],
                 app.left + 8,
                 y,
-                settings_width - 16,
+                if i == 1 {
+                    settings_width - 218
+                } else {
+                    settings_width - 16
+                },
                 40,
             );
         }
+        place(
+            self.setting_buttons[15],
+            app.right - 210,
+            app.top + 49,
+            202,
+            34,
+        );
         place(
             self.setting_buttons[2],
             app.right - 153,
@@ -1664,7 +1695,11 @@ impl Journal {
             for control in self.setting_buttons {
                 ShowWindow(
                     control,
-                    if self.settings_open && !(self.demo && control == self.setting_buttons[4]) {
+                    if self.settings_open
+                        && !(self.demo
+                            && (control == self.setting_buttons[4]
+                                || control == self.setting_buttons[15]))
+                    {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
@@ -1685,7 +1720,7 @@ impl Journal {
     }
 
     fn leaderboard(&self, window: HWND) {
-        crate::ranking::show(window, self.mode)
+        crate::ranking::show(window, self.mode, self.chosen.clone(), self.data.clone())
     }
     fn update_sync_hint(&self) {
         let h = self.setting_buttons[1];
@@ -1774,6 +1809,10 @@ impl Journal {
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
+        set_caption(
+            self.setting_buttons[15],
+            text("Удалить данные с сайта", "Delete shared data"),
+        );
         set_caption(self.setting_buttons[12], text("Тише", "Less"));
         set_caption(
             self.setting_buttons[13],
@@ -2173,6 +2212,22 @@ impl Journal {
                     }
                 }
                 DAY_TIP => self.day_tip(window, wp, lp != 0),
+                SHARE_DELETE_COMPLETE => {
+                    self.sync = crate::windows::sync_enabled();
+                    self.setting_labels();
+                    show_message(
+                        window,
+                        if wp != 0 {
+                            text("Данные на сайте удалены.", "Shared data deleted.")
+                        } else {
+                            text(
+                                "Не удалось подтвердить удаление. Обмен выключен; повторите позже.",
+                                "Deletion not confirmed. Sharing is off; try again later.",
+                            )
+                        },
+                        if wp != 0 { MB_OK } else { MB_OK | MB_ICONERROR },
+                    );
+                }
                 WM_TIMER if wp == 4 => self.tick(window),
                 WM_TIMER if wp == FADE => {
                     if let Some((start, hiding)) = self.fade {
@@ -2375,8 +2430,51 @@ impl Journal {
                             );
                         }
                     }
+                    (DELETE_SHARED, 0) if !self.demo => {
+                        if show_message(
+                            window,
+                            text(
+                                "Удалить ранее переданные данные этой установки и прекратить обмен? Локальный журнал останется.",
+                                "Delete this installation's shared data and stop sharing? Your local journal stays intact.",
+                            ),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                        ) == IDYES
+                        {
+                            if crate::sync::begin_delete(&self.data) {
+                                self.sync = false;
+                                self.setting_labels();
+                                let data = self.data.clone();
+                                let handle = window as usize;
+                                std::thread::spawn(move || {
+                                    let ok = crate::sync::delete(&data);
+                                    unsafe {
+                                        PostMessageW(
+                                            handle as HWND,
+                                            SHARE_DELETE_COMPLETE,
+                                            usize::from(ok),
+                                            0,
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    }
                     (SYNC, 0) => {
-                        if self.demo || crate::windows::save_sync(!self.sync) {
+                        if self.demo
+                            || if self.sync {
+                                crate::sync::disable(&self.data)
+                            } else {
+                                show_message(
+                                    window,
+                                    text(
+                                        "Передавать статистику новых рейдов (карты, время, режим, исход, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                                        "Share statistics for new raids (maps, time, mode, outcomes, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+                                    ),
+                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                                ) == IDYES
+                                    && crate::sync::enable(&self.data)
+                            }
+                        {
                             self.sync = !self.sync;
                             self.setting_labels();
                         } else {
