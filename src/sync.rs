@@ -109,6 +109,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         "network_ends",
         "outcomes",
         "raid_metrics",
+        "raid_party",
         "excluded_raids",
     ] {
         for (event, reference) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
@@ -259,11 +260,17 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
   if r.role.as_deref() == Some("pmc") && let Some(level) = s.pmc_level.filter(|v| (1..=99).contains(v)) {
       stats["pmc_level"] = json!(level);
   }
+  let parts:std::collections::BTreeMap<_,_>=crate::combat::XP_FIELDS.iter().filter_map(|&(key,_,_)|{
+      s.xp_parts.get(key).filter(|&&v| v <= if key=="bonus_pct"{1000}else{999999}).map(|&v|(key,v))
+  }).collect();
+  if !parts.is_empty(){stats["xp_parts"]=json!(parts);}
   stats
  });
-    Some(
-        json!({"id":hex(&hasher.finalize()),"map":one(Some(&r.map),&["streets","customs","woods","factory","interchange","shoreline","reserve","lighthouse","ground-zero","labs","labyrinth","terminal","icebreaker"])?,"mode":match r.mode.as_deref(){Some("Regular")=>Some("regular"),Some("Pve")=>Some("pve"),Some("PvpSeason")=>Some("seasonal"),_=>None},"started_at":start,"ended_at":r.ended_at.as_deref().and_then(ms),"estimated_end":r.estimated_end.as_deref().and_then(ms),"reconnects":r.reconnects,"fast_reconnects":r.fast_reconnects,"outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),"role":one(r.role.as_deref(),&["pmc","scav"]),"screen_seconds":r.screen_seconds,"preparation":r.preparation.and_then(|n|u32::try_from(n).ok()),"stats":stats}),
-    )
+    let mut payload = json!({"id":hex(&hasher.finalize()),"map":one(Some(&r.map),&["streets","customs","woods","factory","interchange","shoreline","reserve","lighthouse","ground-zero","labs","labyrinth","terminal","icebreaker","end-of-the-line"])?,"mode":match r.mode.as_deref(){Some("Regular")=>Some("regular"),Some("Pve")=>Some("pve"),Some("PvpSeason")=>Some("seasonal"),_=>None},"started_at":start,"ended_at":r.ended_at.as_deref().and_then(ms),"estimated_end":r.estimated_end.as_deref().and_then(ms),"reconnects":r.reconnects,"fast_reconnects":r.fast_reconnects,"outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),"role":one(r.role.as_deref(),&["pmc","scav"]),"screen_seconds":r.screen_seconds,"preparation":r.preparation.and_then(|n|u32::try_from(n).ok()),"stats":stats});
+    if let Some(v) = r.in_party {
+        payload["in_party"] = json!(v);
+    }
+    Some(payload)
 }
 fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()> {
     let ids: Vec<String> = {
@@ -529,6 +536,7 @@ pub fn stats(shared: &Shared, mode: &str, map: Option<&str>) -> Option<Value> {
             "labyrinth",
             "terminal",
             "icebreaker",
+            "end-of-the-line",
         ],
     );
     let path = match map {
@@ -619,7 +627,7 @@ mod tests {
     fn progression_roundtrip_and_pmc_only_level() {
         let mut d = db();
         d.execute(
-            "INSERT INTO raids VALUES ('progress','woods','2026-12-29T05:10:00+00:00',NULL,0,0,1)",
+            "INSERT INTO raids VALUES ('progress','end-of-the-line','2026-12-29T05:10:00+00:00',NULL,0,0,1)",
             [],
         )
         .unwrap();
@@ -627,14 +635,23 @@ mod tests {
             .unwrap();
         d.execute(
             "INSERT INTO raid_combat VALUES ('progress',?)",
-            [r#"{"victims":[],"xp":168,"pmc_level":52}"#],
+            [r#"{"victims":[],"xp":168,"pmc_level":52,"xp_parts":{"combat":100,"headshots":20,"not_allowed":1}}"#],
         )
         .unwrap();
+        d.execute("INSERT INTO raid_party VALUES ('progress',0)", [])
+            .unwrap();
         let local = crate::rows(&d, false).unwrap().remove(0).combat.unwrap();
         assert_eq!((local.xp, local.pmc_level), (Some(168), Some(52)));
         let key = [42; 80];
         snapshot(&mut d, &key, 0).unwrap();
         let packet = pending(&d, 25).unwrap().remove(0).2;
+        assert_eq!(packet["map"], "end-of-the-line");
+        assert_eq!(packet["in_party"], false);
+        assert_eq!(
+            packet["stats"]["xp_parts"],
+            json!({"combat":100,"headshots":20})
+        );
+        assert!(packet["stats"].get("progress").is_none());
         assert_eq!(packet["stats"]["xp"], 168);
         assert_eq!(packet["stats"]["pmc_level"], 52);
         d.execute("UPDATE raid_screen SET role='scav'", []).unwrap();

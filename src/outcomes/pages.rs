@@ -351,8 +351,16 @@ impl Collector {
             return;
         };
         let screen = STATS.with_borrow(|d| d.screen);
-        stats.xp = screen.xp.or(stats.xp);
+        stats.xp = stats.xp.or(screen.xp);
         stats.pmc_level = screen.pmc_level;
+        if screen.role == Some("scav") {
+            stats.progress = None;
+        }
+        if screen.role == Some("pmc")
+            && let Some(progress) = &stats.progress
+        {
+            stats.pmc_level = Some(progress.level);
+        }
         if !windows::combat_details_enabled() {
             for kill in &mut stats.details {
                 kill.name = None;

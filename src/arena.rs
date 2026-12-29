@@ -77,6 +77,7 @@ fn parse(lifecycle: &str, systems: &str) -> Vec<RaidRow> {
                 outcome: None,
                 mode: Some("Arena".into()),
                 network: None,
+                in_party: None,
                 preparation: None,
                 reconnects: 0,
                 fast_reconnects: 0,

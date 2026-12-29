@@ -442,3 +442,18 @@ pub fn notify_volume() -> u32 {
 pub fn save_volume(v: u32) -> bool {
     (5..=100).contains(&v) && write_number(w!("NotifyVolume"), v)
 }
+
+pub fn journal_filters() -> (usize, usize) {
+    (
+        read_number(w!("JournalRole"))
+            .filter(|v| *v <= 2)
+            .unwrap_or(0) as usize,
+        read_number(w!("JournalMode"))
+            .filter(|v| *v <= 4)
+            .unwrap_or(0) as usize,
+    )
+}
+pub fn save_journal_filters(role: usize, mode: usize) {
+    write_number(w!("JournalRole"), role as u32);
+    write_number(w!("JournalMode"), mode as u32);
+}

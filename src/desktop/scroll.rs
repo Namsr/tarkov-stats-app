@@ -1,4 +1,4 @@
-//! The ListView retains native wheel, keyboard and accessibility handling.
+//! Use the native ListView for selection, keyboard navigation and accessibility.
 // Cover only its reserved scrollbar gutter, keeping the columns fixed.
 use super::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -122,6 +122,137 @@ fn go(list: HWND, t: Thumb, top: i32) {
         }
     }
 }
+const WHEEL_TIMER: usize = 0x7453;
+#[derive(Clone, Copy)]
+struct Motion {
+    start: std::time::Instant,
+    from: f64,
+    target: i32,
+}
+impl Motion {
+    fn position(self) -> f64 {
+        let t = (self.start.elapsed().as_secs_f64() / 0.165).min(1.0);
+        self.target as f64 + (self.from - self.target as f64) * (1.0 - t).powi(3)
+    }
+}
+thread_local! {
+    static MOTION: std::cell::Cell<Option<Motion>> = const { std::cell::Cell::new(None) };
+    static DELTA: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+pub(super) fn cancel_history(list: HWND) {
+    DELTA.set(0);
+    stop(list);
+}
+fn stop(list: HWND) {
+    if MOTION.take().is_some() {
+        unsafe {
+            KillTimer(list, WHEEL_TIMER);
+            InvalidateRect(list, ptr::null(), 0);
+        }
+    }
+}
+fn wheel_target(top: i32, last: i32, delta: i32, lines: i32) -> i32 {
+    top.saturating_sub(delta.saturating_mul(lines))
+        .clamp(0, last)
+}
+fn wheel(list: HWND, bar: HWND, t: Thumb, delta: i32) {
+    let motion = MOTION.get();
+    let top = motion.map_or(t.first, |m| m.target);
+    if delta > 0 && top == 0 || delta < 0 && top >= t.last {
+        DELTA.set(0);
+        return;
+    }
+    let raw = DELTA.get() + delta;
+    DELTA.set(raw % 120);
+    if raw / 120 == 0 {
+        return;
+    }
+    let mut lines = 3u32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            (&mut lines as *mut u32).cast(),
+            0,
+        );
+    }
+    let page = unsafe { SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0) } as u32;
+    let target = wheel_target(top, t.last, raw / 120, lines.min(page) as i32);
+    if target == top {
+        return;
+    }
+    let from = motion.map_or(t.first as f64, Motion::position);
+    if motion_allowed() && unsafe { SetTimer(list, WHEEL_TIMER, 16, None) } != 0 {
+        MOTION.set(Some(Motion {
+            start: std::time::Instant::now(),
+            from,
+            target,
+        }));
+    } else {
+        stop(list);
+        go(list, t, target);
+    }
+    unsafe {
+        InvalidateRect(bar, ptr::null(), 0);
+    }
+}
+// Draw the same rows into a single buffer at fractional offsets. Native report
+// views round LVM_SCROLL to whole rows, so commit the final index only once.
+fn paint_motion(list: HWND, m: Motion) -> bool {
+    UI.with(|ui| unsafe {
+        let Ok(ui) = ui.try_borrow() else {
+            return false;
+        };
+        let Some(j) = ui.as_ref() else {
+            return false;
+        };
+        let mut r = RECT::default();
+        GetClientRect(list, &mut r);
+        let mut bounds = RECT::default();
+        if SendMessageW(list, LVM_GETITEMRECT, 0, &mut bounds as *mut _ as LPARAM) == 0 {
+            return false;
+        }
+        let h = bounds.bottom - bounds.top;
+        if h <= 0 || r.bottom <= 0 {
+            return false;
+        }
+        let pos = m.position();
+        let mut idx = pos.floor() as usize;
+        let mut y = -(pos.fract() * h as f64).round() as i32;
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(list, &mut ps);
+        if let Some(dc) = Canvas::begin(hdc, r, Layer::History) {
+            fill(&dc, &logical(r), PANEL);
+            let space = dip(list_width_px(list));
+            while y < r.bottom {
+                let Some(&ri) = j.entries.get(idx) else {
+                    break;
+                };
+                let raid = &j.raids[ri];
+                if let Ok(start) = DateTime::parse_from_rfc3339(&raid.started_at) {
+                    let row = RECT {
+                        left: 0,
+                        right: px(space),
+                        top: y,
+                        bottom: y + h,
+                    };
+                    j.history_row(
+                        &dc,
+                        logical(row),
+                        space,
+                        raid,
+                        start.with_timezone(&Local),
+                        idx,
+                    );
+                }
+                y += h;
+                idx += 1;
+            }
+        }
+        EndPaint(list, &ps);
+        true
+    })
+}
 unsafe extern "system" fn list_events(
     list: HWND,
     msg: u32,
@@ -131,6 +262,57 @@ unsafe extern "system" fn list_events(
     data: usize,
 ) -> LRESULT {
     unsafe {
+        let bar = data as HWND;
+        if msg == WM_MOUSEWHEEL {
+            let Some(t) = thumb(list, bar) else {
+                return 0;
+            };
+            let delta = (wp >> 16) as i16 as i32;
+            if GetDlgCtrlID(list) == HISTORY as i32 {
+                wheel(list, bar, t, delta);
+                return 0;
+            }
+            if delta > 0 && t.first == 0 || delta < 0 && t.first >= t.last {
+                return 0;
+            }
+        }
+        if GetDlgCtrlID(list) == HISTORY as i32 {
+            if msg == WM_TIMER && wp == WHEEL_TIMER {
+                if let Some(m) = MOTION.get() {
+                    if m.start.elapsed().as_millis() >= 165 {
+                        stop(list);
+                        if let Some(t) = thumb(list, bar) {
+                            go(list, t, m.target);
+                        }
+                    } else {
+                        InvalidateRect(list, ptr::null(), 0);
+                    }
+                    InvalidateRect(bar, ptr::null(), 0);
+                }
+                return 0;
+            }
+            if msg == WM_PAINT
+                && let Some(m) = MOTION.get()
+                && paint_motion(list, m)
+            {
+                return 0;
+            }
+            if matches!(
+                msg,
+                WM_VSCROLL
+                    | WM_KEYDOWN
+                    | WM_SIZE
+                    | WM_SHOWWINDOW
+                    | WM_NCDESTROY
+                    | LVM_SCROLL
+                    | LVM_ENSUREVISIBLE
+                    | WM_SETREDRAW
+                    | WM_LBUTTONDOWN
+            ) {
+                DELTA.set(0);
+                stop(list);
+            }
+        }
         // ListView can copy highlighted pixels while moving the viewport.
         // Repaint the full visible area from the new hit test after scrolling.
         let scrolling = matches!(
@@ -183,8 +365,14 @@ fn draw(bar: HWND, list: HWND, hdc: HDC) {
             if let Some(t) = thumb(list, bar) {
                 let active = GetWindowLongPtrW(bar, GWLP_USERDATA) != 0;
                 let x = rect.right / 2;
-                let top = dip(t.top);
-                let bottom = dip(t.top + t.height);
+                let top = if GetDlgCtrlID(list) == HISTORY as i32
+                    && let Some(m) = MOTION.get()
+                {
+                    dip((m.position() * t.travel as f64 / t.last as f64).round() as i32)
+                } else {
+                    dip(t.top)
+                };
+                let bottom = top + dip(t.height);
                 let c = if active { 0x4c6933 } else { 0x484b45 };
                 let half = (x - 1).clamp(4, 7);
                 rounded(
@@ -343,6 +531,9 @@ mod tests {
     use super::*;
     #[test]
     fn scroll_bounds() {
+        assert_eq!(wheel_target(0, 20, 1, 3), 0);
+        assert_eq!(wheel_target(19, 20, -1, 3), 20);
+        assert_eq!(wheel_target(12, 20, 2, 3), 6);
         assert!(Thumb::new(280, 5, 5, 0, 42).is_none());
         for first in [0, 1, 100, 261] {
             let t = Thumb::new(300, 266, 5, first, 42).unwrap();

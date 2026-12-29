@@ -18,6 +18,10 @@ pub struct Stats {
     pub xp: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmc_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub xp_parts: std::collections::BTreeMap<String, u32>,
     pub headshots: Option<u32>,
     pub health_centi: Option<u32>,
     pub fractures: Option<u32>,
@@ -27,6 +31,32 @@ pub struct Stats {
     pub mods: Option<u32>,
     pub gear: Option<u32>,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub level: u32,
+    pub total: u32,
+    pub remaining: u32,
+    pub before_bp: u32,
+    pub after_bp: u32,
+}
+pub const XP_FIELDS: &[(&str, &str, &str)] = &[
+    ("combat", "Боевой опыт", "Combat XP"),
+    ("eliminations", "Уничтожение противников", "Eliminations"),
+    ("headshots", "Попадания в голову", "Headshots"),
+    ("streak", "Серия убийств", "Kill streak"),
+    ("heavy_damage", "Тяжёлый урон", "Heavy damage"),
+    ("exploration", "Исследовательский опыт", "Exploration"),
+    ("exit", "Выход из локации", "Extraction"),
+    ("healing", "Лечение и уход", "Healing and care"),
+    ("treatment", "Лечение", "Healing"),
+    ("food", "Употребление еды", "Eating"),
+    ("drink", "Употребление воды", "Drinking"),
+    ("looting", "Опыт за добычу", "Looting"),
+    ("search", "Обыск", "Searching"),
+    ("items", "Подбор предметов", "Items collected"),
+    ("base", "Базовый опыт", "Base XP"),
+    ("bonus_pct", "Бонус к опыту", "XP bonus"),
+];
 pub(crate) fn faction(s: &str) -> Option<&'static str> {
     let key = s
         .to_lowercase()
@@ -214,8 +244,10 @@ impl Stats {
         ]
         .iter()
         .any(Option::is_some)
+            || !self.xp_parts.is_empty()
+            || self.progress.is_some()
     }
-    pub fn lines(&self) -> Vec<String> {
+    pub fn faction_lines(&self) -> Vec<String> {
         let mut lines = vec![];
         if !self.victims.is_empty() {
             if self.kills != Some(self.victims.len() as u32) {
@@ -263,41 +295,6 @@ impl Stats {
                 lines.extend(other.chunks(3).map(|c| c.join(" · ")));
             }
         }
-        let mut fields = vec![];
-        for (name, value) in [
-            (text("Убийства", "Kills"), self.kills),
-            (text("В голову", "Headshots"), self.headshots),
-            (text("Опыт", "XP"), self.xp),
-            (text("Выстрелы", "Shots"), self.shots),
-            (text("Попадания", "Hits"), self.hits),
-            (text("Урон", "Damage"), self.damage),
-            (text("Метры", "Meters"), self.meters),
-            (text("Тел обыскано", "Bodies searched"), self.bodies),
-            (text("Сейфы", "Safes"), self.safes),
-            (text("Оружие", "Weapons"), self.weapons),
-            (text("Обвесы", "Mods"), self.mods),
-            (text("Снаряжение", "Gear"), self.gear),
-            (text("Переломы", "Fractures"), self.fractures),
-        ] {
-            if let Some(v) = value {
-                let display = if v >= 1000 {
-                    format!("{} {:03}", v / 1000, v % 1000)
-                } else {
-                    v.to_string()
-                };
-                fields.push(format!("{name} {display}"))
-            }
-        }
-        if let Some(v) = self.health_centi {
-            fields.push(format!(
-                "{} {}{}{:02}",
-                text("Восстановлено HP", "HP restored"),
-                v / 100,
-                text(",", "."),
-                v % 100
-            ));
-        }
-        lines.extend(fields.chunks(3).map(|c| c.join("   ·   ")));
         lines
     }
 }
