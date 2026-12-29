@@ -100,6 +100,11 @@ fn thumb(list: HWND, bar: HWND) -> Option<Thumb> {
         )
     }
 }
+pub(super) fn restore_top(list: HWND, bar: HWND, top: usize) {
+    if let Some(t) = thumb(list, bar) {
+        go(list, t, top as i32);
+    }
+}
 fn go(list: HWND, t: Thumb, top: i32) {
     unsafe {
         let mut r = RECT::default();

@@ -4,7 +4,11 @@
 #define AppName "Tarkov Stats"
 #endif
 #define AppVersion "0.5.0"
+#ifdef Preview
+#define SettingsKey "Software\TarkovStatsWizardPreview"
+#else
 #define SettingsKey "Software\TarkovStatsApp"
+#endif
 
 [Setup]
 #ifdef Preview
@@ -34,7 +38,7 @@ OutputBaseFilename=TarkovStatsSetup
 AppMutex=Local\TarkovStatsApp
 #endif
 ShowLanguageDialog=yes
-LanguageDetectionMethod=none
+LanguageDetectionMethod=uilanguage
 UsePreviousLanguage=no
 
 [Languages]
@@ -65,26 +69,22 @@ english.StartupHelp=Tarkov Stats starts in the background when you sign in to Wi
 
 russian.Privacy=Данные и распознавание
 english.Privacy=Data and recognition
-russian.Choices=Отметьте нужные функции. Без передачи данных журнал работает локально.
-english.Choices=Select features. Leave sharing off to keep the journal offline.
-russian.CaptionOCR=Распознавать исход по окну Tarkov после рейда
-english.CaptionOCR=Read the raid outcome from the Tarkov window
-russian.Combat=Сохранять локально имена, оружие и статистику убийств
-english.Combat=Save names, weapons and kill stats locally
-russian.BG=Захватывать окно игры после Alt+Tab (до 90 секунд)
-english.BG=Capture the game after Alt+Tab (up to 90 seconds)
-russian.Border=Запросить у Windows захват без жёлтой рамки
-english.Border=Ask Windows to hide the yellow capture border
-russian.Sharing=Передавать рейды сайту и показывать общий рейтинг
-english.Sharing=Share raids with the website and show overall rankings
+russian.Choices=Настройки сбора данных и хранения логов Tarkov
+english.Choices=Choose how to collect raid data and manage Tarkov logs
+russian.CaptionOCR=Распознавать данные рейда (выживание, убийства, статистика)
+english.CaptionOCR=Read raid data (survival, kills, statistics)
+russian.Combat=Распознавать имена, оружие и дистанцию
+english.Combat=Read names, weapons and kill distances
+russian.Capture=После рейда захват окна игры работает до 90 секунд даже после Alt+Tab. Приложение запросит у Windows разрешение скрыть жёлтую рамку.
+english.Capture=The game window can be captured for up to 90 seconds after a raid, even after Alt+Tab. The app will ask Windows to hide the yellow border.
+russian.Sharing=Обмен статистикой с сайтом
+english.Sharing=Share raid statistics with the website
+russian.Local=При первом включении приложение запросит согласие. Без него журнал останется на ПК.
+english.Local=The app asks for consent before sharing for the first time. Until then your journal stays on this PC.
 russian.RemoveLogs=Удалять импортированные логи Tarkov после выхода из игры
-english.RemoveLogs=Remove imported Tarkov logs after the game exits
+english.RemoveLogs=Delete imported Tarkov logs after the game exits
 russian.Days=Срок хранения логов в днях
 english.Days=Log retention in days
-russian.InMemory=Снимки обрабатываются в памяти. История рейдов остаётся на ПК.
-english.InMemory=Images stay in memory. Raid history is kept on this PC.
-russian.Requires=Сначала выберите распознавание исхода или статистики.
-english.Requires=Enable outcome or statistics recognition first.
 
 [Tasks]
 Name: "watchgame"; Description: "{cm:WatchGame}"; GroupDescription: "{cm:StartupGroup}"
@@ -105,9 +105,11 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "TarkovStatsApp"; Check: FreshSettings and WatchDisabled; Flags: deletevalue
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RaidOCR"; ValueData: "{code:Choice|0}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; ValueData: "{code:Choice|1}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetails"; ValueData: "{code:Choice|7}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "BackgroundOCR"; ValueData: "{code:Choice|2}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless"; ValueData: "{code:Choice|3}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncEnabled"; ValueData: "{code:Choice|4}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncPromptedV2"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncConsentV2"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings and NoSharing
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CleanupEnabled"; ValueData: "{code:Choice|5}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RetentionDays"; ValueData: "{code:Choice|6}"; Flags: uninsdeletevalue; Check: FreshSettings
@@ -124,7 +126,9 @@ Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: 
 var
   LogsPage: TInputDirWizardPage;
   StartupHelp: TNewButton;
-  Prefs: TInputOptionWizardPage;
+  Prefs: TWizardPage;
+  Recognition, Details, Sharing, Cleanup: TNewCheckBox;
+  IncludeDetails: Boolean;
   Days: TNewComboBox;
   DaysLabel: TNewStaticText;
 
@@ -135,7 +139,7 @@ end;
 
 function NoSharing(): Boolean;
 begin
-  Result := not Prefs.Values[4];
+  Result := not Sharing.Checked;
 end;
 
 function ReadChoice(Name: String): Boolean;
@@ -146,16 +150,57 @@ end;
 
 function WantBorder(): Boolean;
 begin
-  Result := Prefs.Values[3] and not ReadChoice('Borderless');
+  Result := FreshSettings() and Recognition.Checked and not ReadChoice('Borderless');
 end;
 
 function Choice(Param: String): String;
+var Selected: Boolean;
 begin
-  if Param = '6' then Result := Days.Text
-  else if (Param = '3') and WantBorder() then Result := '0'
-  else if Prefs.Values[StrToInt(Param)] then Result := '1' else Result := '0';
+  if Param = '6' then begin
+    Result := Days.Text;
+    Exit;
+  end;
+  Selected := Recognition.Checked;
+  if Param = '3' then Selected := Selected and ReadChoice('Borderless')
+  else if Param = '4' then Selected := Sharing.Checked
+  else if Param = '5' then Selected := Cleanup.Checked
+  else if Param = '7' then Selected := IncludeDetails;
+  if Selected then Result := '1' else Result := '0';
 end;
 
+procedure UpdateOptions(Sender: TObject);
+begin
+  if (Sender = Details) and Recognition.Checked then IncludeDetails := Details.Checked;
+  Details.Enabled := Recognition.Checked;
+  Details.Checked := Recognition.Checked and IncludeDetails;
+  Days.Visible := Cleanup.Checked;
+  DaysLabel.Visible := Cleanup.Checked;
+end;
+
+function OptionBox(Key: String; X, Y: Integer): TNewCheckBox;
+begin
+  Result := TNewCheckBox.Create(Prefs);
+  Result.Parent := Prefs.Surface;
+  Result.Left := ScaleX(X);
+  Result.Top := ScaleY(Y);
+  Result.Width := Prefs.SurfaceWidth - Result.Left;
+  Result.Height := ScaleY(22);
+  Result.Caption := CustomMessage(Key);
+end;
+
+procedure Note(Key: String; Y, H: Integer);
+var LabelText: TNewStaticText;
+begin
+  LabelText := TNewStaticText.Create(Prefs);
+  LabelText.Parent := Prefs.Surface;
+  LabelText.AutoSize := False;
+  LabelText.WordWrap := True;
+  LabelText.Left := ScaleX(20);
+  LabelText.Top := ScaleY(Y);
+  LabelText.Width := Prefs.SurfaceWidth - LabelText.Left;
+  LabelText.Height := ScaleY(H);
+  LabelText.Caption := CustomMessage(Key);
+end;
 
 procedure ShowStartupHelp(Sender: TObject);
 begin
@@ -267,8 +312,12 @@ begin
   if Result = '' then
     if RegQueryStringValue(HKLM32, 'Software\Valve\Steam', 'InstallPath', SteamRoot) then
       Result := SteamLibraries(SteamRoot);
+  if Result = '' then
+    if RegQueryStringValue(HKLM64, 'Software\Valve\Steam', 'InstallPath', SteamRoot) then
+      Result := SteamLibraries(SteamRoot);
   if Result = '' then Result := SteamLibraries(ExpandConstant('{pf32}\Steam'));
   if Result = '' then Result := SteamGameLogs(ExpandConstant('{sd}\SteamLibrary'));
+  if Result = '' then Result := GameLogsAt(ExpandConstant('{sd}\Battlestate Games\EFT'));
   if Result = '' then Result := GameLogsAt(ExpandConstant('{sd}\Battlestate Games\Escape from Tarkov'));
 end;
 
@@ -305,41 +354,42 @@ end;
 procedure InitializeWizard();
 var
   Suggested: String;
-  SavedDays: Cardinal;
+  SavedDays, Existing: Cardinal;
 begin
   LogsPage := CreateInputDirPage(wpSelectDir, CustomMessage('LogsTitle'),
     CustomMessage('LogsDescription'), CustomMessage('LogsInstructions'), False, '');
   LogsPage.Add('');
   Suggested := ExpandConstant('{param:LOGSPATH|}');
   if Suggested = '' then
-    RegQueryStringValue(HKCU, '{#SettingsKey}', 'LogsPath', Suggested);
+    if RegQueryStringValue(HKCU, '{#SettingsKey}', 'LogsPath', Suggested) then
+      Suggested := ResolveLogFolder(Suggested);
   if Suggested = '' then Suggested := DetectLogs();
   LogsPage.Values[0] := Suggested;
 
-  Prefs := CreateInputOptionPage(LogsPage.ID, CustomMessage('Privacy'), CustomMessage('Choices'), CustomMessage('InMemory'), False, False);
-  Prefs.Add(CustomMessage('CaptionOCR'));
-  Prefs.Add(CustomMessage('Combat'));
-  Prefs.Add(CustomMessage('BG'));
-  Prefs.Add(CustomMessage('Border'));
-  Prefs.Add(CustomMessage('Sharing'));
-  Prefs.Add(CustomMessage('RemoveLogs'));
-  Prefs.CheckListBox.Height := Prefs.SurfaceHeight - Prefs.CheckListBox.Top - ScaleY(40);
-  Prefs.Values[0] := ReadChoice('RaidOCR');
-  Prefs.Values[1] := ReadChoice('CombatOCR');
-  Prefs.Values[2] := ReadChoice('BackgroundOCR');
-  Prefs.Values[3] := ReadChoice('Borderless');
-  Prefs.Values[4] := True; // Suggested only; APP requires explicit v2 confirmation before sharing.
-  Prefs.Values[5] := ReadChoice('CleanupEnabled');
+  Prefs := CreateCustomPage(LogsPage.ID, CustomMessage('Privacy'), CustomMessage('Choices'));
+  Recognition := OptionBox('CaptionOCR', 0, 0);
+  Recognition.Checked := ReadChoice('RaidOCR') or ReadChoice('CombatOCR');
+  Details := OptionBox('Combat', 20, 23);
+  if RegQueryDWordValue(HKCU, '{#SettingsKey}', 'CombatDetails', Existing) then
+    IncludeDetails := Existing = 1
+  else IncludeDetails := not Recognition.Checked or ReadChoice('CombatOCR');
+  Note('Capture', 48, 52);
+  Sharing := OptionBox('Sharing', 0, 105);
+  Sharing.Checked := ReadChoice('SyncConsentV2');
+  Note('Local', 129, 32);
+  Cleanup := OptionBox('RemoveLogs', 0, 163);
+  Cleanup.Checked := ReadChoice('CleanupEnabled');
   DaysLabel := TNewStaticText.Create(Prefs);
   DaysLabel.Parent := Prefs.Surface;
-  DaysLabel.Top := Prefs.SurfaceHeight - ScaleY(29);
+  DaysLabel.Left := ScaleX(20);
+  DaysLabel.Top := ScaleY(194);
   DaysLabel.Caption := CustomMessage('Days');
   Days := TNewComboBox.Create(Prefs);
   Days.Parent := Prefs.Surface;
   Days.Style := csDropDownList;
   Days.Width := ScaleX(92);
-  Days.Left := Prefs.SurfaceWidth - Days.Width;
-  Days.Top := Prefs.SurfaceHeight - ScaleY(33);
+  Days.Left := DaysLabel.Left + DaysLabel.Width + ScaleX(12);
+  Days.Top := ScaleY(190);
   Days.Items.Add('3');
   Days.Items.Add('7');
   Days.Items.Add('14');
@@ -347,6 +397,10 @@ begin
   Days.ItemIndex := 1;
   if RegQueryDWordValue(HKCU, '{#SettingsKey}', 'RetentionDays', SavedDays) then
     if Days.Items.IndexOf(IntToStr(SavedDays)) >= 0 then Days.ItemIndex := Days.Items.IndexOf(IntToStr(SavedDays));
+  Cleanup.OnClick := @UpdateOptions;
+  Recognition.OnClick := @UpdateOptions;
+  Details.OnClick := @UpdateOptions;
+  UpdateOptions(nil);
   WizardForm.ShowHint := True;
   StartupHelp := TNewButton.Create(WizardForm);
   StartupHelp.Parent := WizardForm.FinishedPage;
@@ -372,11 +426,6 @@ var
   Folder: String;
 begin
   Result := True;
-  if (CurPageID = Prefs.ID) and (Prefs.Values[2] or Prefs.Values[3]) and not (Prefs.Values[0] or Prefs.Values[1]) then begin
-    MsgBox(CustomMessage('Requires'), mbInformation, MB_OK);
-    Result := False;
-    Exit;
-  end;
 #ifdef Preview
   Result := CurPageID <> wpReady;
   Exit;

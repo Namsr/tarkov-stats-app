@@ -381,6 +381,10 @@ pub fn show_error(message: &str) {
 pub fn combat_enabled() -> bool {
     setting_flag(w!("CombatOCR")).unwrap_or(false)
 }
+pub fn combat_details_enabled() -> bool {
+    // Older versions saved details whenever combat recognition was on.
+    setting_flag(w!("CombatDetails")).unwrap_or(true)
+}
 pub fn save_combat(v: bool) -> bool {
     write_flag(w!("CombatOCR"), v)
 }

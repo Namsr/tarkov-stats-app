@@ -202,6 +202,7 @@ fn experience_total(p: &Page, readers: &[OcrEngine]) -> [Option<u32>; 2] {
 use crate::combat::faction;
 #[derive(Default)]
 pub(super) struct Session {
+    pub omit_details: bool,
     pub confirmed: Confirm,
     details: std::collections::BTreeMap<u32, crate::combat::Kill>,
     rows: std::collections::BTreeMap<u32, String>,
@@ -290,7 +291,11 @@ impl Session {
                 })
                 .collect::<Vec<_>>()
         };
-        let names = columns(513, 275, true);
+        let names = if self.omit_details {
+            vec![]
+        } else {
+            columns(513, 275, true)
+        };
         let statuses = columns(1084, 333, false);
         let strong = columns(1084, 333, true);
         for (id, y) in ids {
@@ -342,7 +347,7 @@ impl Session {
                 }
             }
             for line in statuses.iter().chain(&strong).map(row) {
-                d.status(&line);
+                d.status(&line, !self.omit_details);
             }
             // A small decimal point is often dropped by Windows OCR.
             if let Some(distance) = &mut d.distance
@@ -373,7 +378,7 @@ impl Session {
                 }
             }
             let pmc = matches!(kind, "USEC" | "BEAR" | "PMC");
-            if d.name.is_none() {
+            if !self.omit_details && d.name.is_none() {
                 let mut options = names
                     .iter()
                     .map(row)
@@ -1148,6 +1153,18 @@ fn replay_details() {
             .collect::<Vec<_>>(),
         ["4", "7.9", "45.3", "11.4", "35.7"]
     );
+    let mut basic = Session {
+        omit_details: true,
+        ..Default::default()
+    };
+    basic.observe(&load_frame(&root, "kills-1798494355812.png"), &readers);
+    let limited = basic.finish();
+    assert_eq!(limited.victims, s.victims);
+    assert_eq!(limited.details.len(), s.details.len());
+    for (a, b) in limited.details.iter().zip(&s.details) {
+        assert!(a.name.is_none() && a.weapon.is_none() && a.distance.is_none());
+        assert_eq!((a.elapsed, &a.hit), (b.elapsed, &b.hit));
+    }
     // Check OCR punctuation without embedding player names in the repository.
     assert_eq!(
         s.details

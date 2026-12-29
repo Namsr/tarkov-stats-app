@@ -152,6 +152,53 @@ fn month(d: NaiveDate) -> &'static str {
 fn cal_w(w: i32) -> i32 {
     ((w - Journal::content_left(w) - 16) * 46 / 100).min(410)
 }
+// Native popup messages arrive while extra_command holds the journal borrow.
+pub(super) fn map_menu_draw(msg: u32, lp: LPARAM) -> bool {
+    if lp == 0 {
+        return false;
+    }
+    unsafe {
+        if msg == WM_MEASUREITEM {
+            let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
+            if item.CtlType != ODT_MENU {
+                return false;
+            }
+            item.itemWidth = px(210) as u32;
+            item.itemHeight = px(30) as u32;
+            return true;
+        }
+        let item = &*(lp as *const DRAWITEMSTRUCT);
+        if item.CtlType != ODT_MENU {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let n = GetMenuStringW(
+            item.hwndItem as HMENU,
+            item.itemID,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            MF_BYCOMMAND,
+        );
+        let selected = item.itemState & ODS_SELECTED != 0;
+        let mut r = item.rcItem;
+        let saved = SaveDC(item.hDC);
+        SetDCBrushColor(item.hDC, if selected { BORDER } else { PANEL });
+        FillRect(item.hDC, &r, GetStockObject(DC_BRUSH));
+        SelectObject(item.hDC, item.itemData as HFONT);
+        SetBkMode(item.hDC, TRANSPARENT as i32);
+        SetTextColor(item.hDC, TEXT);
+        r.left += px(14);
+        DrawTextW(
+            item.hDC,
+            buf.as_ptr(),
+            n,
+            &mut r,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        RestoreDC(item.hDC, saved);
+        true
+    }
+}
 fn col_x(space: i32) -> [i32; 6] {
     [
         10,
@@ -380,20 +427,39 @@ impl Journal {
                         if menu.is_null() {
                             return;
                         }
-                        AppendMenuW(menu, MF_STRING, 1, wide(extra_label(6)).as_ptr());
-                        for (i, (m, n)) in self.ranked_maps.iter().enumerate() {
-                            AppendMenuW(
-                                menu,
-                                MF_STRING,
-                                i + 2,
-                                wide(&format!("{}    {n}", label(m))).as_ptr(),
-                            );
+                        let brush = CreateSolidBrush(PANEL);
+                        SetMenuInfo(
+                            menu,
+                            &MENUINFO {
+                                cbSize: size_of::<MENUINFO>() as u32,
+                                fMask: MIM_BACKGROUND,
+                                hbrBack: brush,
+                                ..Default::default()
+                            },
+                        );
+                        let choices = std::iter::once(extra_label(6).to_owned()).chain(
+                            self.ranked_maps
+                                .iter()
+                                .map(|(m, n)| format!("{}    {n}", label(m))),
+                        );
+                        for (i, title) in choices.enumerate() {
+                            let mut title = wide(&title);
+                            let item = MENUITEMINFOW {
+                                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                                fMask: MIIM_ID | MIIM_FTYPE | MIIM_STRING | MIIM_DATA,
+                                fType: MFT_OWNERDRAW,
+                                wID: i as u32 + 1,
+                                dwItemData: self.font as usize,
+                                dwTypeData: title.as_mut_ptr(),
+                                ..Default::default()
+                            };
+                            InsertMenuItemW(menu, i as u32, 1, &item);
                         }
                         let mut r = RECT::default();
                         GetWindowRect(self.extra[6], &mut r);
                         let v = TrackPopupMenu(
                             menu,
-                            TPM_RETURNCMD | TPM_RIGHTALIGN,
+                            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_NOANIMATION,
                             r.right,
                             r.bottom,
                             0,
@@ -401,6 +467,7 @@ impl Journal {
                             ptr::null(),
                         );
                         DestroyMenu(menu);
+                        DeleteObject(brush);
                         if v == 0 {
                             return;
                         }
@@ -725,18 +792,30 @@ impl Journal {
         } else {
             format!("{approx}{}", precise(s.seconds / s.timed as i64))
         };
-        for (i, (k, v)) in [
+        let arena = self.mode == ARENA;
+        let metrics = [
             (self.games(), s.raids.to_string()),
             (self.metric_label(compact), self.metric(s)),
-            (text("В рейдах", "Raid time"), total),
+            (
+                if arena {
+                    text("В матчах", "Match time")
+                } else {
+                    text("В рейдах", "Raid time")
+                },
+                total,
+            ),
             (text("Убийства", "Kills"), kills),
             ("K/D", kd),
             (text("В среднем", "Average"), avg),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let cols = if compact { 2 } else { 3 };
+        ];
+        let visible = if arena {
+            &[0, 1, 2, 5][..]
+        } else {
+            &[0, 1, 2, 3, 4, 5][..]
+        };
+        for (i, &index) in visible.iter().enumerate() {
+            let (k, v) = &metrics[index];
+            let cols = if compact || arena { 2 } else { 3 };
             let step = (area - 16) / cols;
             let x = split + 12 + (i as i32 % cols) * step;
             let y = if compact {
@@ -798,7 +877,17 @@ impl Journal {
             );
         }
         let space = dip(list_width_px(self.history));
-        if space >= 665 {
+        if arena && space >= 665 {
+            let xs = col_x(space);
+            for (i, caption) in [
+                (0, text("Начало", "Start")),
+                (1, text("Карта", "Map")),
+                (3, text("Смерти", "Deaths")),
+                (4, text("Время", "Time")),
+            ] {
+                draw(caption, l + xs[i], 403, self.small, MUTED, space - xs[i]);
+            }
+        } else if space >= 665 {
             let xs = col_x(space);
             for (i, k) in [
                 text("Начало", "Start"),
@@ -822,10 +911,17 @@ impl Journal {
             }
         } else {
             draw(
-                text(
-                    "Начало и карта     ·     Исход     ·     Время     ·     Убито",
-                    "Start and map     ·     Result     ·     Time     ·     Kills",
-                ),
+                if arena {
+                    text(
+                        "Начало и карта     ·     Смерти     ·     Время",
+                        "Start and map     ·     Deaths     ·     Time",
+                    )
+                } else {
+                    text(
+                        "Начало и карта     ·     Исход     ·     Время     ·     Убито",
+                        "Start and map     ·     Result     ·     Time     ·     Kills",
+                    )
+                },
                 l + 6,
                 403,
                 self.small,
@@ -836,10 +932,17 @@ impl Journal {
         fill(dc, &rect(l, 426, right, 427), BORDER);
         if self.entries.is_empty() {
             dc.text(
-                text(
-                    "Нет рейдов по выбранным фильтрам",
-                    "No raids match these filters",
-                ),
+                if arena {
+                    text(
+                        "Нет матчей по выбранным фильтрам",
+                        "No matches for these filters",
+                    )
+                } else {
+                    text(
+                        "Нет рейдов по выбранным фильтрам",
+                        "No raids match these filters",
+                    )
+                },
                 rect(l, 441, right, 510),
                 self.font,
                 MUTED,
@@ -908,9 +1011,26 @@ impl Journal {
             x,
             top,
             TEXT,
-            if narrow { xs[4] - x } else { xs[2] - x - 6 },
+            if r.arena.is_some() {
+                if narrow { w - x - 18 } else { xs[3] - x - 6 }
+            } else if narrow {
+                xs[4] - x
+            } else {
+                xs[2] - x - 6
+            },
         );
         let result_y = if narrow { y + 1 } else { top };
+        if let Some(m) = &r.arena {
+            let deaths = if narrow {
+                format!("{}: {}", text("Смерти", "Deaths"), m.deaths)
+            } else {
+                m.deaths.to_string()
+            };
+            draw(&deaths, xs[3], result_y, TEXT, xs[4] - xs[3]);
+            draw(&duration_label(r), xs[4], result_y, TEXT, w - xs[4] - 16);
+            draw("›", w - 14, result_y, MUTED, 13);
+            return;
+        }
         if narrow {
             draw(
                 &format!("{} · {}", role_label(r), mode_label(r)),
@@ -925,11 +1045,7 @@ impl Journal {
         let (icon, c) = outcome_index(r)
             .map(|i| (SYMBOLS[i], INK[i]))
             .unwrap_or(("", MUTED));
-        let result = if let Some(a) = &r.arena {
-            format!("{} {}", a.deaths, text("смертей", "deaths"))
-        } else {
-            format!("{icon}  {}", result_label(r))
-        };
+        let result = format!("{icon}  {}", result_label(r));
         draw(&result, xs[3], result_y, c, xs[4] - xs[3] - 2);
         draw(&duration_label(r), xs[4], result_y, TEXT, xs[5] - xs[4]);
         draw(&kill_count(r), xs[5], result_y, TEXT, w - xs[5] - 13);
