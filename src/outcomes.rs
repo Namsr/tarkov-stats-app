@@ -590,12 +590,21 @@ fn capture(
         let valid = || target(pid, last) == Some(hwnd);
         if badge
             && valid()
-            && STATS.with_borrow(|d| d.screen.role.is_none() || d.screen.seconds.is_none())
+            && STATS.with_borrow(|d| {
+                d.screen.role.is_none()
+                    || d.screen.seconds.is_none()
+                    || d.screen.xp.is_none()
+                    || (d.screen.role == Some("pmc") && d.screen.pmc_level.is_none())
+            })
         {
             let screen = pages::screen(dc, rect);
             count(|d| {
                 d.screen.role = d.screen.role.or(screen.role);
                 d.screen.seconds = d.screen.seconds.or(screen.seconds);
+                d.screen.xp = d.screen.xp.or(screen.xp);
+                if d.screen.role == Some("pmc") {
+                    d.screen.pmc_level = d.screen.pmc_level.or(screen.pmc_level);
+                }
             });
         }
         let mut signal = sheet::Signal::default();
@@ -1934,6 +1943,12 @@ mod tests {
                 println!("visual {detected:?} {screen:?}");
                 if let Ok(role) = std::env::var("EFT_ROLE") {
                     assert_eq!(screen.role, Some(role.as_str()));
+                }
+                if let Ok(level) = std::env::var("EFT_LEVEL") {
+                    assert_eq!(screen.pmc_level, level.parse().ok());
+                }
+                if let Ok(xp) = std::env::var("EFT_XP") {
+                    assert_eq!(screen.xp, Some(xp.parse().unwrap()));
                 }
                 assert_eq!(detected, wanted);
             }
