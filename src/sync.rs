@@ -239,6 +239,10 @@ fn hit(s: Option<&str>) -> Option<&str> {
 }
 fn weapon(s: Option<&str>) -> Option<String> {
     let code = s?.trim().to_ascii_uppercase();
+    let code = match code.as_str() {
+        "М4А1" | "M4А1" | "М4A1" => "M4A1".to_owned(),
+        _ => code,
+    };
     include_str!("telemetry_weapons_v1.txt")
         .lines()
         .any(|allowed| allowed == code)
@@ -676,4 +680,10 @@ mod tests {
         snapshot(&mut d, &[42; 80], ms("2026-12-29T05:00:00+00:00").unwrap()).unwrap();
         assert!(pending(&d, 25).unwrap().is_empty());
     }
+}
+
+#[test]
+fn cyrillic_m4_is_still_allowlisted() {
+    assert_eq!(weapon(Some("М4А1")).as_deref(), Some("M4A1"));
+    assert_eq!(weapon(Some("М4А1 user")), None);
 }

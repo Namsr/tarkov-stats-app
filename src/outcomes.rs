@@ -1184,6 +1184,9 @@ fn watch(app: Shared, root: PathBuf, stopping: impl Fn() -> bool) {
         winrt::Graphics::Capture::GraphicsCaptureSession::IsSupported().unwrap_or(false)
     ));
     state("started");
+    if windows::save_raid_screens() {
+        diagnostic(format_args!("raid_screens=enabled local_only=true"));
+    }
     if sheet::enabled() {
         diagnostic(format_args!(
             "sheets=enabled interval_ms=250 retention=development max_session_hours=6"

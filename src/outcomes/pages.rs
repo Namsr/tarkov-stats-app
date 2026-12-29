@@ -148,7 +148,7 @@ impl Page {
             .collect())
     }
     fn save_crop(&self, end: DateTime<Utc>, kind: &str) -> Option<()> {
-        if !sheet::enabled() || !windows::combat_enabled() {
+        if !windows::combat_enabled() || !(sheet::enabled() || windows::save_raid_screens()) {
             return None;
         }
         let dir =
@@ -231,7 +231,7 @@ impl Collector {
                         coverage.0, coverage.1, coverage.2
                     ));
                 }
-                if trace::enabled()
+                if (trace::enabled() || windows::save_raid_screens())
                     && (kind != last_kind || count == 1 || elapsed >= last_log + 5000)
                 {
                     let state = if kind.is_empty() {
@@ -260,7 +260,7 @@ impl Collector {
                     break;
                 }
             }
-            if trace::enabled()
+            if (trace::enabled() || windows::save_raid_screens())
                 && let Some(long) = session.strip_sheet()
             {
                 long.save_crop(end, "list");

@@ -558,7 +558,10 @@ pub fn run(
                     native_focus(GetDlgItem(window, tab as i32));
                     continue;
                 }
-                if step != 0 && matches!(id, BACK | NEXT | PREV | KPREV | KNEXT) {
+                if step != 0
+                    && matches!(id, BACK | NEXT | PREV | KPREV | KNEXT)
+                    && IsWindowVisible(GetDlgItem(window, NEXT as i32)) != 0
+                {
                     SendMessageW(
                         window,
                         WM_COMMAND,
@@ -851,6 +854,10 @@ unsafe extern "system" fn toggle_style(
                 BORDERLESS => text(
                     "Требуется разрешение Windows",
                     "Requires Windows permission",
+                ),
+                OCR if crate::windows::save_raid_screens() => text(
+                    "Снимки итогов остаются на этом ПК",
+                    "Raid screens saved on this PC",
                 ),
                 OCR if crate::outcomes::sheet::enabled() => text(
                     "Диагностика · миниатюры на этом ПК",
@@ -1595,13 +1602,16 @@ impl Journal {
             );
         }
         set_caption(
-            self.settings,
-            if self.settings_open {
-                text("←  Назад", "←  Back")
+            self.nav[0],
+            if self.settings_open && self.detail.is_some() {
+                text("←  К рейду", "←  Back to raid")
             } else {
-                text("⚙  Настройки", "⚙  Settings")
+                text("←  К журналу", "←  Journal")
             },
         );
+        unsafe {
+            InvalidateRect(self.settings, ptr::null(), 0);
+        }
         unsafe {
             ShowWindow(
                 self.home,
@@ -1686,8 +1696,15 @@ impl Journal {
                     },
                 );
             }
-            for control in self.nav {
-                ShowWindow(control, if showing { SW_SHOWNA } else { SW_HIDE });
+            for (index, control) in self.nav.into_iter().enumerate() {
+                ShowWindow(
+                    control,
+                    if showing || (index == 0 && self.settings_open) {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                );
             }
             ShowWindow(
                 self.density,
@@ -2664,8 +2681,8 @@ impl Journal {
                                 )
                             } else {
                                 text(
-                                    "Распознавать список убийств и статистику в окне Tarkov после рейда? Данные остаются на этом ПК.",
-                                    "Read kills and stats from the Tarkov window after raids? Data stays on this PC.",
+                                    "Распознавать список убийств и статистику после рейда? Имена и снимки остаются на ПК. Обмен показателями включается отдельно.",
+                                    "Read kills and stats after raids? Names and screenshots stay on this PC. Sharing metrics is a separate choice.",
                                 )
                             };
                             if show_message(
@@ -2717,7 +2734,12 @@ impl Journal {
                             && !self.ocr
                             && show_message(
                                 window,
-                                if crate::outcomes::sheet::enabled() {
+                                if crate::windows::save_raid_screens() {
+                                    text(
+                                        "Снимки итогов рейда с именами будут сохраняться на этом ПК. Включить распознавание?",
+                                        "Raid results including names will be saved on this PC. Enable recognition?",
+                                    )
+                                } else if crate::outcomes::sheet::enabled() {
                                     text(
                                         "Диагностика сохраняет миниатюры активного окна Tarkov после рейда на этом ПК. Включить распознавание?",
                                         "Diagnostics saves local thumbnails of the active Tarkov window after raids. Enable recognition?",
@@ -3323,7 +3345,14 @@ impl Journal {
             );
             rule(0, 50, width, 51);
             if !self.settings_open && !self.status.is_empty() && width > 560 {
-                draw(&self.status, 173, 16, self.small, MUTED, width - 382);
+                draw(
+                    &self.status,
+                    173,
+                    16,
+                    self.small,
+                    MUTED,
+                    width - if self.detail.is_some() { 525 } else { 382 },
+                );
             }
 
             if self.detail.is_some() && !self.settings_open {
@@ -3351,14 +3380,16 @@ impl Journal {
                     TEXT,
                     full - 85,
                 );
-                draw(
-                    &format!("v{}", env!("CARGO_PKG_VERSION")),
-                    18,
-                    16,
-                    self.small,
-                    MUTED,
-                    64,
-                );
+                if !self.demo || width >= 545 {
+                    draw(
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        18,
+                        16,
+                        self.small,
+                        MUTED,
+                        64,
+                    );
+                }
                 draw(
                     text("Начало сезона", "Season start"),
                     app.right - 243,
