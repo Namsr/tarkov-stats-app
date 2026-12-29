@@ -65,7 +65,15 @@ impl Page {
         }
         digits.parse().ok()
     }
-    fn number_range(&self, x: i32, y: i32, w: i32, h: i32, lo: i32, hi: i32) -> Option<u32> {
+    pub(super) fn number_range(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        lo: i32,
+        hi: i32,
+    ) -> Option<u32> {
         let mut a = self.region(x, y, w, h, 1);
         if hi <= 16 {
             let min = *a.gray.iter().min()?;
