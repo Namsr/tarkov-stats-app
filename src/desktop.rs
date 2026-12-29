@@ -2680,7 +2680,8 @@ impl Journal {
                     (PROFILE, 0) if self.sync && !self.demo => self.leaderboard(window),
                     (RAID_TAB, 0) => self.switch_tab(window, true),
                     (HOME, 0) if self.settings_open || self.detail.is_some() => {
-                        self.switch_tab(window, false)
+                        self.switch_tab(window, false);
+                        focus_control(self.home);
                     }
                     (SETTINGS, 0) => self.settings_page(window, !self.settings_open),
                     (HOME, 0) => {
@@ -2691,19 +2692,8 @@ impl Journal {
                         {
                             if !self.entries.is_empty() {
                                 scroll::cancel_history(self.history);
-                                let mut state = LVITEMW {
-                                    state: LVIS_FOCUSED,
-                                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-                                    ..Default::default()
-                                };
-                                SendMessageW(
-                                    self.history,
-                                    LVM_SETITEMSTATE,
-                                    0,
-                                    &mut state as *mut _ as LPARAM,
-                                );
                                 SendMessageW(self.history, LVM_ENSUREVISIBLE, 0, 0);
-                                focus_control(self.history);
+                                focus_control(self.home);
                                 InvalidateRect(self.history, ptr::null(), 0);
                             }
                             return Some(0);
@@ -2714,11 +2704,7 @@ impl Journal {
                         self.mode = self.base_mode;
                         self.settings_open = false;
                         self.filter(window);
-                        focus_control(if self.entries.is_empty() {
-                            self.period
-                        } else {
-                            self.history
-                        });
+                        focus_control(self.home);
                     }
                     (ALL_DAYS, 0) => {
                         self.selected_day = None;

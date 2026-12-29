@@ -1789,57 +1789,19 @@ impl Journal {
                 }
                 let step = if narrow { 56 } else { 40 };
                 let top = if pages > 1 { 382 } else { 373 };
-                for (idx, y) in [
-                    (page.checked_sub(1), 365),
-                    (Some(page + n), top + n as i32 * step + 1),
-                ] {
-                    if let Some(idx) = idx.filter(|&i| i < c.victims.len()) {
-                        let k = c.details.get(idx);
-                        let time = k
-                            .and_then(|v| v.elapsed)
-                            .map(|v| precise(v.into()))
-                            .unwrap_or_default();
-                        for (l, value, width) in [
-                            (2, (idx + 1).to_string(), 26),
-                            (cols[0], time, 62),
-                            (cols[1], c.victims[idx].clone(), 81),
-                            (
-                                cols[2],
-                                k.and_then(|v| v.name.clone()).unwrap_or_default(),
-                                if narrow {
-                                    a - cols[2]
-                                } else {
-                                    cols[3] - cols[2]
-                                },
-                            ),
-                            (
-                                cols[3],
-                                k.and_then(|v| v.weapon.clone()).unwrap_or_default(),
-                                if narrow { 0 } else { cols[4] - cols[3] },
-                            ),
-                        ] {
-                            if width > 0 {
-                                dc.ghost(&value, rect(x + l, y, x + l + width, y + 16), self.small);
-                            }
-                        }
-                    }
-                }
-                for (j, f) in c.victims.iter().enumerate().skip(page).take(n) {
+                let start = page.saturating_sub(1);
+                for (j, f) in c.victims.iter().enumerate().take(page + n + 1).skip(start) {
                     let k = c.details.get(j);
-                    let y = top + (j - page) as i32 * step;
-                    fill(dc, &rect(x, y, x + a, y + 1), BORDER);
+                    let y = top + (j as i32 - page as i32) * step;
+                    let edge = j < page || j >= page + n;
+                    if !edge {
+                        fill(dc, &rect(x, y, x + a, y + 1), BORDER);
+                    }
                     let number = k
                         .map(|k| k.index)
                         .filter(|i| *i > 0)
                         .unwrap_or(j as u32 + 1);
-                    draw(
-                        &number.to_string(),
-                        2,
-                        y + if narrow { 6 } else { 10 },
-                        self.small,
-                        MUTED,
-                        27,
-                    );
+                    let number = number.to_string();
                     let faction = match f.as_str() {
                         "SCAV" => text("Дикий", "Scav"),
                         "PMC" => text("ЧВК", "PMC"),
@@ -1856,34 +1818,52 @@ impl Journal {
                         .and_then(|v| v.distance.as_ref())
                         .map(|n| format!("{n} {}", text("м", "m")))
                         .unwrap_or_else(|| "—".into());
-                    for (b, v) in [
-                        time.as_str(),
-                        faction,
-                        k.and_then(|v| v.name.as_deref()).unwrap_or("—"),
-                        k.and_then(|v| v.weapon.as_deref()).unwrap_or("—"),
-                        k.map_or("—", |v| v.hit_label()),
-                        &distance,
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let right = if narrow && b == 2 {
-                            a
-                        } else {
-                            cols.get(b + 1).copied().unwrap_or(a)
+                    let paint = |dx: i32, dy: i32| {
+                        let draw = |v: &str, l: i32, y: i32, font, color, width| {
+                            draw(v, l + dx, y + dy, font, color, width)
                         };
                         draw(
-                            v,
-                            cols[b],
-                            y + if narrow {
-                                if b >= 3 { 29 } else { 6 }
-                            } else {
-                                10
-                            },
+                            &number,
+                            2,
+                            y + if narrow { 6 } else { 10 },
                             self.small,
-                            if b == 2 { TEXT } else { MUTED },
-                            right - cols[b] - 3,
+                            MUTED,
+                            27,
                         );
+                        for (b, v) in [
+                            time.as_str(),
+                            faction,
+                            k.and_then(|v| v.name.as_deref()).unwrap_or("—"),
+                            k.and_then(|v| v.weapon.as_deref()).unwrap_or("—"),
+                            k.map_or("—", |v| v.hit_label()),
+                            &distance,
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            let right = if narrow && b == 2 {
+                                a
+                            } else {
+                                cols.get(b + 1).copied().unwrap_or(a)
+                            };
+                            draw(
+                                v,
+                                cols[b],
+                                y + if narrow {
+                                    if b >= 3 { 29 } else { 6 }
+                                } else {
+                                    10
+                                },
+                                self.small,
+                                if b == 2 { TEXT } else { MUTED },
+                                right - cols[b] - 3,
+                            );
+                        }
+                    };
+                    if edge {
+                        dc.edge_row(rect(x, y.max(366), x + a, (y + step).min(h - 3)), paint);
+                    } else {
+                        paint(0, 0);
                     }
                 }
             } else {

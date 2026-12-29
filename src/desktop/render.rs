@@ -297,35 +297,34 @@ impl Canvas {
             }
         }
     }
-    pub fn ghost(&self, value: &str, r: RECT, font: HFONT) {
-        // Small symmetric kernel, using the cached text layout for all taps.
+    // Blur the clipped row as a whole, keeping the same baseline and columns as
+    // its sharp counterpart. DirectWrite layouts are cached across the taps.
+    pub fn edge_row(&self, clip: RECT, paint: impl Fn(i32, i32)) {
+        if clip.bottom <= clip.top {
+            return;
+        }
+        unsafe {
+            self.surface
+                .target
+                .PushAxisAlignedClip(&self.bounds(clip, 0.), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
         for (dx, dy, alpha) in [
-            (0, 0, 0.085),
-            (-1, 0, 0.055),
-            (1, 0, 0.055),
-            (0, 1, 0.045),
-            (0, -1, 0.045),
-            (-2, 0, 0.025),
-            (2, 0, 0.025),
+            (0, 0, 0.12),
+            (-1, 0, 0.075),
+            (1, 0, 0.075),
+            (0, 1, 0.065),
+            (0, -1, 0.065),
+            (-2, 0, 0.04),
+            (2, 0, 0.04),
         ] {
             unsafe {
                 self.surface.brush.SetOpacity(alpha);
             }
-            self.text(
-                value,
-                RECT {
-                    left: r.left + dx,
-                    right: r.right + dx,
-                    top: r.top + dy,
-                    bottom: r.bottom + dy,
-                },
-                font,
-                MUTED,
-                false,
-            );
+            paint(dx, dy);
         }
         unsafe {
-            self.surface.brush.SetOpacity(1.0);
+            self.surface.brush.SetOpacity(1.);
+            self.surface.target.PopAxisAlignedClip();
         }
     }
     pub fn map(&self, i: usize, x: i32, y: i32, width: i32) {
