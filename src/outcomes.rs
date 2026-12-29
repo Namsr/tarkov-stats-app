@@ -63,7 +63,7 @@ fn diagnostic(event: std::fmt::Arguments<'_>) {
     let path = PathBuf::from(base)
         .join("TarkovStatsApp")
         .join("autoscreen.log");
-    if fs::metadata(&path).is_ok_and(|m| m.len() >= 256 * 1024)
+    if fs::metadata(&path).is_ok_and(|m| m.len() >= 1024 * 1024)
         && fs::rename(&path, path.with_extension("previous.log")).is_err()
     {
         return;
@@ -485,6 +485,53 @@ fn set_activity(state: Activity) {
         *slot = state;
         drop(slot);
         crate::desktop::update_tray();
+    }
+}
+fn log_window(hwnd: HWND) {
+    unsafe {
+        let mut r = RECT::default();
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut window = RECT::default();
+        let geometry = if hwnd.is_null() || GetClientRect(hwnd, &mut r) == 0 {
+            "missing"
+        } else if IsIconic(hwnd) != 0 {
+            "minimized"
+        } else if GetWindowRect(hwnd, &mut window) == 0
+            || GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) == 0
+        {
+            "unknown"
+        } else if window.left <= monitor.rcMonitor.left
+            && window.top <= monitor.rcMonitor.top
+            && window.right >= monitor.rcMonitor.right
+            && window.bottom >= monitor.rcMonitor.bottom
+        {
+            "covers_monitor"
+        } else if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION != 0 {
+            "framed"
+        } else {
+            "borderless"
+        };
+        diagnostic(format_args!(
+            "window={geometry} client={}x{} monitors={} focus={} dpi={} background={} ocr={} combat={}",
+            r.right,
+            r.bottom,
+            GetSystemMetrics(SM_CMONITORS),
+            !hwnd.is_null() && GetForegroundWindow() == hwnd,
+            if hwnd.is_null() {
+                0
+            } else {
+                windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd)
+            },
+            windows::background_enabled(),
+            windows::ocr_enabled(),
+            windows::combat_enabled()
+        ));
     }
 }
 fn foreground(pid: u32) -> Option<HWND> {
@@ -1341,6 +1388,7 @@ fn watch(app: Shared, root: PathBuf, stopping: impl Fn() -> bool) {
             "trigger end={end} lag_ms={lag} remaining_ms={} local={local}",
             remaining.as_millis()
         ));
+        log_window(game_window);
         let mut source = None;
         let mut retry_at = start;
         let mut sheet = sheet::enabled().then(|| sheet::Sheet::new(start));

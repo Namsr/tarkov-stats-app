@@ -268,9 +268,7 @@ impl Collector {
                         coverage.0, coverage.1, coverage.2
                     ));
                 }
-                if (trace::enabled() || windows::save_raid_screens())
-                    && (kind != last_kind || count == 1 || elapsed >= last_log + 5000)
-                {
+                if kind != last_kind || count == 1 || elapsed >= last_log + 5000 {
                     let state = if kind.is_empty() {
                         "unclassified"
                     } else {
