@@ -231,6 +231,7 @@ const LOUDER: u16 = 138;
 const DELETE_SHARED: u16 = 139;
 const SHARE_DELETE_COMPLETE: u32 = WM_APP + 93;
 const BACK: u16 = 119;
+const RAID_TAB: u16 = 995;
 const PREV: u16 = 120;
 const NEXT: u16 = 121;
 const DENSITY: u16 = 122;
@@ -579,6 +580,15 @@ pub fn run(
                     0x28 => 7,
                     _ => 0,
                 };
+                if matches!(step, -1 | 1) && matches!(id, HOME | RAID_TAB) {
+                    let tab = if step < 0 { HOME } else { RAID_TAB };
+                    let ctrl = GetDlgItem(window, tab as i32);
+                    if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(ctrl) != 0 {
+                        SendMessageW(window, WM_COMMAND, tab as usize, 0);
+                        native_focus(ctrl);
+                    }
+                    continue;
+                }
                 if matches!(step, -1 | 1) && matches!(id, KILLS_TAB | STATS_TAB) {
                     let tab = if step < 0 { KILLS_TAB } else { STATS_TAB };
                     SendMessageW(window, WM_COMMAND, tab as usize, 0);
@@ -1138,7 +1148,7 @@ impl Journal {
             )
         };
         let nav = [
-            button(BACK, text("←  К журналу", "←  Back to journal")),
+            button(RAID_TAB, text("Рейд", "Raid")),
             button(PREV, text("←  Новее", "←  Newer")),
             button(NEXT, text("Старее  →", "Older  →")),
         ];
@@ -1651,26 +1661,14 @@ impl Journal {
                 },
             );
         }
-        set_caption(
-            self.nav[0],
-            if self.settings_open && self.detail.is_some() {
-                text("←  К рейду", "←  Back to raid")
-            } else {
-                text("←  К журналу", "←  Journal")
-            },
-        );
         unsafe {
-            InvalidateRect(self.settings, ptr::null(), 0);
-        }
-        unsafe {
-            ShowWindow(
-                self.home,
-                if self.settings_open || self.detail.is_some() {
-                    SW_HIDE
-                } else {
-                    SW_SHOWNA
-                },
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                self.nav[0],
+                i32::from(self.has_raid_tab()),
             );
+            for button in [self.home, self.nav[0], self.settings] {
+                InvalidateRect(button, ptr::null(), 0);
+            }
         }
         unsafe {
             ShowWindow(
@@ -1719,18 +1717,8 @@ impl Journal {
             })
             .unwrap_or(self.today);
         self.extra_visibility();
-        set_caption(
-            self.home,
-            if self.settings_open || self.detail.is_some() {
-                text("К обзору", "Overview")
-            } else if self.chosen.is_some() || self.selected_day.is_some() {
-                text("Сброс фильтров", "Clear filters")
-            } else if self.mode == ARENA {
-                text("Матчи ↓", "Matches ↓")
-            } else {
-                text("Журнал", "Journal")
-            },
-        );
+        set_caption(self.home, text("Журнал", "Journal"));
+        set_caption(self.nav[0], text("Рейд", "Raid"));
         unsafe {
             let showing = self.detail.is_some() && !self.settings_open;
             for control in self.modes {
@@ -1749,7 +1737,7 @@ impl Journal {
             for (index, control) in self.nav.into_iter().enumerate() {
                 ShowWindow(
                     control,
-                    if showing || (index == 0 && self.settings_open) {
+                    if showing || index == 0 {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
@@ -1990,10 +1978,10 @@ impl Journal {
                 window,
                 text("Tarkov Stats — Мои рейды", "Tarkov Stats — My raids"),
             ),
-            (self.home, text("Журнал рейдов", "Raid journal")),
+            (self.home, text("Журнал", "Journal")),
             (self.settings, text("⚙  Настройки", "⚙  Settings")),
             (self.profile, text("Рейтинг игроков", "Leaderboard")),
-            (self.nav[0], text("←  К журналу", "←  Back to journal")),
+            (self.nav[0], text("Рейд", "Raid")),
             (self.nav[1], text("←  Новее", "←  Newer")),
             (self.nav[2], text("Старее  →", "Older  →")),
             (self.all_days, text("Все дни", "All days")),
@@ -2056,7 +2044,7 @@ impl Journal {
             let n = unsafe { GetWindowTextW(self.site, current.as_mut_ptr(), current.len() as i32) }
                 .max(0) as usize;
             if String::from_utf16_lossy(&current[..n]) != auth_label {
-                set_caption(self.site, &auth_label);
+                self.account_layout(size(window).0, &auth_label);
             }
         }
         let snapshot = self.data.try_lock().ok().and_then(|app| {
@@ -2266,7 +2254,7 @@ impl Journal {
         if changed {
             self.ranked_maps = maps;
         }
-        if switched || changed || self.highlighted_map != self.chosen {
+        if switched || changed {
             self.highlighted_map.clone_from(&self.chosen);
             unsafe {
                 if resized {
@@ -2282,6 +2270,17 @@ impl Journal {
                 }
                 InvalidateRect(self.maps, ptr::null(), 0);
             }
+        } else if self.highlighted_map != self.chosen {
+            // The catalogue is unchanged. Only the two selection states can differ.
+            for (index, (slug, _)) in self.ranked_maps.iter().enumerate() {
+                if Some(slug) == self.highlighted_map.as_ref() || Some(slug) == self.chosen.as_ref()
+                {
+                    unsafe {
+                        SendMessageW(self.maps, LVM_REDRAWITEMS, index, index as LPARAM);
+                    }
+                }
+            }
+            self.highlighted_map.clone_from(&self.chosen);
         }
         self.calendar_start =
             self.month - Days::new(self.month.weekday().num_days_from_monday().into());
@@ -2601,9 +2600,11 @@ impl Journal {
                     }
                     (SITE, 0) if !self.demo => crate::app_auth::show(window),
                     (PROFILE, 0) if self.sync && !self.demo => self.leaderboard(window),
-                    (HOME | SETTINGS, 0) if self.settings_open || wp as u16 == SETTINGS => {
-                        self.settings_page(window, !self.settings_open)
+                    (RAID_TAB, 0) => self.switch_tab(window, true),
+                    (HOME, 0) if self.settings_open || self.detail.is_some() => {
+                        self.switch_tab(window, false)
                     }
+                    (SETTINGS, 0) => self.settings_page(window, !self.settings_open),
                     (HOME, 0) => {
                         if !self.settings_open
                             && self.detail.is_none()
@@ -3296,28 +3297,23 @@ impl Journal {
         if d.dwDrawStage != CDDS_ITEMPREPAINT {
             return CDRF_DODEFAULT as LRESULT;
         }
-        let Some((slug, n)) = self.ranked_maps.get(d.dwItemSpec) else {
+        let mut row = d.rc;
+        row.right = list_width_px(self.maps);
+        let Some(canvas) = Canvas::begin(d.hdc, row, Layer::Locations) else {
             return CDRF_DODEFAULT as LRESULT;
+        };
+        self.location_row(&canvas, row, d.dwItemSpec);
+        CDRF_SKIPDEFAULT as LRESULT
+    }
+
+    fn location_row(&self, dc: &Canvas, row: RECT, index: usize) {
+        let Some((slug, n)) = self.ranked_maps.get(index) else {
+            return;
         };
         let active = self.chosen.as_ref() == Some(slug);
         unsafe {
-            let mut row = RECT {
-                left: LVIR_BOUNDS as i32,
-                ..Default::default()
-            };
-            SendMessageW(
-                self.maps,
-                LVM_GETITEMRECT,
-                d.dwItemSpec,
-                &mut row as *mut _ as LPARAM,
-            );
-            row.right = list_width_px(self.maps);
-            let Some(canvas) = Canvas::begin(d.hdc, row, Layer::Locations) else {
-                return CDRF_DODEFAULT as LRESULT;
-            };
-            let dc = &canvas;
             let row = logical(row);
-            let hovered = scroll::hovered(self.maps, d.dwItemSpec);
+            let hovered = scroll::hovered(self.maps, index);
             let tint = self.map_stats.get(slug).map_or(MUTED, |s| s.color());
             fill(
                 dc,
@@ -3398,17 +3394,11 @@ impl Journal {
                 34,
             );
             if GetFocus() == self.maps
-                && SendMessageW(
-                    self.maps,
-                    LVM_GETITEMSTATE,
-                    d.dwItemSpec,
-                    LVIS_FOCUSED as LPARAM,
-                ) != 0
+                && SendMessageW(self.maps, LVM_GETITEMSTATE, index, LVIS_FOCUSED as LPARAM) != 0
             {
                 frame(dc, &row, TEXT);
             }
         }
-        CDRF_SKIPDEFAULT as LRESULT
     }
 
     fn paint(&self, window: HWND) {
@@ -3464,31 +3454,10 @@ impl Journal {
                 PANEL,
             );
             rule(0, 50, width, 51);
-            if !self.settings_open && !self.status.is_empty() && width > 560 {
-                draw(
-                    &self.status,
-                    173,
-                    16,
-                    self.small,
-                    MUTED,
-                    width - if self.detail.is_some() { 525 } else { 382 },
-                );
+            if !self.settings_open && !self.status.is_empty() && width > 700 {
+                draw(&self.status, 265, 16, self.small, MUTED, width - 473);
             }
 
-            if self.detail.is_some() && !self.settings_open {
-                draw(
-                    if self.mode == ARENA {
-                        text("Матч", "Match")
-                    } else {
-                        text("Рейд", "Raid")
-                    },
-                    18,
-                    14,
-                    self.heading,
-                    TEXT,
-                    130,
-                );
-            }
             if self.settings_open {
                 let [app, storage, actions] = Self::settings_panels(width);
                 let full = app.right - app.left;
@@ -3500,10 +3469,10 @@ impl Journal {
                     TEXT,
                     full - 85,
                 );
-                if !self.demo || width >= 545 {
+                if width >= 630 {
                     draw(
                         &format!("v{}", env!("CARGO_PKG_VERSION")),
-                        18,
+                        272,
                         16,
                         self.small,
                         MUTED,

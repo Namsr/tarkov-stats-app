@@ -122,17 +122,31 @@ fn go(list: HWND, t: Thumb, top: i32) {
         }
     }
 }
+const SCROLL_MS: u128 = 230;
 const WHEEL_TIMER: usize = 0x7453;
 #[derive(Clone, Copy)]
 struct Motion {
     start: std::time::Instant,
     from: f64,
+    slope: f64,
     target: i32,
 }
 impl Motion {
+    // Hermite interpolation: a second notch carries the current velocity
+    // without overshooting or restarting the ease-in from rest.
+    fn sample(self, t: f64) -> (f64, f64) {
+        let t = t.clamp(0., 1.);
+        let d = self.target as f64 - self.from;
+        (
+            self.from + d * t * t * (3. - 2. * t) + self.slope * t * (1. - t).powi(2),
+            6. * d * t * (1. - t) + self.slope * (1. - t) * (1. - 3. * t),
+        )
+    }
+    fn current(self) -> (f64, f64) {
+        self.sample(self.start.elapsed().as_secs_f64() * 1000. / SCROLL_MS as f64)
+    }
     fn position(self) -> f64 {
-        let t = (self.start.elapsed().as_secs_f64() / 0.165).min(1.0);
-        self.target as f64 + (self.from - self.target as f64) * (1.0 - t).powi(3)
+        self.current().0
     }
 }
 thread_local! {
@@ -181,11 +195,20 @@ fn wheel(list: HWND, bar: HWND, t: Thumb, delta: i32) {
     if target == top {
         return;
     }
-    let from = motion.map_or(t.first as f64, Motion::position);
-    if motion_allowed() && unsafe { SetTimer(list, WHEEL_TIMER, 16, None) } != 0 {
+    let (from, speed) = motion.map_or((t.first as f64, 0.), Motion::current);
+    let distance = target as f64 - from;
+    let slope = if speed * distance > 0. {
+        speed.signum() * speed.abs().min(2.5 * distance.abs())
+    } else {
+        0.
+    };
+    if motion_allowed()
+        && (motion.is_some() || unsafe { SetTimer(list, WHEEL_TIMER, 10, None) } != 0)
+    {
         MOTION.set(Some(Motion {
             start: std::time::Instant::now(),
             from,
+            slope,
             target,
         }));
     } else {
@@ -253,6 +276,45 @@ fn paint_motion(list: HWND, m: Motion) -> bool {
         true
     })
 }
+// Keep native selection, scroll and hit testing. Paint the dirty rows in one
+// buffered pass so ListView cannot expose an erased background between them.
+fn paint_maps(list: HWND) -> bool {
+    UI.with(|ui| unsafe {
+        let Ok(ui) = ui.try_borrow() else {
+            return false;
+        };
+        let Some(j) = ui.as_ref() else { return false };
+        let mut client = RECT::default();
+        GetClientRect(list, &mut client);
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(list, &mut ps);
+        let painted = if let Some(dc) = Canvas::begin(hdc, client, Layer::Locations) {
+            fill(&dc, &logical(client), PANEL);
+            let width = list_width_px(list);
+            let first = SendMessageW(list, LVM_GETTOPINDEX, 0, 0) as usize;
+            for index in first..j.ranked_maps.len() {
+                let mut row = RECT::default();
+                if SendMessageW(list, LVM_GETITEMRECT, index, &mut row as *mut _ as LPARAM) == 0
+                    || row.top >= client.bottom
+                {
+                    break;
+                }
+                row.right = width;
+                if RectVisible(hdc, &row) != 0 {
+                    j.location_row(&dc, row, index);
+                }
+            }
+            true
+        } else {
+            false
+        };
+        EndPaint(list, &ps);
+        if !painted {
+            InvalidateRect(list, ptr::null(), 0);
+        }
+        painted
+    })
+}
 unsafe extern "system" fn list_events(
     list: HWND,
     msg: u32,
@@ -263,6 +325,14 @@ unsafe extern "system" fn list_events(
 ) -> LRESULT {
     unsafe {
         let bar = data as HWND;
+        if GetDlgCtrlID(list) == MAPS_LIST as i32 {
+            if msg == WM_ERASEBKGND {
+                return 1;
+            }
+            if msg == WM_PAINT && paint_maps(list) {
+                return 0;
+            }
+        }
         if msg == WM_MOUSEWHEEL {
             let Some(t) = thumb(list, bar) else {
                 return 0;
@@ -279,7 +349,7 @@ unsafe extern "system" fn list_events(
         if GetDlgCtrlID(list) == HISTORY as i32 {
             if msg == WM_TIMER && wp == WHEEL_TIMER {
                 if let Some(m) = MOTION.get() {
-                    if m.start.elapsed().as_millis() >= 165 {
+                    if m.start.elapsed().as_millis() >= SCROLL_MS {
                         stop(list);
                         if let Some(t) = thumb(list, bar) {
                             go(list, t, m.target);
@@ -529,6 +599,25 @@ pub(super) fn sync(list: HWND, bar: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scrolling_is_monotone_and_stops_at_target() {
+        for (from, target, slope) in [(0., 3, 0.), (1., 6, 6.), (4., 0, -10.)] {
+            let m = Motion {
+                start: std::time::Instant::now(),
+                from,
+                target,
+                slope,
+            };
+            assert_eq!(m.sample(0.), (from, slope));
+            assert_eq!(m.sample(1.), (target as f64, 0.));
+            for i in 1..100 {
+                let (pos, v) = m.sample(i as f64 / 100.);
+                assert!(
+                    (pos - from) * (target as f64 - pos) >= 0. && v * (target as f64 - from) >= 0.
+                );
+            }
+        }
+    }
     #[test]
     fn scroll_bounds() {
         assert_eq!(wheel_target(0, 20, 1, 3), 0);

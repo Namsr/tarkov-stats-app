@@ -427,16 +427,35 @@ impl Journal {
         }
         mode
     }
+    pub(super) fn account_layout(&self, w: i32, caption: &str) {
+        let width = if account_button_presentation(caption).1 {
+            42
+        } else {
+            94
+        };
+        let left = w - 59 - width;
+        place(self.site, left, 8, width, 34);
+        place(self.update_button, left - 43, 7, 38, 36);
+        if Self::sidebar(w) == 0 {
+            place(self.profile, 245, 9, (left - 289).clamp(1, 122), 32);
+        }
+        set_caption(self.site, caption);
+    }
+
     pub(super) fn layout_journal(&self, w: i32, h: i32) {
         let left = Self::content_left(w);
         let side = Self::sidebar(w);
         let edge = ((w - 880) / 2).max(16);
         let cal = cal_w(w);
-        place(self.home, 12, 9, 142, 32);
+        place(self.home, 12, 0, 124, 50);
         place(self.settings, w - 54, 7, 40, 36);
-        place(self.site, w - 154, 8, 94, 34);
-        place(self.update_button, w - 193, 7, 38, 36);
-        place(self.switch_design, w - 454, 8, 112, 34);
+        place(
+            self.switch_design,
+            (w - 256).max(245),
+            8,
+            (w - 392).clamp(70, 109),
+            34,
+        );
         place(self.period, w - 173, 63, 157, 170);
         for i in 0..3 {
             place(self.extra[i], left + i as i32 * 82, 64, 80, 32);
@@ -465,9 +484,7 @@ impl Journal {
             (side - 20).max(1),
             (h - 145 - if self.sync { 40 } else { 0 }).max(1),
         );
-        if side == 0 {
-            place(self.profile, 154, 9, 122, 32);
-        } else {
+        if side != 0 {
             place(self.profile, 10, h - 40, side - 20, 30);
         }
         unsafe {
@@ -506,7 +523,7 @@ impl Journal {
         place(self.history, left, 428, w - left - 16, h - 441);
         place(self.kills_tab, edge, 245, 102, 38);
         place(self.stats_tab, edge + 105, 245, 166, 38);
-        place(self.nav[0], w - 335, 7, 136, 36);
+        place(self.nav[0], 136, 0, 105, 50);
         for i in 0..2 {
             let x = w - edge - 79 + i as i32 * 41;
             place(self.nav[i + 1], x, 64, 38, 32);
@@ -542,7 +559,7 @@ impl Journal {
             } else {
                 crate::app_auth::label()
             };
-            set_caption(self.site, &account_label);
+            self.account_layout(w, &account_label);
             for (i, &m) in self.modes.iter().enumerate() {
                 set_caption(m, mode_name(i));
             }
@@ -798,6 +815,43 @@ impl Journal {
             }
             return true;
         }
+        if matches!(id, HOME | RAID_TAB) {
+            let on = !self.settings_open && (self.detail.is_some() == (id == RAID_TAB));
+            let fg = if off {
+                0x666666
+            } else if on {
+                MINT
+            } else {
+                TEXT
+            };
+            let bg = if on {
+                0x20291a
+            } else if hot {
+                BORDER
+            } else {
+                PANEL
+            };
+            fill(dc, &r, bg);
+            render::tab_icon(dc, id == HOME, fg, bg);
+            dc.text(
+                if id == HOME {
+                    text("Журнал", "Journal")
+                } else {
+                    text("Рейд", "Raid")
+                },
+                rect(34, 0, r.right - 7, r.bottom),
+                self.heading,
+                fg,
+                true,
+            );
+            if on {
+                fill(dc, &rect(0, r.bottom - 2, r.right, r.bottom), MINT);
+            }
+            if focus {
+                frame(dc, &r, TEXT);
+            }
+            return true;
+        }
         if !matches!(id, ROLE..=KNEXT | SITE | SETTINGS | PREV | NEXT | ALL_DAYS) {
             return false;
         }
@@ -864,7 +918,11 @@ impl Journal {
                 _ => extra_label((id - ROLE) as usize).into(),
             };
             if id == SITE && site_icon {
-                render::user_icon(dc, 17., 17., c, if hot { BORDER } else { base });
+                render::user_icon(dc, 21., 17., c, if hot { BORDER } else { base });
+                if focus {
+                    frame(dc, &r, TEXT);
+                }
+                return true;
             }
             dc.text(
                 &title,
