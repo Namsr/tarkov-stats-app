@@ -278,7 +278,7 @@ fn sign_in() -> io::Result<()> {
         .as_u64()
         .filter(|s| (1..=300).contains(s))
         .ok_or_else(error)?;
-    set_display(format!("{} {confirm}", crate::text("Код", "Code")));
+    set_display(confirm.to_owned());
     if !online() {
         return Err(error());
     }
