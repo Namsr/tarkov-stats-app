@@ -167,7 +167,21 @@ impl Page {
         Some(())
     }
 }
+fn signature(page: &Page) -> Vec<u8> {
+    page.gray.iter().step_by(97).copied().collect()
+}
+fn changed(a: &[u8], b: &[u8]) -> bool {
+    a.len() != b.len()
+        || a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.abs_diff(**y) >= 24)
+            .take(a.len() / 250 + 1)
+            .count()
+            > a.len() / 250
+}
 pub struct Collector {
+    previous: Vec<u8>,
+    repeated: bool,
     tx: Option<SyncSender<(Instant, Page)>>,
     dropped: u32,
     worker: thread::JoinHandle<Stats>,
@@ -178,7 +192,7 @@ pub struct Collector {
 }
 impl Collector {
     pub fn start(end: DateTime<Utc>, start: Instant) -> Self {
-        let (tx, rx) = sync_channel::<(Instant, Page)>(if trace::enabled() { 3 } else { 1 });
+        let (tx, rx) = sync_channel::<(Instant, Page)>(if trace::enabled() { 3 } else { 8 });
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
         let worker = thread::spawn(move || {
@@ -195,6 +209,9 @@ impl Collector {
             let mut last_kind = "";
             let mut coverage = (0, false, None);
             let mut last_log = 0;
+            let mut unknown = 0;
+            let mut prior_unknown = Vec::new();
+            let mut xp_frames = 0;
             for (at, page) in rx {
                 if !windows::combat_enabled() {
                     break;
@@ -255,7 +272,28 @@ impl Collector {
                 {
                     flags[i] = true;
                 }
+                if kind.is_empty()
+                    && unknown < 12
+                    && (page.badge || flags.iter().any(|v| *v))
+                    && windows::save_raid_screens()
+                {
+                    let key = signature(&page);
+                    if changed(&key, &prior_unknown)
+                        && page
+                            .save_crop(end, &format!("unknown-{unknown:02}-{elapsed:06}"))
+                            .is_some()
+                    {
+                        prior_unknown = key;
+                        unknown += 1;
+                    }
+                }
                 if kind == "end" {
+                    xp_frames += 1;
+                    if xp_frames == 2 && windows::save_raid_screens() {
+                        page.save_crop(end, "end-repeat");
+                    }
+                }
+                if kind == "menu" || xp_frames >= 3 {
                     finished.store(true, Ordering::Release);
                     break;
                 }
@@ -274,7 +312,7 @@ impl Collector {
                 ));
             }
             diagnostic(format_args!(
-                "pages={count} rows={} metrics={} candidates={examples} crops={flags:?}",
+                "pages={count} rows={} metrics={} candidates={examples} unknown={unknown} crops={flags:?}",
                 stats.victims.len(),
                 stats.has_numbers()
             ));
@@ -289,6 +327,8 @@ impl Collector {
             worker,
             next: Instant::now(),
             last_sent: None,
+            previous: Vec::new(),
+            repeated: false,
             sent_badge: false,
             dropped: 0,
             done,
@@ -318,13 +358,30 @@ impl Collector {
             + Duration::from_millis(if trace::enabled() && !refresh {
                 1000
             } else {
-                300
+                if trace::enabled() { 300 } else { 65 }
             });
         if windows::combat_enabled()
             && let Some(mut page) = unsafe { Page::copy(src, r) }
             && valid()
             && let Some(tx) = &self.tx
         {
+            let key = if trace::enabled() {
+                Vec::new()
+            } else {
+                signature(&page)
+            };
+            let same = !key.is_empty()
+                && !refresh
+                && (!badge || self.sent_badge)
+                && !changed(&key, &self.previous);
+            if same
+                && self.repeated
+                && self
+                    .last_sent
+                    .is_some_and(|t| at.saturating_duration_since(t) < Duration::from_millis(750))
+            {
+                return "skip";
+            }
             // XP can replace a spinner after outcome detection has stopped.
             // Reuse the captured page only while the result timer matches.
             STATS.with_borrow_mut(|d| {
@@ -335,6 +392,8 @@ impl Collector {
             });
             page.badge = badge;
             if tx.try_send((at, page)).is_ok() {
+                self.previous = key;
+                self.repeated = same;
                 self.last_sent = Some(at);
                 self.sent_badge |= badge;
                 return "queued";

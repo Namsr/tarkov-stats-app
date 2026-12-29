@@ -268,6 +268,9 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
       s.xp_parts.get(key).filter(|&&v| v <= if key=="bonus_pct"{1000}else{999999}).map(|&v|(key,v))
   }).collect();
   if !parts.is_empty(){stats["xp_parts"]=json!(parts);}
+  for (key,value,max) in [("armor_damage",s.armor_damage,100000),("fatal_hits",s.fatal_hits,1000),("accuracy_bp",s.accuracy_bp,10000)]{
+      if let Some(v)=value.filter(|v|*v<=max){stats[key]=json!(v);}
+  }
   stats
  });
     let mut payload = json!({"id":hex(&hasher.finalize()),"map":one(Some(&r.map),&["streets","customs","woods","factory","interchange","shoreline","reserve","lighthouse","ground-zero","labs","labyrinth","terminal","icebreaker","end-of-the-line"])?,"mode":match r.mode.as_deref(){Some("Regular")=>Some("regular"),Some("Pve")=>Some("pve"),Some("PvpSeason")=>Some("seasonal"),_=>None},"started_at":start,"ended_at":r.ended_at.as_deref().and_then(ms),"estimated_end":r.estimated_end.as_deref().and_then(ms),"reconnects":r.reconnects,"fast_reconnects":r.fast_reconnects,"outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),"role":one(r.role.as_deref(),&["pmc","scav"]),"screen_seconds":r.screen_seconds,"preparation":r.preparation.and_then(|n|u32::try_from(n).ok()),"stats":stats});
@@ -639,7 +642,7 @@ mod tests {
             .unwrap();
         d.execute(
             "INSERT INTO raid_combat VALUES ('progress',?)",
-            [r#"{"victims":[],"xp":168,"pmc_level":52,"xp_parts":{"combat":100,"headshots":20,"not_allowed":1}}"#],
+            [r#"{"victims":[],"armor_damage":226,"fatal_hits":3,"accuracy_bp":900,"xp":168,"pmc_level":52,"xp_parts":{"combat":100,"headshots":20,"not_allowed":1}}"#],
         )
         .unwrap();
         d.execute("INSERT INTO raid_party VALUES ('progress',0)", [])
@@ -651,6 +654,9 @@ mod tests {
         let packet = pending(&d, 25).unwrap().remove(0).2;
         assert_eq!(packet["map"], "end-of-the-line");
         assert_eq!(packet["in_party"], false);
+        assert_eq!(packet["stats"]["armor_damage"], 226);
+        assert_eq!(packet["stats"]["fatal_hits"], 3);
+        assert_eq!(packet["stats"]["accuracy_bp"], 900);
         assert_eq!(
             packet["stats"]["xp_parts"],
             json!({"combat":100,"headshots":20})
