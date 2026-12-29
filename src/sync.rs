@@ -255,7 +255,11 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
   for f in &s.victims{let f=one(Some(f),&["USEC","BEAR","SCAV","PMC","BOSS","SNIPER","RAIDER","ROGUE","GUARD","CULTIST","UNTAR","BLACK_DIVISION","INFECTED","GOON","UNKNOWN"]).unwrap_or("UNKNOWN");*counts.entry(f).or_insert(0u32)+=1;}
   let victims=counts.into_iter().map(|(faction,count)|json!({"faction":faction,"count":count})).collect::<Vec<_>>();
   let details=s.details.iter().take(100).map(|d|json!({"index":d.index,"weapon":weapon(d.weapon.as_deref()),"elapsed":d.elapsed,"hit":hit(d.hit.as_deref()),"distance_dm":d.distance.as_ref().and_then(|x|x.replace(',',".").parse::<f64>().ok()).filter(|x|x.is_finite()&&*x>=0.0&&*x<=10000.0).map(|x|(x*10.0).round() as u32)})).collect::<Vec<_>>();
-  json!({"kills":s.kills,"shots":s.shots,"hits":s.hits,"damage":s.damage,"meters":s.meters,"seconds":s.seconds,"xp":s.xp,"headshots":s.headshots,"health_centi":s.health_centi,"fractures":s.fractures,"bodies":s.bodies,"safes":s.safes,"weapons":s.weapons,"mods":s.mods,"gear":s.gear,"fatal_hit":hit(s.fatal_hit.as_deref()),"victims":victims,"details":details})
+  let mut stats = json!({"kills":s.kills,"shots":s.shots,"hits":s.hits,"damage":s.damage,"meters":s.meters,"seconds":s.seconds,"xp":s.xp,"headshots":s.headshots,"health_centi":s.health_centi,"fractures":s.fractures,"bodies":s.bodies,"safes":s.safes,"weapons":s.weapons,"mods":s.mods,"gear":s.gear,"fatal_hit":hit(s.fatal_hit.as_deref()),"victims":victims,"details":details});
+  if r.role.as_deref() == Some("pmc") && let Some(level) = s.pmc_level.filter(|v| (1..=99).contains(v)) {
+      stats["pmc_level"] = json!(level);
+  }
+  stats
  });
     Some(
         json!({"id":hex(&hasher.finalize()),"map":one(Some(&r.map),&["streets","customs","woods","factory","interchange","shoreline","reserve","lighthouse","ground-zero","labs","labyrinth","terminal","icebreaker"])?,"mode":match r.mode.as_deref(){Some("Regular")=>Some("regular"),Some("Pve")=>Some("pve"),Some("PvpSeason")=>Some("seasonal"),_=>None},"started_at":start,"ended_at":r.ended_at.as_deref().and_then(ms),"estimated_end":r.estimated_end.as_deref().and_then(ms),"reconnects":r.reconnects,"fast_reconnects":r.fast_reconnects,"outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),"role":one(r.role.as_deref(),&["pmc","scav"]),"screen_seconds":r.screen_seconds,"preparation":r.preparation.and_then(|n|u32::try_from(n).ok()),"stats":stats}),
@@ -610,6 +614,41 @@ mod tests {
         assert_eq!(pending(&d, 25).unwrap()[0].1, 2);
         snapshot(&mut d, &key, 0).unwrap();
         assert_eq!(pending(&d, 25).unwrap()[0].1, 2);
+    }
+    #[test]
+    fn progression_roundtrip_and_pmc_only_level() {
+        let mut d = db();
+        d.execute(
+            "INSERT INTO raids VALUES ('progress','woods','2026-12-29T05:10:00+00:00',NULL,0,0,1)",
+            [],
+        )
+        .unwrap();
+        d.execute("INSERT INTO raid_screen VALUES ('progress','pmc',54)", [])
+            .unwrap();
+        d.execute(
+            "INSERT INTO raid_combat VALUES ('progress',?)",
+            [r#"{"victims":[],"xp":168,"pmc_level":52}"#],
+        )
+        .unwrap();
+        let local = crate::rows(&d, false).unwrap().remove(0).combat.unwrap();
+        assert_eq!((local.xp, local.pmc_level), (Some(168), Some(52)));
+        let key = [42; 80];
+        snapshot(&mut d, &key, 0).unwrap();
+        let packet = pending(&d, 25).unwrap().remove(0).2;
+        assert_eq!(packet["stats"]["xp"], 168);
+        assert_eq!(packet["stats"]["pmc_level"], 52);
+        d.execute("UPDATE raid_screen SET role='scav'", []).unwrap();
+        snapshot(&mut d, &key, 0).unwrap();
+        let stats = &pending(&d, 25).unwrap()[0].2["stats"];
+        assert_eq!(stats["xp"], 168);
+        assert!(stats.get("pmc_level").is_none());
+        d.execute(
+            "UPDATE raid_combat SET data=?",
+            [r#"{"victims":[],"xp":0}"#],
+        )
+        .unwrap();
+        let legacy = crate::rows(&d, false).unwrap().remove(0).combat.unwrap();
+        assert_eq!((legacy.xp, legacy.pmc_level), (Some(0), None));
     }
     #[test]
     fn historical_and_excluded_not_sent() {

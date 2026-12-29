@@ -93,6 +93,51 @@ impl Page {
         }
         char::from_digit(digit as u32, 10)
     }
+    // The PMC emblem is to the left of the level. Never read a partial
+    // number at a crop edge or pick a winner among conflicting thresholds.
+    pub(super) fn pmc_level(&self) -> Option<u32> {
+        let a = self.region(565, 140, 96, 68, 1);
+        let mut candidate = None;
+        let mut votes = 0;
+        for t in [105, 120, 130, 145, 155] {
+            let columns = runs(a.w, |x| (0..a.h).any(|y| a.at(x, y) < t));
+            if !(1..=2).contains(&columns.len()) {
+                continue;
+            }
+            let mut n = 0;
+            let mut valid = true;
+            for (l, r) in columns {
+                let rows = runs(a.h, |y| (l..r).any(|x| a.at(x, y) < t));
+                let top = rows.first()?.0;
+                let bottom = rows.last()?.1;
+                if l == 0
+                    || r == a.w
+                    || !(14..=38).contains(&(r - l))
+                    || !(40..=54).contains(&(bottom - top))
+                {
+                    valid = false;
+                    break;
+                }
+                let Some(d) = a.classify(l, r, top, bottom, t, &digits::MASKS[10..]) else {
+                    valid = false;
+                    break;
+                };
+                n = n * 10 + d.to_digit(10)?;
+                if n == 0 {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                if candidate.is_some_and(|v| v != n) {
+                    return None;
+                }
+                candidate = Some(n);
+                votes += 1;
+            }
+        }
+        candidate.filter(|_| votes >= 2)
+    }
     pub(super) fn numbers(&self) -> (Option<u32>, Option<u32>) {
         let read = |x, y, w, h, timer| {
             let a = self.region(x, y, w, h, 1);

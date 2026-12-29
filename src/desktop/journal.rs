@@ -1076,6 +1076,12 @@ impl Journal {
                     .to_string()
             })
             .unwrap_or_default();
+        let role = match r.combat.as_ref().and_then(|c| c.pmc_level) {
+            Some(n) if r.role.as_deref() == Some("pmc") => {
+                format!("{} · {} {n}", role_label(r), text("Ур.", "Lv."))
+            }
+            _ => role_label(r).to_string(),
+        };
         draw(label(&r.map), 0, 112, self.bold, TEXT, a - 177);
         draw(
             result_label(r),
@@ -1085,11 +1091,11 @@ impl Journal {
             outcome_index(r).map_or(MUTED, |n| INK[n]),
             170,
         );
+        let sep = if a < 580 { " · " } else { "     ·     " };
         draw(
             &format!(
-                "{start}     ·     {}     ·     {}     ·     {}",
+                "{start}{sep}{}{sep}{role}{sep}{}",
                 mode_label(r),
-                role_label(r),
                 duration_label(r)
             ),
             0,
@@ -1121,14 +1127,14 @@ impl Journal {
         if let Some(c) = c {
             draw(
                 &format!(
-                    "{}  {}     ·     {}  {}     ·     {}  {}     ·     XP  {}",
+                    "XP  {}{sep}{}  {}{sep}{}  {}{sep}{}  {}",
+                    num(c.xp),
                     text("Урон", "Damage"),
                     num(c.damage),
                     text("Выстрелы", "Shots"),
                     num(c.shots),
                     text("Попадания", "Hits"),
-                    num(c.hits),
-                    num(c.xp)
+                    num(c.hits)
                 ),
                 0,
                 209,

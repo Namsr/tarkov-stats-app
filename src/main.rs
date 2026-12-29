@@ -424,7 +424,7 @@ fn run() -> Result<(), &'static str> {
                WHEN substr(id,-1) IN ('1','3') THEN 'killed' ELSE 'survived' END
              FROM raids WHERE id LIKE 'demo-%-%' AND id NOT LIKE 'demo-1_-%'"
         )).and_then(|_| {
-             let stats= combat::Stats{kills:Some(2),shots:Some(17),hits:Some(6),damage:Some(324),xp:Some(1370),
+             let stats= combat::Stats{kills:Some(2),shots:Some(17),hits:Some(6),damage:Some(324),xp:Some(1370),pmc_level:Some(52),
              victims:vec!["BEAR".into(),"SCAV".into()],
              details:[("North_7",164,"head","4"),("Степан Тихий",500,"right_arm","7.9")].into_iter().enumerate().map(|(i,(name,time,hit,distance))|combat::Kill{index:i as u32+1,name:Some(name.into()),weapon:Some("HK 417A2".into()),elapsed:Some(time),hit:Some(hit.into()),distance:Some(distance.into())}).collect(),..Default::default()};
              db.execute("INSERT INTO raid_combat VALUES ('demo-0',?1)",[serde_json::to_string(&stats).unwrap()])
