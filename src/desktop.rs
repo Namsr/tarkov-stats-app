@@ -1,4 +1,5 @@
 mod journal;
+mod navigation;
 mod scroll;
 mod update;
 use journal::*;
@@ -280,6 +281,7 @@ struct Journal {
     period_label: HWND,
     period: HWND,
     regular_period: usize,
+    navigation: navigation::Navigation,
     db_revision: Option<(u64, i64)>,
     season_picker: HWND,
     season_start: NaiveDate,
@@ -519,6 +521,23 @@ pub fn run(
             if result <= 0 {
                 break;
             }
+            // Consume both halves here so a child control cannot synthesize a second browser command.
+            if matches!(
+                message.message,
+                WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP
+            ) && (message.hwnd == window || IsChild(window, message.hwnd) != 0)
+                && matches!(message.wParam >> 16, 1 | 2)
+            {
+                if message.message == WM_XBUTTONUP {
+                    SendMessageW(
+                        window,
+                        WM_APPCOMMAND,
+                        window as usize,
+                        ((message.wParam >> 16) << 16) as LPARAM,
+                    );
+                }
+                continue;
+            }
             if message.message == WM_KEYDOWN {
                 if message.wParam == 27
                     && UI.with(|ui| {
@@ -539,7 +558,7 @@ pub fn run(
                     );
                     UI.with(|ui| {
                         if let Some(j) = ui.borrow_mut().as_mut() {
-                            j.open_raid(window, i.max(0) as usize);
+                            j.track_change(false, |j| j.open_raid(window, i.max(0) as usize));
                         }
                     });
                     continue;
@@ -574,7 +593,9 @@ pub fn run(
                     && step != 0
                     && UI.with(|ui| {
                         ui.borrow_mut().as_mut().is_some_and(|ui| {
-                            ui.select_day(window, i32::from(id - FIRST_DAY) + step);
+                            ui.track_change(false, |ui| {
+                                ui.select_day(window, i32::from(id - FIRST_DAY) + step)
+                            });
                             true
                         })
                     })
@@ -1343,6 +1364,7 @@ impl Journal {
             period,
             period_label,
             regular_period: 0,
+            navigation: Default::default(),
             db_revision: None,
             season_picker,
             season_start,
@@ -2113,6 +2135,7 @@ impl Journal {
     }
     fn filter(&mut self, window: HWND) {
         let selected_period = unsafe { SendMessageW(self.period, CB_GETCURSEL, 0, 0) };
+        self.navigation.period = selected_period.max(0) as usize;
         self.today = Local::now().date_naive();
         let cutoff = self.cutoff(selected_period);
         self.month = self.month.clamp(
@@ -2329,6 +2352,34 @@ impl Journal {
     }
 
     fn message(&mut self, window: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if message == WM_APPCOMMAND {
+            let command = (lp >> 16) & 0xfff;
+            if matches!(command, 1 | 2) {
+                self.navigate(window, command == 2);
+                return Some(1);
+            }
+        }
+        if message == WM_COMMAND
+            || (message == WM_NOTIFY
+                && lp != 0
+                && matches!(
+                    unsafe { (*(lp as *const NMHDR)).code },
+                    NM_CLICK | NM_RETURN
+                ))
+        {
+            let returning = message == WM_COMMAND
+                && (matches!(wp as u16, BACK | 2) || (wp as u16 == SETTINGS && self.settings_open));
+            return self.track_change(returning, |j| j.dispatch_message(window, message, wp, lp));
+        }
+        self.dispatch_message(window, message, wp, lp)
+    }
+    fn dispatch_message(
+        &mut self,
+        window: HWND,
+        message: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> Option<LRESULT> {
         unsafe {
             match message {
                 WM_SIZE => {

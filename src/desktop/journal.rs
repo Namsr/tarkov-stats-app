@@ -347,7 +347,7 @@ fn report_pages(cols: &[Vec<(String, String)>; 2], w: i32, h: i32) -> usize {
     if w < 710 { a + b } else { a.max(b) }
 }
 impl Journal {
-    fn detail_pages(&self, w: i32, h: i32) -> usize {
+    pub(super) fn detail_pages(&self, w: i32, h: i32) -> usize {
         let Some(i) = self.position() else {
             return 0;
         };
