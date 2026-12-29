@@ -456,6 +456,25 @@ pub fn user_icon(dc: &Canvas, x: f32, y: f32, c: u32, base: u32) {
         base,
     );
 }
+pub fn dropdown_chevron(dc: &Canvas, r: RECT, c: u32) {
+    let mut center = D2D1_ELLIPSE::default().point;
+    center.X = r.right as f32 - 16.;
+    center.Y = (r.top + r.bottom) as f32 / 2. + 2.;
+    for dx in [-4.5, 4.5] {
+        let mut tip = center;
+        tip.X += dx;
+        tip.Y -= 4.5;
+        let mut join = center;
+        join.X -= dx.signum() * 0.45;
+        join.Y += 0.45;
+        unsafe {
+            dc.surface
+                .target
+                .DrawLine(tip, join, dc.brush(c), 1.6, None);
+        }
+    }
+}
+
 pub fn download_icon(dc: &Canvas, c: u32, base: u32, busy: bool) {
     circle(dc, 19., 18., 10.5, c);
     circle(dc, 19., 18., 8.9, base);

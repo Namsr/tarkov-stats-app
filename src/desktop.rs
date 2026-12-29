@@ -147,25 +147,17 @@ fn map_anchor(previous: &[(String, u32)], top: usize, maps: &[(String, u32)]) ->
         .unwrap_or(top.min(maps.len().saturating_sub(1)))
 }
 
-fn rank_maps(
-    stats: &BTreeMap<String, Stats>,
-    mode: usize,
-    chosen: Option<&str>,
-    played: &std::collections::BTreeSet<&str>,
-) -> Vec<(String, u32)> {
+fn rank_maps(stats: &BTreeMap<String, Stats>, mode: usize) -> Vec<(String, u32)> {
+    // Count only maps in the active period, mode, role and day, before the map filter.
     let mut counts: BTreeMap<_, _> = stats
         .iter()
+        .filter(|(_, v)| v.raids > 0)
         .map(|(slug, v)| (slug.clone(), v.raids))
         .collect();
-    if mode != ARENA {
+    if mode != ARENA && counts.len() < 5 {
         for (slug, _, _) in MAPS {
-            if played.len() < 5 || played.contains(slug) {
-                counts.entry((*slug).to_owned()).or_default();
-            }
+            counts.entry((*slug).to_owned()).or_default();
         }
-    }
-    if let Some(slug) = chosen {
-        counts.entry(slug.to_owned()).or_default();
     }
     let mut maps: Vec<_> = counts.into_iter().collect();
     maps.sort_by(|(a, ac), (b, bc)| bc.cmp(ac).then_with(|| label(a).cmp(label(b))));
@@ -336,6 +328,7 @@ struct Journal {
     today: NaiveDate,
     calendar_counts: BTreeMap<NaiveDate, Stats>,
     ranked_maps: Vec<(String, u32)>,
+    highlighted_map: Option<String>,
     map_stats: BTreeMap<String, Stats>,
     bars: [HWND; 2],
     history: HWND,
@@ -850,10 +843,7 @@ unsafe extern "system" fn toggle_style(
                     "Без имён, оружия и дистанции",
                     "No names, weapons or distances",
                 ),
-                COMBAT => text(
-                    "Имена, оружие и попадания локально",
-                    "Names, weapons and hits stored locally",
-                ),
+                COMBAT => text("Имена остаются на ПК", "Names stay on this PC"),
                 BG_CAPTURE => text(
                     "Только окно игры после рейда",
                     "Game window only after raids",
@@ -979,18 +969,7 @@ unsafe extern "system" fn filter_style(
                     rect.right - 32,
                 );
             }
-            dc.text(
-                "⌄",
-                RECT {
-                    left: rect.right - 32,
-                    top: -4,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                },
-                SendMessageW(window, WM_GETFONT, 0, 0) as HFONT,
-                MUTED,
-                true,
-            );
+            render::dropdown_chevron(dc, rect, TEXT);
             drop(pass);
             if message == WM_PAINT {
                 EndPaint(window, &paint);
@@ -1031,31 +1010,6 @@ fn list_width_px(window: HWND) -> i32 {
             .max(0)
     }
 }
-fn list_row(window: HWND, index: usize, texts: &[&str]) {
-    unsafe {
-        for (column, text) in texts.iter().enumerate() {
-            let mut text = wide(text);
-            let item = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: index as i32,
-                iSubItem: column as i32,
-                pszText: text.as_mut_ptr(),
-                ..Default::default()
-            };
-            SendMessageW(
-                window,
-                if column == 0 && index >= SendMessageW(window, LVM_GETITEMCOUNT, 0, 0) as usize {
-                    LVM_INSERTITEMW
-                } else {
-                    LVM_SETITEMW
-                },
-                0,
-                &item as *const _ as LPARAM,
-            );
-        }
-    }
-}
-
 fn row_lists() -> [HIMAGELIST; 3] {
     [29, 39, 50].map(|h| unsafe { ImageList_Create(1, px(h), ILC_COLOR32, 1, 0) })
 }
@@ -1278,6 +1232,7 @@ impl Journal {
             "",
             MAPS_LIST,
             LVS_REPORT
+                | LVS_OWNERDATA
                 | LVS_SINGLESEL
                 | LVS_SHOWSELALWAYS
                 | LVS_NOCOLUMNHEADER
@@ -1420,6 +1375,7 @@ impl Journal {
             today,
             calendar_counts: BTreeMap::new(),
             ranked_maps: Vec::new(),
+            highlighted_map: None,
             map_stats: BTreeMap::new(),
             bars,
             history,
@@ -1953,6 +1909,9 @@ impl Journal {
             return;
         }
         crate::windows::set_english(english);
+        unsafe {
+            InvalidateRect(self.maps, ptr::null(), 0);
+        }
         set_caption(self.period_label, text("Период", "Period"));
 
         self.update_label();
@@ -2204,17 +2163,38 @@ impl Journal {
             );
             InvalidateRect(self.history, ptr::null(), 0);
         }
-        let played = self
-            .raids
-            .iter()
-            .filter(|r| r.arena.is_none())
-            .map(|r| r.map.as_str())
-            .collect();
-        let maps = rank_maps(&self.map_stats, self.mode, self.chosen.as_deref(), &played);
+        let maps = rank_maps(&self.map_stats, self.mode);
+        if self
+            .chosen
+            .as_ref()
+            .is_some_and(|slug| !maps.iter().any(|(m, _)| m == slug))
+        {
+            self.chosen = None;
+            self.filter(window);
+            return;
+        }
+        let changed = self.ranked_maps != maps;
         let anchor = map_anchor(&self.ranked_maps, top, &maps);
-        self.ranked_maps = maps;
-        for (index, (slug, count)) in self.ranked_maps.iter().enumerate() {
-            list_row(self.maps, index, &[label(slug), &count.to_string()]);
+        let resized = maps.len() != self.ranked_maps.len();
+        if changed {
+            self.ranked_maps = maps;
+        }
+        if changed || self.highlighted_map != self.chosen {
+            self.highlighted_map.clone_from(&self.chosen);
+            unsafe {
+                if resized {
+                    SendMessageW(
+                        self.maps,
+                        LVM_SETITEMCOUNT,
+                        self.ranked_maps.len(),
+                        (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
+                    );
+                }
+                if anchor != top && !self.ranked_maps.is_empty() {
+                    scroll::restore_top(self.maps, self.bars[1], anchor);
+                }
+                InvalidateRect(self.maps, ptr::null(), 0);
+            }
         }
         self.calendar_start =
             self.month - Days::new(self.month.weekday().num_days_from_monday().into());
@@ -2243,85 +2223,83 @@ impl Journal {
         if self.position().is_none() {
             self.detail = None;
         }
-        unsafe {
-            {
-                let control = self.maps;
-                let len = self.ranked_maps.len();
-                let old = SendMessageW(control, LVM_GETITEMCOUNT, 0, 0) as usize;
-                for i in (len..old).rev() {
-                    SendMessageW(control, LVM_DELETEITEM, i, 0);
-                }
-                // Keep the map anchor stable when counts change.
-                if anchor != top && len > 0 {
-                    scroll::restore_top(self.maps, self.bars[1], anchor);
-                }
-                InvalidateRect(control, ptr::null(), 0);
-            }
-            InvalidateRect(window, ptr::null(), 0);
-        }
         self.show_page();
         unsafe {
-            RedrawWindow(
-                window,
-                ptr::null(),
-                ptr::null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN,
-            );
+            InvalidateRect(window, ptr::null(), 0);
+            for &ctrl in self
+                .extra
+                .iter()
+                .chain(&self.modes)
+                .chain([&self.home, &self.profile])
+            {
+                InvalidateRect(ctrl, ptr::null(), 0);
+            }
         }
     }
 
-    fn history_text(&self, item: &mut LVITEMW) {
+    fn list_text(&self, item: &mut LVITEMW, maps: bool) {
         if item.mask & LVIF_TEXT == 0 || item.cchTextMax < 1 || item.pszText.is_null() {
             return;
         }
-        let Some(&ri) = self.entries.get(item.iItem as usize) else {
-            return;
-        };
-        let raid = &self.raids[ri];
-        let value = match item.iSubItem {
-            0 => DateTime::parse_from_rfc3339(&raid.started_at)
-                .map(|d| {
-                    d.with_timezone(&Local)
-                        .format(text("%d.%m  %H:%M", "%b %d  %H:%M"))
-                        .to_string()
-                })
-                .unwrap_or_default(),
-            1 => label(&raid.map).to_string(),
-            _ => {
-                let mut details = if let Some(m) = &raid.arena {
-                    format!(
-                        "{}: {} · {}: {}",
-                        text("Смерти", "Deaths"),
-                        m.deaths,
-                        text("Время", "Time"),
-                        duration_label(raid)
-                    )
-                } else {
-                    format!("{} · {}", result_label(raid), duration_label(raid))
-                };
-                if raid.reconnects > 0 {
-                    details.push_str(&format!(
-                        "  ·  {} {}",
-                        raid.reconnects,
-                        text("перез.", "reconnects")
-                    ));
-                    if raid.fast_reconnects > 0 {
+        let value = if maps {
+            let Some((slug, n)) = self.ranked_maps.get(item.iItem as usize) else {
+                return;
+            };
+            if item.iSubItem == 0 {
+                label(slug).to_owned()
+            } else {
+                n.to_string()
+            }
+        } else {
+            let Some(&ri) = self.entries.get(item.iItem as usize) else {
+                return;
+            };
+            let raid = &self.raids[ri];
+            match item.iSubItem {
+                0 => DateTime::parse_from_rfc3339(&raid.started_at)
+                    .map(|d| {
+                        d.with_timezone(&Local)
+                            .format(text("%d.%m  %H:%M", "%b %d  %H:%M"))
+                            .to_string()
+                    })
+                    .unwrap_or_default(),
+                1 => label(&raid.map).to_string(),
+                _ => {
+                    let mut details = if let Some(m) = &raid.arena {
+                        format!(
+                            "{}: {} · {}: {}",
+                            text("Смерти", "Deaths"),
+                            m.deaths,
+                            text("Время", "Time"),
+                            duration_label(raid)
+                        )
+                    } else {
+                        format!("{} · {}", result_label(raid), duration_label(raid))
+                    };
+                    if raid.reconnects > 0 {
                         details.push_str(&format!(
-                            " ({} {})",
-                            raid.fast_reconnects,
-                            text("быст.", "fast")
+                            "  ·  {} {}",
+                            raid.reconnects,
+                            text("перез.", "reconnects")
+                        ));
+                        if raid.fast_reconnects > 0 {
+                            details.push_str(&format!(
+                                " ({} {})",
+                                raid.fast_reconnects,
+                                text("быст.", "fast")
+                            ));
+                        }
+                    }
+                    if raid.arena.is_none() {
+                        details.push_str(&format!(
+                            " · {} · {} {}",
+                            role_label(raid),
+                            text("Убийства", "Kills"),
+                            kill_count(raid)
                         ));
                     }
+                    details
                 }
-                if raid.arena.is_none() {
-                    details.push_str(&format!(
-                        " · {} · {} {}",
-                        role_label(raid),
-                        text("Убийства", "Kills"),
-                        kill_count(raid)
-                    ));
-                }
-                details
             }
         };
         let buf = unsafe { std::slice::from_raw_parts_mut(item.pszText, item.cchTextMax as usize) };
@@ -2904,7 +2882,7 @@ impl Journal {
                     }
                     if notification.idFrom == HISTORY as usize {
                         if notification.code == LVN_GETDISPINFOW {
-                            self.history_text(&mut (*(lp as *mut NMLVDISPINFOW)).item);
+                            self.list_text(&mut (*(lp as *mut NMLVDISPINFOW)).item, false);
                             return Some(0);
                         }
                         if notification.code == NM_CUSTOMDRAW {
@@ -2929,6 +2907,10 @@ impl Journal {
                     }
                     if notification.idFrom != MAPS_LIST as usize {
                         return None;
+                    }
+                    if notification.code == LVN_GETDISPINFOW {
+                        self.list_text(&mut (*(lp as *mut NMLVDISPINFOW)).item, true);
+                        return Some(0);
                     }
                     if notification.code == NM_CUSTOMDRAW {
                         return Some(self.draw_location(&*(lp as *const NMLVCUSTOMDRAW)));
@@ -3828,19 +3810,16 @@ mod dashboard_tests {
                     )
                 })
                 .collect();
-            let played = MAPS.iter().take(n).map(|m| m.0).collect();
+
             for mode in 0..ARENA {
-                let maps = rank_maps(&stats, mode, None, &played);
+                let maps = rank_maps(&stats, mode);
                 assert_eq!(maps.len(), if n < 5 { MAPS.len() } else { n });
                 assert_eq!(maps.iter().any(|m| m.0 == "end-of-the-line"), n < 5);
-                assert_eq!(
-                    rank_maps(&BTreeMap::new(), mode, None, &played).len(),
-                    maps.len()
-                );
+                assert_eq!(rank_maps(&BTreeMap::new(), mode).len(), MAPS.len());
                 assert_eq!(maps.iter().filter(|m| m.1 == 1).count(), n);
                 assert!(maps[n..].iter().all(|m| m.1 == 0));
             }
-            assert_eq!(rank_maps(&stats, ARENA, None, &played).len(), n);
+            assert_eq!(rank_maps(&stats, ARENA).len(), n);
         }
     }
 
@@ -3866,6 +3845,9 @@ mod dashboard_tests {
             ("woods", 10),
             ("shoreline", 3),
             ("ground-zero", 4),
+            ("interchange", 4),
+            ("labs", 0),
+            ("streets", 0),
         ]
         .into_iter()
         .map(|(m, raids)| {
@@ -3878,10 +3860,11 @@ mod dashboard_tests {
             )
         })
         .collect();
-        let pvp = rank_maps(&stats, 2, None, &Default::default());
+        let pvp = rank_maps(&stats, 2);
         assert_eq!(pvp[0].0, "customs");
-        assert_eq!(pvp.len(), MAPS.len());
-        let pve = rank_maps(&BTreeMap::new(), 3, None, &Default::default());
+        assert_eq!(pvp.len(), 6);
+        assert!(!pvp.iter().any(|(slug, n)| slug == "labs" || *n == 0));
+        let pve = rank_maps(&BTreeMap::new(), 3);
         assert_eq!(pve.len(), MAPS.len());
         assert!(pve.iter().all(|m| m.1 == 0));
     }

@@ -246,7 +246,7 @@ fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
             && s > 0
         {
             rows.push((
-                text("Точность", "Accuracy").into(),
+                text("Попадания / выстрелы", "Hits / shots").into(),
                 format!("{:.1} %", 100. * h as f64 / s as f64).replace(".", text(",", ".")),
             ));
         }

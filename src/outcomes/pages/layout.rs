@@ -564,6 +564,7 @@ impl Session {
                 "damage dealt to body",
                 "урон нанесенный по телу",
                 "ammo used",
+                "боеприпасов израсходовано",
                 "израсходовано патронов",
                 "попаданий",
                 "hit count",
@@ -940,6 +941,11 @@ impl Page {
                 .join(" ")
                 .to_lowercase()
                 .replace('ё', "е");
+            if label == "боеприпасов израсходовано" && s.shots.is_none() {
+                s.shots = self
+                    .number_range(1140, y - 15, 105, 30, 11, 16)
+                    .filter(|v| *v < 10000);
+            }
             let Some(value) = self.small_number(y) else {
                 continue;
             };
@@ -998,12 +1004,20 @@ impl Page {
             } else if has(&["снаряжения найдено", "equipment found", "gear found"])
             {
                 &mut s.gear
-            } else if has(&["израсходовано патронов", "ammo used", "shots fired"])
-            {
+            } else if has(&[
+                "боеприпасов израсходовано",
+                "израсходовано патронов",
+                "ammo used",
+                "shots fired",
+            ]) {
                 &mut s.shots
             } else if matches!(
                 label.trim(),
-                "попаданий" | "число попаданий" | "hit count" | "hits"
+                "количество попаданий"
+                    | "попаданий"
+                    | "число попаданий"
+                    | "hit count"
+                    | "hits"
             ) {
                 &mut s.hits
             } else {
@@ -1233,3 +1247,40 @@ fn replay_details() {
 }
 
 mod experience;
+
+#[test]
+#[ignore = "local captured pages; report field coverage without player names"]
+fn replay_local_fields() {
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+    }
+    let readers = engines();
+    let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
+    let id = "1798494355812";
+    let mut session = Session::default();
+    for n in ["outcome", "kills", "stats", "end"] {
+        let p = load_frame(&root, &format!("{n}-{id}.png"));
+        println!("{} {:?} {:?}", n, p.numbers(), p.pmc_level());
+        for _ in 0..2 {
+            session.observe(&p, &readers);
+        }
+    }
+    let stats = session.finish();
+    assert_eq!(
+        (stats.shots, stats.hits, stats.damage),
+        (Some(42), Some(18), Some(548))
+    );
+    assert_eq!(
+        (stats.kills, stats.headshots, stats.xp),
+        (Some(5), Some(3), Some(7865))
+    );
+    assert_eq!(stats.details.len(), 5);
+    assert_eq!(
+        stats
+            .details
+            .iter()
+            .filter(|d| d.hit.as_deref() == Some("head"))
+            .count(),
+        3
+    );
+}
