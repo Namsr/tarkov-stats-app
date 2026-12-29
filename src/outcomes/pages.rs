@@ -6,7 +6,11 @@ use std::sync::{
     mpsc::{SyncSender, sync_channel},
 };
 
+mod calibration;
+pub(crate) use calibration::reset as reset_calibration;
 struct Page {
+    source: (i32, i32),
+    offsets: std::cell::Cell<[i32; 3]>,
     w: i32,
     h: i32,
     badge: bool,
@@ -20,9 +24,17 @@ impl Page {
     unsafe fn sample(src: HDC, r: RECT, screen: Option<&mut Screen>) -> Option<Self> {
         unsafe {
             let width = r.right.min(r.bottom * 14 / 10);
-            let height = r.bottom * 84 / 100;
-            let h = height.min(1512);
-            let w = width * h / height;
+            let height = r.bottom;
+            // Keep the game UI centered and scaled by the game window height, not the desktop.
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            let (w, h) = (1512, (height * 1440 / width).clamp(1080, 3000));
+            let dest_width = if width == height * 14 / 10 {
+                w
+            } else {
+                (width * h / height).min(w)
+            };
             let dc = CreateCompatibleDC(src);
             if dc.is_null() {
                 return None;
@@ -52,11 +64,14 @@ impl Page {
                 let old = SelectObject(dc, bmp);
                 if !old.is_null() {
                     SetStretchBltMode(dc, HALFTONE);
+                    if dest_width < w {
+                        std::ptr::write_bytes(bits.cast::<u8>(), 0, (w * h * 4) as usize);
+                    }
                     if StretchBlt(
                         dc,
+                        (w - dest_width) / 2,
                         0,
-                        0,
-                        w,
+                        dest_width,
                         h,
                         src,
                         (r.right - width) / 2,
@@ -81,9 +96,11 @@ impl Page {
                             >= 30
                         {
                             if let Some(s) = screen {
-                                s.role = role(px, w as usize, h as usize);
+                                s.role = role(px, w as usize, 907);
                             }
                             result = Some(Page {
+                                source: (r.right, r.bottom),
+                                offsets: Default::default(),
                                 badge: false,
                                 w,
                                 h,
@@ -123,12 +140,15 @@ impl Page {
         Ok(words)
     }
     fn lines(&self, reader: &OcrEngine) -> winrt::core::Result<Vec<String>> {
-        let mut words = self.words(reader)?;
+        let words = self.words(reader)?;
+        Ok(self.group_lines(words))
+    }
+    fn group_lines(&self, mut words: Vec<(i32, i32, String)>) -> Vec<String> {
         words.sort();
         let mut rows: Vec<Vec<_>> = vec![];
         let mut y0 = -100;
         for (y, x, s) in words {
-            if y - y0 > self.h / 85 {
+            if y - y0 > self.h.min(907) / 85 {
                 rows.push(vec![]);
                 y0 = y
             }
@@ -136,8 +156,7 @@ impl Page {
                 row.push((x, s))
             }
         }
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|mut row| {
                 row.sort();
                 row.into_iter()
@@ -145,7 +164,7 @@ impl Page {
                     .collect::<Vec<_>>()
                     .join(" ")
             })
-            .collect())
+            .collect()
     }
     fn save_crop(&self, end: DateTime<Utc>, kind: &str) -> Option<()> {
         if !windows::combat_enabled() || !(sheet::enabled() || windows::save_raid_screens()) {
@@ -212,6 +231,7 @@ impl Collector {
             let mut unknown = 0;
             let mut prior_unknown = Vec::new();
             let mut xp_frames = 0;
+            let mut captures: [Vec<Vec<u8>>; 2] = Default::default();
             for (at, page) in rx {
                 if !windows::combat_enabled() {
                     break;
@@ -293,7 +313,40 @@ impl Collector {
                         page.save_crop(end, "end-repeat");
                     }
                 }
-                if kind == "menu" || xp_frames >= 3 {
+                if matches!(kind, "stats" | "end") && windows::save_raid_screens() {
+                    let saved = &mut captures[usize::from(kind == "end")];
+                    if saved.len() < 12 {
+                        let (x, y, w) = if kind == "stats" {
+                            (295, 180, 505)
+                        } else {
+                            (445, 315, 495)
+                        };
+                        let key: Vec<u8> = page
+                            .gray
+                            .chunks(page.w as usize)
+                            .skip(y)
+                            .take((page.h - 285).max(0) as usize)
+                            .step_by(4)
+                            .flat_map(|line| {
+                                line.iter()
+                                    .skip(x)
+                                    .take(w)
+                                    .step_by(5)
+                                    .map(|p| if *p < 185 { 255 } else { 0 })
+                            })
+                            .collect();
+                        if saved.iter().all(|other| changed(&key, other)) {
+                            if !saved.is_empty() {
+                                page.save_crop(
+                                    end,
+                                    &format!("{kind}-scroll-{:02}-{elapsed:06}", saved.len()),
+                                );
+                            }
+                            saved.push(key);
+                        }
+                    }
+                }
+                if kind == "menu" {
                     finished.store(true, Ordering::Release);
                     break;
                 }
@@ -374,12 +427,7 @@ impl Collector {
                 && !refresh
                 && (!badge || self.sent_badge)
                 && !changed(&key, &self.previous);
-            if same
-                && self.repeated
-                && self
-                    .last_sent
-                    .is_some_and(|t| at.saturating_duration_since(t) < Duration::from_millis(750))
-            {
+            if same && self.repeated {
                 return "skip";
             }
             // XP can replace a spinner after outcome detection has stopped.

@@ -1,5 +1,6 @@
 //! Local post-raid OCR. Only an explicit diagnostic session saves thumbnails.
 mod pages;
+pub(crate) use pages::reset_calibration;
 pub(crate) mod sheet;
 mod trace;
 mod wgc;

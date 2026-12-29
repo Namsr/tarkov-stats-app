@@ -212,6 +212,7 @@ const QUIT: u16 = 115;
 const CLEANUP: u16 = 116;
 const RETENTION: u16 = 117;
 const OCR: u16 = 118;
+const RESET_LAYOUT: u16 = 990;
 const COMBAT: u16 = 131;
 const BG_CAPTURE: u16 = 132;
 const BORDERLESS: u16 = 133;
@@ -293,7 +294,7 @@ struct Journal {
     updates: Updates,
     manual_check: bool,
     hover: Option<usize>,
-    slide: Option<(std::time::Instant, i32)>,
+    xp_animation: Option<std::time::Instant>,
     kill_page: usize,
     chosen: Option<String>,
     modes: [HWND; 5],
@@ -307,7 +308,7 @@ struct Journal {
     all_days: HWND,
     profile: HWND,
     calendar: Vec<HWND>,
-    setting_buttons: [HWND; 16],
+    setting_buttons: [HWND; 17],
     english: HWND,
     kills_tab: HWND,
     stats_tab: HWND,
@@ -1230,6 +1231,10 @@ impl Journal {
                 DELETE_SHARED,
                 text("Удалить данные с сайта", "Delete shared data"),
             ),
+            button(
+                RESET_LAYOUT,
+                text("Сбросить калибровку", "Reset calibration"),
+            ),
         ];
         let retention = child(
             window,
@@ -1376,7 +1381,7 @@ impl Journal {
             updates: Updates::default(),
             manual_check: false,
             hover: None,
-            slide: None,
+            xp_animation: None,
             kill_page: 0,
             chosen: None,
             mode,
@@ -1451,6 +1456,13 @@ impl Journal {
         let [app, storage, actions] = Self::settings_panels(width);
         place(self.season_picker, app.right - 128, 68, 128, 30);
         let settings_width = app.right - app.left;
+        place(
+            self.setting_buttons[16],
+            storage.right - 192,
+            storage.top - 29,
+            192,
+            28,
+        );
         for (i, y) in [
             (1, app.top + 46),
             (6, storage.top + 2),
@@ -2780,6 +2792,27 @@ impl Journal {
                         }
                         self.setting_labels();
                     }
+                    (RESET_LAYOUT, 0) => {
+                        if self.demo || crate::outcomes::reset_calibration() {
+                            show_message(
+                                window,
+                                text(
+                                    "Калибровка сброшена. После следующего рейда приложение заново определит расположение полей. Журнал и снимки сохранены.",
+                                    "Calibration reset. The next raid will recalibrate the layout. Your journal and captures are unchanged.",
+                                ),
+                                MB_ICONINFORMATION,
+                            );
+                        } else {
+                            show_message(
+                                window,
+                                text(
+                                    "Не удалось сбросить калибровку.",
+                                    "Could not reset calibration.",
+                                ),
+                                MB_ICONERROR,
+                            );
+                        }
+                    }
                     (OCR, 0) => {
                         if !self.demo
                             && !self.ocr
@@ -3604,15 +3637,17 @@ impl Journal {
         };
         self.show_stats = false;
         self.kill_page = 0;
-        if motion_allowed() {
-            self.slide = Some((
-                std::time::Instant::now(),
-                if self.position().is_some_and(|p| p > i) {
-                    -1
-                } else {
-                    1
-                },
-            ));
+        self.xp_animation = None;
+        unsafe {
+            KillTimer(window, 4);
+        }
+        if motion_allowed()
+            && self.raids[*index]
+                .combat
+                .as_ref()
+                .is_some_and(|s| s.progress.is_some())
+        {
+            self.xp_animation = Some(std::time::Instant::now());
             unsafe {
                 SetTimer(window, 4, 16, None);
             }
@@ -3644,8 +3679,12 @@ impl Journal {
         let pos = self.position();
         self.detail = None;
         self.layout(window);
+        self.restore_history(window, pos);
+    }
+
+    fn restore_history(&self, window: HWND, pos: Option<usize>) {
         unsafe {
-            if let Some(i) = pos {
+            if let Some(i) = pos.filter(|i| *i < self.entries.len()) {
                 let state = LVITEMW {
                     stateMask: LVIS_FOCUSED | LVIS_SELECTED,
                     state: LVIS_FOCUSED,
@@ -3660,8 +3699,14 @@ impl Journal {
                 SendMessageW(self.history, LVM_ENSUREVISIBLE, i, 0);
             }
             focus_control(self.history);
-            InvalidateRect(self.history, ptr::null(), 0);
-            InvalidateRect(window, ptr::null(), 0);
+            // The owner-data list was hidden when filter() updated its item count.
+            // Invalidate it and its scrollbar after restoring visibility and focus.
+            RedrawWindow(
+                window,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
         }
     }
 
