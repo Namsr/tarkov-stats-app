@@ -1,0 +1,508 @@
+use super::*;
+use crate::combat::{Confirm, Stats};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{SyncSender, sync_channel},
+};
+
+struct Page {
+    w: i32,
+    h: i32,
+    badge: bool,
+    gray: Vec<u8>,
+}
+impl Page {
+    // Preserve native pixels at 1080p. Restrict the crop to the central post-raid UI.
+    unsafe fn copy(src: HDC, r: RECT) -> Option<Self> {
+        unsafe { Self::sample(src, r, None) }
+    }
+    unsafe fn sample(src: HDC, r: RECT, screen: Option<&mut Screen>) -> Option<Self> {
+        unsafe {
+            let width = r.right.min(r.bottom * 14 / 10);
+            let height = r.bottom * 84 / 100;
+            let h = height.min(1512);
+            let w = width * h / height;
+            let dc = CreateCompatibleDC(src);
+            if dc.is_null() {
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(
+                src,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            let mut result = None;
+            if !bmp.is_null() && !bits.is_null() {
+                let old = SelectObject(dc, bmp);
+                if !old.is_null() {
+                    SetStretchBltMode(dc, HALFTONE);
+                    if StretchBlt(
+                        dc,
+                        0,
+                        0,
+                        w,
+                        h,
+                        src,
+                        (r.right - width) / 2,
+                        0,
+                        width,
+                        height,
+                        SRCCOPY,
+                    ) != 0
+                        && GdiFlush() != 0
+                    {
+                        let px =
+                            std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize);
+                        let header = &px[..(w * h / 9 * 4) as usize];
+                        if header
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .step_by(4)
+                            .filter(|p| p[0].min(p[1]).min(p[2]) > 90)
+                            .take(30)
+                            .count()
+                            >= 30
+                        {
+                            if let Some(s) = screen {
+                                s.role = role(px, w as usize, h as usize);
+                            }
+                            result = Some(Page {
+                                badge: false,
+                                w,
+                                h,
+                                gray: px
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|p| 255 - p[0].max(p[1]).max(p[2]))
+                                    .collect(),
+                            });
+                        }
+                    }
+                    SelectObject(dc, old);
+                }
+                DeleteObject(bmp);
+            }
+            DeleteDC(dc);
+            result
+        }
+    }
+    fn words(&self, reader: &OcrEngine) -> winrt::core::Result<Vec<(i32, i32, String)>> {
+        let buf = CryptographicBuffer::CreateFromByteArray(&self.gray)?;
+        let bmp =
+            SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Gray8, self.w, self.h)?;
+        let res = reader.RecognizeAsync(&bmp)?.join()?;
+        let mut words = vec![];
+        for line in res.Lines()? {
+            for word in line.Words()? {
+                let r = word.BoundingRect()?;
+                words.push((
+                    (r.Y + r.Height / 2.) as i32,
+                    r.X as i32,
+                    word.Text()?.to_string(),
+                ));
+            }
+        }
+        Ok(words)
+    }
+    fn lines(&self, reader: &OcrEngine) -> winrt::core::Result<Vec<String>> {
+        let mut words = self.words(reader)?;
+        words.sort();
+        let mut rows: Vec<Vec<_>> = vec![];
+        let mut y0 = -100;
+        for (y, x, s) in words {
+            if y - y0 > self.h / 85 {
+                rows.push(vec![]);
+                y0 = y
+            }
+            if let Some(row) = rows.last_mut() {
+                row.push((x, s))
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|mut row| {
+                row.sort();
+                row.into_iter()
+                    .map(|(_, s)| s)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect())
+    }
+    fn save_crop(&self, end: DateTime<Utc>, kind: &str) -> Option<()> {
+        if !sheet::enabled() || !windows::combat_enabled() {
+            return None;
+        }
+        let dir =
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("TarkovStatsApp/Autoscreen");
+        fs::create_dir_all(&dir).ok()?;
+        let file = fs::File::create_new(dir.join(format!("{kind}-{}.png", end.timestamp_millis())))
+            .ok()?;
+        self.write_png(file)
+    }
+    fn write_png(&self, file: fs::File) -> Option<()> {
+        let mut enc =
+            png::Encoder::new(std::io::BufWriter::new(file), self.w as u32, self.h as u32);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header().ok()?.write_image_data(&self.gray).ok()?;
+        Some(())
+    }
+}
+pub struct Collector {
+    tx: Option<SyncSender<(Instant, Page)>>,
+    dropped: u32,
+    worker: thread::JoinHandle<Stats>,
+    next: Instant,
+    last_sent: Option<Instant>,
+    sent_badge: bool,
+    pub done: Arc<AtomicBool>,
+}
+impl Collector {
+    pub fn start(end: DateTime<Utc>, start: Instant) -> Self {
+        let (tx, rx) = sync_channel::<(Instant, Page)>(if trace::enabled() { 3 } else { 1 });
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let worker = thread::spawn(move || {
+            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                return Stats::default();
+            }
+            let mut session = layout::Session::default();
+            let mut flags = [false; 4];
+            let mut examples = 0;
+            let mut previous = Vec::new();
+            let readers = engines();
+            let mut count = 0;
+            let mut last_kind = "";
+            let mut coverage = (0, false, None);
+            let mut last_log = 0;
+            for (at, page) in rx {
+                if !windows::combat_enabled() {
+                    break;
+                }
+                count += 1;
+                if sheet::enabled() {
+                    if page.badge && !flags[2] {
+                        flags[2] = page.save_crop(end, "outcome").is_some();
+                    }
+                    // Keep a few distinct candidates even when the heading fails OCR.
+                    if examples < 6 && !page.badge {
+                        let ink: Vec<bool> =
+                            page.gray.iter().step_by(13).map(|p| *p < 95).collect();
+                        let bright = ink.iter().filter(|p| **p).count();
+                        if bright > ink.len() / 400
+                            && (previous.len() != ink.len()
+                                || ink.iter().zip(&previous).filter(|(a, b)| a != b).count()
+                                    > bright / 2)
+                            && page
+                                .save_crop(end, &format!("candidate-{examples}"))
+                                .is_some()
+                        {
+                            previous = ink;
+                            examples += 1;
+                        }
+                    }
+                }
+                let kind = session.observe(&page, &readers);
+                let elapsed = at.saturating_duration_since(start).as_millis();
+                if trace::enabled() && coverage != session.coverage() {
+                    coverage = session.coverage();
+                    diagnostic(format_args!(
+                        "list elapsed_ms={elapsed} unique={} scroll={} bottom={:?}",
+                        coverage.0, coverage.1, coverage.2
+                    ));
+                }
+                if trace::enabled()
+                    && (kind != last_kind || count == 1 || elapsed >= last_log + 5000)
+                {
+                    let state = if kind.is_empty() {
+                        "unclassified"
+                    } else {
+                        kind
+                    };
+                    diagnostic(format_args!(
+                        "page={state} elapsed_ms={elapsed} ready_ms={} latency_ms={}",
+                        start.elapsed().as_millis(),
+                        at.elapsed().as_millis()
+                    ));
+                    last_kind = kind;
+                    last_log = elapsed;
+                }
+                if let Some(i) = ["kills", "stats", "outcome", "end"]
+                    .iter()
+                    .position(|k| *k == kind)
+                    && !flags[i]
+                    && page.save_crop(end, kind).is_some()
+                {
+                    flags[i] = true;
+                }
+                if kind == "end" {
+                    finished.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            if trace::enabled()
+                && let Some(long) = session.strip_sheet()
+            {
+                long.save_crop(end, "list");
+            }
+            let stats = session.finish();
+            if trace::enabled() {
+                diagnostic(format_args!(
+                    "list_total={:?} classified_rows={}",
+                    stats.kills,
+                    stats.victims.len()
+                ));
+            }
+            diagnostic(format_args!(
+                "pages={count} rows={} metrics={} candidates={examples} crops={flags:?}",
+                stats.victims.len(),
+                stats.has_numbers()
+            ));
+            drop(readers);
+            unsafe {
+                winrt::Win32::System::WinRT::RoUninitialize();
+            }
+            stats
+        });
+        Self {
+            tx: Some(tx),
+            worker,
+            next: Instant::now(),
+            last_sent: None,
+            sent_badge: false,
+            dropped: 0,
+            done,
+        }
+    }
+    pub fn sample(
+        &mut self,
+        src: HDC,
+        r: RECT,
+        badge: bool,
+        signal: sheet::Signal,
+        at: Instant,
+        valid: impl FnOnce() -> bool,
+    ) -> &'static str {
+        // Preserve rapid page transitions while coalescing minor changes during scrolling.
+        let refresh = signal.refresh
+            && (signal.delta >= 450
+                || self
+                    .last_sent
+                    .is_none_or(|t| at.saturating_duration_since(t) >= Duration::from_millis(150)));
+        if (at < self.next && !refresh && (!badge || self.sent_badge))
+            || self.done.load(Ordering::Acquire)
+        {
+            return "skip";
+        }
+        self.next = at
+            + Duration::from_millis(if trace::enabled() && !refresh {
+                1000
+            } else {
+                300
+            });
+        if windows::combat_enabled()
+            && let Some(mut page) = unsafe { Page::copy(src, r) }
+            && valid()
+            && let Some(tx) = &self.tx
+        {
+            page.badge = badge;
+            if tx.try_send((at, page)).is_ok() {
+                self.last_sent = Some(at);
+                self.sent_badge |= badge;
+                return "queued";
+            }
+            self.dropped += 1;
+            return "full";
+        }
+        "no_header"
+    }
+    pub fn finish(mut self, app: &Shared, root: &Path, end: DateTime<Utc>, notify: bool) {
+        drop(self.tx.take());
+        diagnostic(format_args!("page_queue_drops={}", self.dropped));
+        let Ok(stats) = self.worker.join() else {
+            return;
+        };
+        if (!stats.has_numbers() && stats.victims.is_empty() && stats.fatal_hit.is_none())
+            || !windows::combat_enabled()
+        {
+            return;
+        }
+        let Ok(raids) = logs::scan(root) else { return };
+        let Some(raid) = matching_raid(&raids, end) else {
+            return;
+        };
+        if let Ok(mut state) = app.lock()
+            && crate::save(&mut state.db, vec![raid.clone()]).is_ok()
+            && let Ok(json) = serde_json::to_string(&stats)
+        {
+            let saved = state
+                .db
+                .execute(
+                    "INSERT INTO raid_combat(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE raid_combat.data<>excluded.data",
+                    [&raid.id, &json],
+                )
+                .is_ok_and(|n|n>0);
+            if saved && notify {
+                crate::chime::notify();
+            }
+            diagnostic(format_args!("combat_saved={saved}"));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "uses Windows OCR and a synthetic results table"]
+fn windows_pages() {
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let bmp = CreateBitmap(1920, 1080, 1, 32, std::ptr::null());
+        let old = SelectObject(dc, bmp);
+        let font = CreateFontW(
+            -32,
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            windows_sys::w!("Segoe UI"),
+        );
+        let prev = SelectObject(dc, font);
+        SetTextColor(dc, 0xffffff);
+        SetBkColor(dc, 0);
+        let readers = engines();
+        for (english, rows) in [
+            (
+                true,
+                [
+                    "RAID ENDED",
+                    "Kill list",
+                    "1   00:01:23   Player   USEC",
+                    "2   00:02:34   Second   BEAR",
+                ],
+            ),
+            (
+                false,
+                [
+                    "РЕЙД ОКОНЧЕН",
+                    "Израсходовано патронов   34",
+                    "Попаданий    12",
+                    "Пройдено     825 м",
+                ],
+            ),
+        ] {
+            PatBlt(dc, 0, 0, 1920, 1080, BLACKNESS);
+            for (i, s) in rows.iter().enumerate() {
+                let chars: Vec<_> = s.encode_utf16().collect();
+                TextOutW(
+                    dc,
+                    600,
+                    35 + i as i32 * 85,
+                    chars.as_ptr(),
+                    chars.len() as i32,
+                );
+            }
+            let page = Page::copy(
+                dc,
+                RECT {
+                    right: 1920,
+                    bottom: 1080,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let success = readers.iter().any(|reader| {
+                let lines = page.lines(reader).unwrap();
+                let stats = Stats::parse(&lines);
+                println!("{lines:?} {stats:?}");
+                if english {
+                    stats.victims == ["USEC", "BEAR"]
+                } else {
+                    stats.shots == Some(34) && stats.hits == Some(12) && stats.meters == Some(825)
+                }
+            });
+            assert!(success)
+        }
+        SelectObject(dc, prev);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        drop(readers);
+        winrt::Win32::System::WinRT::RoUninitialize();
+    }
+}
+
+mod layout;
+
+mod digits;
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct Screen {
+    pub role: Option<&'static str>,
+    pub seconds: Option<u32>,
+}
+
+// The result header combines a level emblem and a gold EXP tag for a PMC.
+// A scav has a silver EXP tag and no level. Never infer a scav from absence alone.
+fn role(pixels: &[u8], w: usize, h: usize) -> Option<&'static str> {
+    let mut emblem = 0;
+    let mut gold = 0;
+    let mut silver = 0;
+    let sample = |x: usize, y: usize| {
+        let i = 4 * ((y * h / 907) * w + x * w / 1512);
+        (pixels[i + 2], pixels[i + 1], pixels[i])
+    };
+    for y in 130..221 {
+        for x in 466..661 {
+            let (r, g, b) = sample(x, y);
+            emblem += i32::from(r.max(g).max(b) > 100);
+        }
+    }
+    for y in 731..765 {
+        for x in 660..751 {
+            let (r, g, b) = sample(x, y);
+            gold += i32::from(r > 110 && r.saturating_sub(b) > 45 && g > b);
+            silver += i32::from(r.min(g).min(b) > 112 && r.max(g).max(b) - r.min(g).min(b) < 40);
+        }
+    }
+    match (emblem, gold, silver) {
+        (1100.., 250.., _) => Some("pmc"),
+        (0..=300, 0..=60, 350..) => Some("scav"),
+        _ => None,
+    }
+}
+pub(super) fn screen(dc: HDC, r: RECT) -> Screen {
+    let mut info = Screen::default();
+    if let Some(p) = unsafe { Page::sample(dc, r, Some(&mut info)) } {
+        info.seconds = p.numbers().0;
+    }
+    info
+}

@@ -10,8 +10,19 @@ pub struct Raid {
     pub map: &'static str,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub metrics: Metrics,
+    #[serde(skip)]
+    pub estimated_end: Option<DateTime<Utc>>,
     pub reconnects: u32,
     pub fast_reconnects: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Metrics {
+    pub mode: Option<&'static str>,
+    pub preparation: Option<i64>,
+    pub network: Option<(f64, u32, u32)>,
 }
 
 pub fn map_name(value: &str) -> Option<&'static str> {
@@ -39,13 +50,15 @@ enum Event {
         map: &'static str,
         initial: bool,
         fast: bool,
+        estimate: Option<DateTime<Utc>>,
+        metrics: Metrics,
     },
     End,
 }
 
 type Record = (DateTime<Utc>, String, Event);
 
-fn timestamp(line: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn timestamp(line: &str) -> Option<DateTime<Utc>> {
     let (value, _) = line.split_once('|')?;
     if let Ok(date) = DateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f %:z") {
         return Some(date.with_timezone(&Utc));
@@ -73,8 +86,65 @@ fn short_id(value: &str) -> bool {
     value.len() == 6 && value.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum LocalEvent {
+    Start,
+    End,
+}
+
+pub(crate) fn local_request(line: &str) -> Option<(DateTime<Utc>, LocalEvent)> {
+    let (_, request) = line.split_once("|backend|---> Request ")?;
+    let url = request
+        .split_once("URL: ")?
+        .1
+        .trim_end()
+        .strip_suffix('.')?;
+    let event = if url.ends_with("/client/match/local/start") {
+        LocalEvent::Start
+    } else if url.ends_with("/client/match/local/end") {
+        LocalEvent::End
+    } else {
+        return None;
+    };
+    Some((timestamp(line)?, event))
+}
+
+fn preset_map(msg: &str) -> Option<&'static str> {
+    let name = msg
+        .strip_prefix("scene preset path:maps/")?
+        .split(['.', '/'])
+        .next()?;
+    match name.strip_suffix("_preset").unwrap_or(name) {
+        "factory_day" | "factory_night" => Some("factory"),
+        "shopping_mall" => Some("interchange"),
+        name => map_name(name),
+    }
+}
+
 fn application(contents: &str, records: &mut Vec<Record>) {
+    application_with_local(contents, &[], records);
+}
+
+#[cfg(windows)]
+pub(crate) fn has_local_end(app: &str, backend: &str, end: DateTime<Utc>) -> bool {
+    let events: Vec<_> = backend.lines().filter_map(local_request).collect();
+    let mut records = Vec::new();
+    application_with_local(app, &events, &mut records);
+    records
+        .iter()
+        .any(|(t, _, e)| *t == end && matches!(e, Event::End))
+}
+
+fn application_with_local(
+    contents: &str,
+    local: &[(DateTime<Utc>, LocalEvent)],
+    records: &mut Vec<Record>,
+) {
+    let mut preset = None;
+    let mut server = false;
     let mut matched = false;
+    let mut matched_at = None;
+    let mut mode = None;
     let mut current = None;
     for line in contents.lines() {
         let Some((_, msg)) = line.split_once("|application|") else {
@@ -83,8 +153,23 @@ fn application(contents: &str, records: &mut Vec<Record>) {
         let msg = msg.trim_start();
         if msg.starts_with("MatchingCompleted:") {
             matched = true;
+            preset = None;
+            server = false;
+            matched_at = timestamp(line);
+        }
+        if let Some(value) = msg.strip_prefix("Session mode: ") {
+            mode = match value.trim() {
+                "Regular" => Some("Regular"),
+                "Pve" | "PvE" | "PVE" => Some("Pve"),
+                "PvpSeason" => Some("PvpSeason"),
+                _ => None,
+            };
+        }
+        if matched && msg.starts_with("scene preset path:maps/") {
+            preset = preset_map(msg);
         }
         if msg.contains(" profileStatus") {
+            server = true;
             current = None;
             if let Some(id) = field(msg, "shortId:").filter(|id| short_id(id))
                 && let Some(map) = field(msg, "Location:")
@@ -105,10 +190,118 @@ fn application(contents: &str, records: &mut Vec<Record>) {
                         map,
                         initial: matched && !fast,
                         fast,
+                        estimate: None,
+                        metrics: Metrics {
+                            mode,
+                            preparation: matched_at
+                                .map(|t| (time - t).num_seconds())
+                                .filter(|s| (0..3600).contains(s)),
+                            network: None,
+                        },
                     },
                 ));
+            } else if !server
+                && mode == Some("Pve")
+                && let (Some(map), Some(start), Some(time)) = (preset, matched_at, timestamp(line))
+                && (0..3600).contains(&(time - start).num_seconds())
+                && let Some(&(requested, LocalEvent::Start)) =
+                    local.iter().rev().find(|(t, _)| *t <= time)
+                && requested >= start
+            {
+                let key = format!("local/{map}/{}", requested.timestamp_millis());
+                records.push((
+                    time,
+                    key.clone(),
+                    Event::Start {
+                        map,
+                        initial: true,
+                        fast: false,
+                        estimate: None,
+                        metrics: Metrics {
+                            mode,
+                            preparation: Some((time - start).num_seconds()),
+                            network: None,
+                        },
+                    },
+                ));
+                if let Some(&(end, LocalEvent::End)) = local.iter().find(|(t, _)| *t > time) {
+                    records.push((end, key, Event::End));
+                }
             }
             matched = false;
+            matched_at = None;
+        }
+    }
+}
+
+// A disconnect alone can mean a timeout or a reconnect. Only use
+// a complete client-initiated shutdown around one start in this game session.
+fn network_estimates(contents: &str, records: &mut [Record]) {
+    let mut connection = None;
+    let mut shutdown = None;
+    let mut clean = false;
+    for line in contents.lines() {
+        let Some((_, msg)) = line.split_once("|network-connection|") else {
+            continue;
+        };
+        let Some((kind, rest)) = msg.split_once(" (address: ") else {
+            continue;
+        };
+        let address = rest.split([',', ')']).next().unwrap_or_default();
+        if kind == "Connect" {
+            connection = timestamp(line).map(|time| (time, address));
+            shutdown = None;
+            clean = false;
+            continue;
+        }
+        let Some((begin, peer)) = connection else {
+            continue;
+        };
+        if peer != address || peer.is_empty() {
+            continue;
+        }
+        match kind {
+            "Disconnect" => shutdown = timestamp(line),
+            "Enter to the 'Disconnected' state" => {
+                clean = shutdown.is_some() && rest.ends_with(", reason: 0)");
+            }
+            "Statistics" => {
+                connection = None;
+                let (Some(stop), Some(end)) = (shutdown, timestamp(line)) else {
+                    continue;
+                };
+                if !clean || end < stop || (end - stop).num_milliseconds() > 2000 {
+                    continue;
+                }
+                let mut candidates = records.iter_mut().filter(|(t, _, event)| {
+                    matches!(event, Event::Start { .. }) && begin <= *t && *t < stop
+                });
+                if let Some((
+                    _,
+                    _,
+                    Event::Start {
+                        estimate, metrics, ..
+                    },
+                )) = candidates.next()
+                    && candidates.next().is_none()
+                {
+                    *estimate = Some(end);
+                    let value = |key: &str| {
+                        rest.split_once(key)
+                            .map(|(_, v)| v.split([',', ')']).next().unwrap_or("").trim())
+                    };
+                    if let (Some(rtt), Some(sent), Some(received)) = (
+                        value("rtt:")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|r| r.is_finite() && *r >= 0.),
+                        value("sent:").and_then(|v| v.parse().ok()),
+                        value("received:").and_then(|v| v.parse().ok()),
+                    ) {
+                        metrics.network = Some((rtt, sent, received));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -141,6 +334,13 @@ fn notifications(contents: &str, records: &mut Vec<Record>) {
 }
 
 pub fn scan(root: &Path) -> io::Result<Vec<Raid>> {
+    scan_files(root, |_, _| {})
+}
+
+pub fn scan_files(
+    root: &Path,
+    mut processed: impl FnMut(&fs::DirEntry, &fs::Metadata),
+) -> io::Result<Vec<Raid>> {
     let mut records = Vec::new();
     for dir in fs::read_dir(root)? {
         let dir = dir?;
@@ -150,6 +350,8 @@ pub fn scan(root: &Path) -> io::Result<Vec<Raid>> {
         let mut files = fs::read_dir(dir.path())?.collect::<io::Result<Vec<_>>>()?;
         files.sort_by_key(|file| file.file_name());
         let mut apps = String::new();
+        let mut network = String::new();
+        let mut backend = Vec::new();
         for file in files {
             if !file.file_type()?.is_file() {
                 continue;
@@ -161,16 +363,56 @@ pub fn scan(root: &Path) -> io::Result<Vec<Raid>> {
                 continue;
             }
             if family.starts_with("application_") {
-                apps.push_str(&String::from_utf8_lossy(&fs::read(file.path())?));
+                let metadata = file.metadata()?;
+                let contents = fs::read(file.path())?;
+                if contents.ends_with(b"\n")
+                    && contents
+                        .windows(b"|application|".len())
+                        .any(|line| line == b"|application|")
+                {
+                    processed(&file, &metadata);
+                }
+                apps.push_str(&String::from_utf8_lossy(&contents));
                 apps.push('\n');
+            } else if family.starts_with("backend_") {
+                backend.push(file.path());
+            } else if family.starts_with("network-connection_") {
+                // Optional evidence only. Never mark network logs for cleanup.
+                if let Ok(bytes) = fs::read(file.path()) {
+                    network.push_str(&String::from_utf8_lossy(&bytes));
+                    network.push('\n');
+                }
             } else if family.starts_with("push-notifications_") {
-                notifications(
-                    &String::from_utf8_lossy(&fs::read(file.path())?),
-                    &mut records,
-                );
+                let metadata = file.metadata()?;
+                let contents = fs::read(file.path())?;
+                let previous = records.len();
+                notifications(&String::from_utf8_lossy(&contents), &mut records);
+                if records.len() > previous && contents.ends_with(b"\n") {
+                    processed(&file, &metadata);
+                }
             }
         }
-        application(&apps, &mut records);
+        let first = records.len();
+        if apps.lines().any(|l| {
+            l.split_once("|application|Session mode: ")
+                .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("Pve"))
+        }) {
+            let mut local = Vec::new();
+            for path in backend {
+                if let Ok(bytes) = fs::read(path) {
+                    local.extend(
+                        String::from_utf8_lossy(&bytes)
+                            .lines()
+                            .filter_map(local_request),
+                    );
+                }
+            }
+            local.sort_by_key(|e| e.0);
+            application_with_local(&apps, &local, &mut records);
+        } else {
+            application(&apps, &mut records);
+        }
+        network_estimates(&network, &mut records[first..]);
     }
     Ok(assemble(records))
 }
@@ -182,7 +424,11 @@ fn assemble(mut records: Vec<Record>) -> Vec<Raid> {
     for (time, key, event) in records {
         match event {
             Event::Start {
-                map, initial: true, ..
+                map,
+                initial: true,
+                estimate,
+                metrics,
+                ..
             } => {
                 if active.get(&key).is_some_and(|(_, last)| *last == time) {
                     continue;
@@ -196,7 +442,9 @@ fn assemble(mut records: Vec<Record>) -> Vec<Raid> {
                     id,
                     map,
                     started_at: time,
+                    metrics,
                     ended_at: None,
+                    estimated_end: estimate.filter(|end| (*end - time).num_hours() < 3),
                     reconnects: 0,
                     fast_reconnects: 0,
                 });
@@ -205,6 +453,8 @@ fn assemble(mut records: Vec<Record>) -> Vec<Raid> {
                 map,
                 initial: false,
                 fast,
+                estimate,
+                metrics,
             } => {
                 if let Some((index, last)) = active.get_mut(&key)
                     && *last < time
@@ -213,6 +463,9 @@ fn assemble(mut records: Vec<Record>) -> Vec<Raid> {
                     && raids[*index].map == map
                 {
                     *last = time;
+                    raids[*index].metrics.network = metrics.network;
+                    raids[*index].estimated_end =
+                        estimate.filter(|end| (*end - raids[*index].started_at).num_hours() < 3);
                     raids[*index].reconnects += 1;
                     raids[*index].fast_reconnects += u32::from(fast);
                 }
@@ -223,6 +476,7 @@ fn assemble(mut records: Vec<Record>) -> Vec<Raid> {
                     && (time - raids[*index].started_at).num_hours() < 3
                 {
                     raids[*index].ended_at = Some(time);
+                    raids[*index].estimated_end = None;
                 }
             }
         }
@@ -233,6 +487,83 @@ fn assemble(mut records: Vec<Record>) -> Vec<Raid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_then_server_pve() {
+        let app = "2026-12-29 01:11:08.852|1|Info|application|Session mode: Pve
+2026-12-29 01:11:35.320|1|Info|application|MatchingCompleted:0
+2026-12-29 01:11:36.583|1|Info|application|scene preset path:maps/factory_day_preset.bundle
+2026-12-29 01:12:16.983|1|Info|application|GameStarted:29
+2026-12-29 01:14:22.349|1|Info|application|MatchingCompleted:0
+2026-12-29 01:14:23.776|1|Info|application|scene preset path:maps/woods_preset.bundle
+2026-12-29 01:14:36.100|1|Info|application|TRACE-NetworkGameCreate profileStatus : Location: Woods, shortId: 'DEMO01'
+2026-12-29 01:14:58.828|1|Info|application|GameStarted:1";
+        let backend="2026-12-29 01:11:52.250|1|Info|backend|---> Request HTTPS, id [78]: URL: https://example.test/client/match/local/start.
+2026-12-29 01:11:52.756|1|Info|backend|<--- Response HTTPS, id [78]: URL: https://example.test/client/match/local/start,
+2026-12-29 01:13:41.831|1|Info|backend|---> Request HTTPS, id [85]: URL: https://example.test/v2/client/match/local/end.
+2026-12-29 01:13:42.455|1|Info|backend|<--- Response HTTPS, id [85]: URL: https://example.test/v2/client/match/local/end,";
+        let events: Vec<_> = backend.lines().filter_map(local_request).collect();
+        assert_eq!(events.len(), 2);
+        let parse = |text: &str, ev: &[_]| {
+            let mut records = vec![];
+            application_with_local(text, ev, &mut records);
+            assemble(records)
+        };
+        let raids = parse(app, &events);
+        assert_eq!(raids.len(), 2);
+        assert_eq!(raids[0].map, "factory");
+        assert_eq!(raids[0].ended_at, Some(events[1].0));
+        assert_eq!(raids[1].map, "woods");
+        assert!(raids[1].ended_at.is_none());
+        assert!(raids.iter().all(|r| r.metrics.mode == Some("Pve")));
+        assert_eq!(parse(app, &[])[0].id, raids[1].id);
+        assert_eq!(parse(app, &events[..1])[0].id, raids[0].id);
+        assert_eq!(parse(&app.replace("Pve", "PvpSeason"), &events).len(), 1);
+    }
+
+    #[test]
+    fn only_a_clean_matching_connection_can_estimate_an_end() {
+        let start = timestamp("2026-12-04 10:01:00.000|").unwrap();
+        let log = "2026-12-04 10:00:00.000|1|Info|network-connection|Connect (address: demo)
+2026-12-04 10:04:00.000|1|Info|network-connection|Disconnect (address: demo)
+2026-12-04 10:04:00.000|1|Info|network-connection|Enter to the 'Disconnected' state (address: demo, reason: 0)
+2026-12-04 10:04:00.001|1|Info|network-connection|Statistics (address: demo, rtt: 16.25, sent: 100, received: 256)";
+        let record = || {
+            (
+                start,
+                "DEMO01".into(),
+                Event::Start {
+                    map: "labs",
+                    initial: true,
+                    fast: false,
+                    estimate: None,
+                    metrics: Metrics::default(),
+                },
+            )
+        };
+        let mut records = vec![record()];
+        network_estimates(log, &mut records);
+        let raid = assemble(records).remove(0);
+        assert!(raid.ended_at.is_none());
+        assert_eq!(raid.metrics.network, Some((16.25, 100, 256)));
+        assert_eq!(
+            (raid.estimated_end.unwrap() - start).num_milliseconds(),
+            180001
+        );
+        for bad in [
+            log.replace("reason: 0", "reason: 2"),
+            log.replace("|Disconnect", "|Receive disconnect"),
+            log.replace("demo, rtt", "other, rtt"),
+            log.replace("10:04:00.001", "10:05:00.001"),
+        ] {
+            let mut records = vec![record()];
+            network_estimates(&bad, &mut records);
+            assert!(assemble(records)[0].estimated_end.is_none());
+        }
+        let mut records = vec![record(), record()];
+        network_estimates(log, &mut records);
+        assert!(assemble(records)[0].estimated_end.is_none());
+    }
 
     #[test]
     fn two_reconnects_across_sessions_are_one_raid() {

@@ -1,6 +1,23 @@
+mod journal;
+mod scroll;
+mod update;
+use journal::*;
+use update::{UPDATE, Updates};
+mod render;
+mod tray;
+pub(crate) fn update_tray() {
+    unsafe {
+        let h = FindWindowW(CLASS, ptr::null());
+        if !h.is_null() {
+            PostMessageW(h, tray::CHANGED, 0, 0);
+        }
+    }
+}
+use render::{Canvas, Layer, dip, draw_switch, fill, frame, logical, px, rounded};
 use std::{cell::RefCell, collections::BTreeMap, ptr};
+use windows_sys::Win32::UI::HiDpi::*;
 
-use chrono::{DateTime, Days, Local};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -9,7 +26,12 @@ use windows_sys::{
             Gdi::*,
         },
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+        UI::{
+            Controls::*,
+            Input::KeyboardAndMouse::{GetFocus, SetFocus as native_focus},
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
     },
     w,
 };
@@ -24,10 +46,197 @@ const INPUT: u32 = 0x151717;
 const BORDER: u32 = 0x2e3030;
 const TEXT: u32 = 0xf2f5f5;
 const MUTED: u32 = 0x929898;
+const SEASON: u16 = 183;
 const PERIOD: u16 = 101;
-const MAP: u16 = 102;
-const EXIT: u16 = 103;
+const MODE: u16 = 123;
+const STYLE: u16 = 128;
+const ENGLISH: u16 = 129;
+const NETWORK: u16 = 130;
+const ARENA: usize = 4;
+const MODES: [&str; 5] = ["", "Regular", "PvpSeason", "Pve", "Arena"];
+const GREEN: u32 = 0x8cc961;
+const ORANGE: u32 = 0x499df4;
+const RED: u32 = 0x6265ed;
+
+#[derive(Default, Copy, Clone)]
+struct Stats {
+    counts: [u32; 5],
+    kills: u32,
+    known_kills: u32,
+    approx: bool,
+    raids: u32,
+    deaths: u32,
+    wins: u32,
+    losses: u32,
+    seconds: i64,
+    timed: u32,
+}
+impl Stats {
+    fn add(&mut self, r: &RaidRow, length: Option<i64>) {
+        self.raids += 1;
+        if let Some(i) = outcome_index(r) {
+            self.counts[i] += 1;
+        }
+        if let Some(k) = r.combat.as_ref().and_then(|c| c.kills) {
+            self.kills += k;
+            self.known_kills += 1;
+        }
+        if length.is_some() && actual(r).is_none() {
+            self.approx = true;
+        }
+        if let Some(m) = &r.arena {
+            self.deaths += m.deaths;
+        }
+        match r.outcome.as_deref() {
+            Some("survived") => self.wins += 1,
+            Some("killed" | "missing" | "runner" | "left") => self.losses += 1,
+            _ => {}
+        }
+        if let Some(t) = length {
+            self.seconds += t;
+            self.timed += 1;
+        }
+    }
+    fn rate(self) -> String {
+        let known = self.wins + self.losses;
+        if known == 0 {
+            "—".into()
+        } else {
+            format!("{:.0}%", 100. * self.wins as f64 / known as f64)
+        }
+    }
+    fn color(self) -> u32 {
+        let known = self.wins + self.losses;
+        if known == 0 {
+            return 0xbeb9b5;
+        }
+        let [w, d, r, m, l] = self.counts;
+        let pairs = w.min(d);
+        let weights = [
+            (w - pairs, GREEN),
+            (d - pairs, RED),
+            (2 * pairs, ORANGE),
+            (r, 0xffffff),
+            (m, MISSING),
+            (l, YELLOW),
+        ];
+        let channel = |i: u32| {
+            (weights
+                .iter()
+                .map(|(n, c)| n * ((c >> i) & 255))
+                .sum::<u32>()
+                / known)
+                << i
+        };
+        channel(0) | channel(8) | channel(16)
+    }
+}
+
+fn rank_maps(
+    stats: &BTreeMap<String, Stats>,
+    mode: usize,
+    chosen: Option<&str>,
+) -> Vec<(String, u32)> {
+    let mut counts: BTreeMap<_, _> = stats
+        .iter()
+        .map(|(slug, v)| (slug.clone(), v.raids))
+        .collect();
+    // Keep the complete PvE catalogue. Short lists retain the remaining maps at the bottom.
+    if mode != ARENA && (mode == 3 || counts.len() < 5) {
+        for (slug, _, _) in MAPS {
+            counts.entry((*slug).to_owned()).or_default();
+        }
+    }
+    if let Some(slug) = chosen {
+        counts.entry(slug.to_owned()).or_default();
+    }
+    let mut maps: Vec<_> = counts.into_iter().collect();
+    maps.sort_by(|(a, ac), (b, bc)| bc.cmp(ac).then_with(|| label(a).cmp(label(b))));
+    maps
+}
+fn list_label(style: usize) -> &'static str {
+    [
+        text("Компактно", "Compact"),
+        text("С картами", "With maps"),
+        text("Подробно", "Detailed"),
+    ][style]
+}
+fn mode_name(i: usize) -> &'static str {
+    [
+        text("Все режимы", "All modes"),
+        "PvP",
+        text("PvP сезон", "PvP season"),
+        "PvE",
+        "Arena",
+    ][i]
+}
+fn mode_label(r: &RaidRow) -> &'static str {
+    MODES
+        .iter()
+        .position(|m| Some(*m) == r.mode.as_deref())
+        .map(mode_name)
+        .unwrap_or("—")
+}
+fn result_label(r: &RaidRow) -> &'static str {
+    match r.outcome.as_deref() {
+        Some("survived") => text("Выжил", "Survived"),
+        Some("killed") => text("Убит", "Killed"),
+        Some("runner") => text("Пробежка", "Run-through"),
+        Some("left") => text("Дезертир", "Left raid"),
+        Some("missing") => text("Пропал без вести", "Missing in action"),
+        _ => text("Неизвестно", "Unknown"),
+    }
+}
 const SITE: u16 = 104;
+const HISTORY: u16 = 105;
+const MAPS_LIST: u16 = 106;
+const HOME: u16 = 107;
+const SETTINGS: u16 = 108;
+const ALL_DAYS: u16 = 109;
+const PROFILE: u16 = 110;
+const AUTOSTART: u16 = 111;
+const SYNC: u16 = 112;
+const LANGUAGE: u16 = 113;
+const UNINSTALL: u16 = 114;
+const QUIT: u16 = 115;
+const CLEANUP: u16 = 116;
+const RETENTION: u16 = 117;
+const OCR: u16 = 118;
+const COMBAT: u16 = 131;
+const BG_CAPTURE: u16 = 132;
+const BORDERLESS: u16 = 133;
+
+const TO_TRAY: u16 = 134;
+const NOTIFY_SAVED: u16 = 135;
+const QUIETER: u16 = 136;
+const TEST_SOUND: u16 = 137;
+const LOUDER: u16 = 138;
+const BACK: u16 = 119;
+const PREV: u16 = 120;
+const NEXT: u16 = 121;
+const DENSITY: u16 = 122;
+
+const FADE: usize = 3;
+const FIRST_DAY: u16 = 200;
+const CALENDAR_DAYS: usize = 42;
+const MAP_TILE_BYTES: usize = 40 * 30 * 4;
+const MAP_TILES: &[u8] = include_bytes!("../assets/map-thumbnails/tiles.bgra");
+const TILE_MAPS: &[&str] = &[
+    "",
+    "streets",
+    "woods",
+    "customs",
+    "labs",
+    "factory",
+    "interchange",
+    "shoreline",
+    "reserve",
+    "lighthouse",
+    "ground-zero",
+    "terminal",
+    "icebreaker",
+    "labyrinth",
+];
 
 thread_local! {
     static UI: RefCell<Option<Journal>> = const { RefCell::new(None) };
@@ -51,21 +260,73 @@ const MAPS: &[(&str, &str, &str)] = &[
 
 struct Journal {
     data: Shared,
+    demo: bool,
     keep_running: bool,
     raids: Vec<RaidRow>,
     status: String,
-    totals: [String; 3],
+    summary: [Stats; 3],
     period: HWND,
-    map: HWND,
-    exit: HWND,
+    season_picker: HWND,
+    season_start: NaiveDate,
+    role: usize,
+    base_mode: usize,
+    month: NaiveDate,
+    extra: [HWND; 10],
+    update_button: HWND,
+    updates: Updates,
+    manual_check: bool,
+    hover: Option<usize>,
+    slide: Option<(std::time::Instant, i32)>,
+    kill_page: usize,
+    chosen: Option<String>,
+    modes: [HWND; 5],
+    has_arena: bool,
+    design: usize,
+    switch_design: HWND,
+    mode: usize,
     site: HWND,
+    home: HWND,
+    settings: HWND,
+    all_days: HWND,
+    profile: HWND,
+    calendar: Vec<HWND>,
+    setting_buttons: [HWND; 15],
+    english: HWND,
+    network: HWND,
+    expanded: bool,
+
+    account: &'static str,
+    retention: HWND,
+    sync: bool,
+    cleanup: bool,
+    ocr: bool,
+    combat: bool,
+    background: bool,
+    borderless: bool,
+    close_to_tray: bool,
+    notify: bool,
+    volume: u32,
+    settings_open: bool,
+    selected_day: Option<NaiveDate>,
+    calendar_start: NaiveDate,
+    today: NaiveDate,
+    calendar_counts: BTreeMap<NaiveDate, Stats>,
+    ranked_maps: Vec<(String, u32)>,
+    map_stats: BTreeMap<String, Stats>,
+    bars: [HWND; 2],
     history: HWND,
+    entries: Vec<usize>,
+    detail: Option<String>,
+    nav: [HWND; 3],
+    density: HWND,
+    style: usize,
+    rowsize: [HIMAGELIST; 3],
+
+    fade: Option<(std::time::Instant, bool)>,
     maps: HWND,
-    background: HBRUSH,
-    panel: HBRUSH,
-    input: HBRUSH,
-    border: HBRUSH,
     font: HFONT,
+    small: HFONT,
+    heading: HFONT,
     bold: HFONT,
     title: HFONT,
 }
@@ -73,15 +334,12 @@ struct Journal {
 impl Drop for Journal {
     fn drop(&mut self) {
         unsafe {
-            for object in [
-                self.background,
-                self.panel,
-                self.input,
-                self.border,
-                self.font,
-                self.bold,
-                self.title,
-            ] {
+            for list in self.rowsize {
+                if list != 0 {
+                    ImageList_Destroy(list);
+                }
+            }
+            for object in [self.font, self.small, self.heading, self.bold, self.title] {
                 DeleteObject(object);
             }
         }
@@ -93,6 +351,12 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn label(key: &str) -> &str {
+    match key {
+        "arena-bay5" => return "Bay 5",
+        "arena-bowl" => return "Bowl",
+        "arena-autoservice" => return text("Автосервис", "Auto Service"),
+        _ => {}
+    }
     MAPS.iter()
         .find(|(slug, _, _)| *slug == key)
         .map_or(key, |(_, ru, en)| text(ru, en))
@@ -126,6 +390,14 @@ pub fn run(
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let class_name = if demo { w!("TarkovStatsDemoV3") } else { CLASS };
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        render::set_dpi(GetDpiForSystem());
+        render::init().map_err(|_| {
+            text(
+                "Не удалось запустить Direct2D",
+                "Direct2D initialization failed",
+            )
+        })?;
         let installed_icon = std::env::current_exe().ok().and_then(|path| {
             let icon = path.with_file_name("tarkov-stats.ico");
             use std::os::windows::ffi::OsStrExt;
@@ -156,17 +428,21 @@ pub fn run(
         }
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES,
         });
         let window = CreateWindowExW(
-            0,
+            if demo && !visible {
+                WS_EX_NOACTIVATE
+            } else {
+                0
+            },
             class_name,
             wide(text("Tarkov Stats — Мои рейды", "Tarkov Stats — My raids")).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1080,
-            740,
+            px(1080),
+            px(740),
             ptr::null_mut(),
             ptr::null_mut(),
             instance,
@@ -178,6 +454,7 @@ pub fn run(
                 "Could not open the Tarkov Stats journal.",
             ));
         }
+        render::set_dpi(GetDpiForWindow(window));
         let dark: i32 = 1;
         DwmSetWindowAttribute(
             window,
@@ -185,21 +462,84 @@ pub fn run(
             (&dark as *const i32).cast(),
             size_of::<i32>() as u32,
         );
-        let mut journal = Journal::new(window, instance, data, keep_running)?;
+        let mut journal = Journal::new(window, instance, data, keep_running, demo)?;
+        journal.check_on_open();
         journal.refresh(window);
+        journal.filter(window);
         journal.layout(window);
-        let first = journal.period;
+        let first = journal.extra[0];
+        if visible {
+            journal.fade_window(window, false);
+        }
         UI.with(|ui| *ui.borrow_mut() = Some(journal));
+        if !demo {
+            tray::install(window, class.hIcon);
+        }
         SetTimer(window, 1, 2000, None);
+
         if visible {
             ShowWindow(window, SW_SHOWNORMAL);
-            SetFocus(first);
+            focus_control(first);
         }
         let mut message = MSG::default();
         loop {
             let result = GetMessageW(&mut message, ptr::null_mut(), 0, 0);
             if result <= 0 {
                 break;
+            }
+            if message.message == WM_KEYDOWN {
+                if message.wParam == 27
+                    && UI.with(|ui| {
+                        ui.borrow()
+                            .as_ref()
+                            .is_some_and(|j| j.settings_open || j.detail.is_some())
+                    })
+                {
+                    SendMessageW(window, WM_COMMAND, BACK as usize, 0);
+                    continue;
+                }
+                if message.wParam == 13 && GetDlgCtrlID(message.hwnd) == HISTORY as i32 {
+                    let i = SendMessageW(
+                        message.hwnd,
+                        LVM_GETNEXTITEM,
+                        usize::MAX,
+                        LVNI_FOCUSED as LPARAM,
+                    );
+                    UI.with(|ui| {
+                        if let Some(j) = ui.borrow_mut().as_mut() {
+                            j.open_raid(window, i.max(0) as usize);
+                        }
+                    });
+                    continue;
+                }
+                let id = GetDlgCtrlID(message.hwnd) as u16;
+                let step = match message.wParam as u32 {
+                    0x25 => -1,
+                    0x27 => 1,
+                    0x26 => -7,
+                    0x28 => 7,
+                    _ => 0,
+                };
+                if step != 0 && matches!(id, BACK | NEXT | PREV | NETWORK | KPREV | KNEXT) {
+                    SendMessageW(
+                        window,
+                        WM_COMMAND,
+                        if step < 0 { PREV } else { NEXT } as usize,
+                        0,
+                    );
+                    continue;
+                }
+                if (FIRST_DAY..FIRST_DAY + CALENDAR_DAYS as u16).contains(&id)
+                    && step != 0
+                    && UI.with(|ui| {
+                        ui.borrow_mut().as_mut().is_some_and(|ui| {
+                            ui.select_day(window, i32::from(id - FIRST_DAY) + step);
+                            true
+                        })
+                    })
+                {
+                    continue;
+                }
             }
             if IsDialogMessageW(window, &message) == 0 {
                 TranslateMessage(&message);
@@ -220,19 +560,83 @@ unsafe extern "system" fn handle_message(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    if wp == 0 && matches!(message, WM_DRAWITEM | WM_MEASUREITEM) && tray::menu_draw(message, lp) {
+        return 1;
+    }
+    if tray::handle(window, message, wp, lp) {
+        return 0;
+    }
     if message == WM_DESTROY {
         unsafe { PostQuitMessage(0) };
         return 0;
     }
-    if message == WM_GETMINMAXINFO {
-        let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
-        info.ptMinTrackSize = POINT { x: 470, y: 545 };
+    if message == WM_DPICHANGED {
+        let dpi = (wp & 0xffff) as u32;
+        render::set_dpi(dpi);
+        let r = unsafe { *(lp as *const RECT) };
+        UI.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(ui) = state.as_mut()
+            {
+                unsafe {
+                    for h in [ui.history, ui.maps] {
+                        SendMessageW(h, LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
+                    }
+                    for list in ui.rowsize {
+                        if list != 0 {
+                            ImageList_Destroy(list);
+                        }
+                    }
+                    ui.rowsize = row_lists();
+                    for h in [ui.retention, ui.period] {
+                        SendMessageW(h, CB_SETITEMHEIGHT, usize::MAX, px(31) as LPARAM);
+                        SendMessageW(h, CB_SETITEMHEIGHT, 0, px(24) as LPARAM);
+                    }
+                }
+            }
+        });
+        unsafe {
+            SetWindowPos(
+                window,
+                ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         return 0;
     }
-    if message == WM_MEASUREITEM && matches!(wp as u16, PERIOD | MAP) {
+    if message == WM_GETMINMAXINFO {
+        let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
+        info.ptMinTrackSize = POINT {
+            x: px(490),
+            y: px(700),
+        };
+        return 0;
+    }
+    if message == WM_MEASUREITEM && matches!(wp as u16, PERIOD | RETENTION) {
         let measure = unsafe { &mut *(lp as *mut MEASUREITEMSTRUCT) };
-        measure.itemHeight = 24;
+        measure.itemHeight = px(24) as u32;
         return 1;
+    }
+    // A window can synchronously ask for a paint while controls are being hidden.
+    // Always supply a dark brush even before the journal is available.
+    if message == WM_ERASEBKGND {
+        return 1;
+    }
+    if matches!(
+        message,
+        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX
+    ) {
+        unsafe {
+            let dc = wp as HDC;
+            SetTextColor(dc, TEXT);
+            SetBkColor(dc, INPUT);
+            SetDCBrushColor(dc, INPUT);
+            return GetStockObject(DC_BRUSH) as LRESULT;
+        }
     }
     UI.with(|slot| {
         if let Ok(mut ui) = slot.try_borrow_mut()
@@ -241,13 +645,18 @@ unsafe extern "system" fn handle_message(
         {
             return result;
         }
-        if message == WM_ERASEBKGND {
-            return 1;
-        }
         unsafe { DefWindowProcW(window, message, wp, lp) }
     })
 }
 
+unsafe fn focus_control(control: HWND) {
+    unsafe {
+        let root = GetAncestor(control, GA_ROOT);
+        if GetWindowLongW(root, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0 {
+            native_focus(control);
+        }
+    }
+}
 fn child(
     parent: HWND,
     instance: HINSTANCE,
@@ -261,7 +670,7 @@ fn child(
             0,
             class,
             wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | style,
             0,
             0,
             100,
@@ -275,6 +684,9 @@ fn child(
 }
 
 fn font(height: i32, weight: i32) -> HFONT {
+    face(height, weight, 0)
+}
+fn face(height: i32, weight: i32, design: usize) -> HFONT {
     unsafe {
         CreateFontW(
             -height,
@@ -290,7 +702,11 @@ fn font(height: i32, weight: i32) -> HFONT {
             0,
             5,
             0,
-            w!("Segoe UI"),
+            match design {
+                1 => w!("Segoe UI Variable Display"),
+                2 => w!("Bahnschrift"),
+                _ => w!("Segoe UI"),
+            },
         )
     }
 }
@@ -299,14 +715,260 @@ fn set_font(window: HWND, font: HFONT) {
     unsafe { SendMessageW(window, WM_SETFONT, font as usize, 1) };
 }
 
+fn set_caption(window: HWND, title: &str) {
+    unsafe {
+        SetWindowTextW(window, wide(title).as_ptr());
+        InvalidateRect(window, ptr::null(), 0);
+    }
+}
+
 fn add_option(window: HWND, text: &str) {
     unsafe { SendMessageW(window, CB_ADDSTRING, 0, wide(text).as_ptr() as LPARAM) };
 }
 
-fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
-    unsafe { MoveWindow(window, x, y, width, height, 1) };
+// Native checkboxes keep keyboard handling and expose their checked state to UI Automation.
+unsafe extern "system" fn toggle_style(
+    window: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_ERASEBKGND {
+            return 1;
+        }
+        if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = if message == WM_PAINT {
+                BeginPaint(window, &mut paint)
+            } else {
+                wp as HDC
+            };
+            if dc.is_null() {
+                return 0;
+            }
+            let mut rect = RECT::default();
+            GetClientRect(window, &mut rect);
+            let Some(pass) = Canvas::begin(
+                dc,
+                rect,
+                if GetDlgCtrlID(window) == PERIOD as i32 || GetDlgCtrlID(window) == RETENTION as i32
+                {
+                    Layer::Combo
+                } else {
+                    Layer::Switch
+                },
+            ) else {
+                if message == WM_PAINT {
+                    EndPaint(window, &paint);
+                }
+                return 0;
+            };
+            let dc = &pass;
+            let rect = logical(rect);
+            let mut buffer = [0u16; 128];
+            let n = GetWindowTextW(window, buffer.as_mut_ptr(), 128).max(0) as usize;
+            let title = String::from_utf16_lossy(&buffer[..n]);
+            let hint = match GetDlgCtrlID(window) as u16 {
+                TO_TRAY => text("По крестику", "On window close"),
+                NOTIFY_SAVED => text("После сохранения", "After saving"),
+                AUTOSTART => text("Вместе с Windows", "At sign-in"),
+                SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
+                    1 => text("Предпросмотр без отправки данных", "Preview • no uploads"),
+                    2 => text("Передача данных отключена", "Uploads disabled"),
+                    3 => text("Нужна повторная авторизация", "Sign in again"),
+                    4 => text("Последняя отправка успешна", "Last upload succeeded"),
+                    5 => text(
+                        "Подключение пока не проверено",
+                        "Connection not verified yet",
+                    ),
+                    6 => text("Сайт не принимает журнал", "Uploads unavailable"),
+                    7 => text("Ошибка передачи данных", "Upload failed"),
+                    _ => text("Аккаунт не подключён", "No account connected"),
+                },
+                COMBAT => text(
+                    "Имена, оружие и попадания локально",
+                    "Names, weapons and hits stored locally",
+                ),
+                BG_CAPTURE => text(
+                    "Только окно игры после рейда",
+                    "Game window only after raids",
+                ),
+                BORDERLESS => text(
+                    "Требуется разрешение Windows",
+                    "Requires Windows permission",
+                ),
+                OCR if crate::outcomes::sheet::enabled() => text(
+                    "Диагностика · миниатюры на этом ПК",
+                    "Diagnostics · thumbnails on this PC",
+                ),
+                OCR => text(
+                    "Только окно игры. Снимки не сохраняются",
+                    "Game window only. No screenshots saved",
+                ),
+                _ => text(
+                    "Удалять старые логи после импорта",
+                    "Delete old log files after import",
+                ),
+            };
+            let on = SendMessageW(window, BM_GETCHECK, 0, 0) != 0;
+            let focus = GetFocus() == window;
+            fill(dc, &rect, PANEL);
+            let font = SendMessageW(window, WM_GETFONT, 0, 0) as HFONT;
+            draw_text(dc, &title, 10, 1, font, TEXT, rect.right - 80);
+            draw_text(dc, hint, 10, 20, font, MUTED, rect.right - 80);
+            let x = rect.right - 56;
+            let y = (rect.bottom - 24) / 2;
+            draw_switch(dc, x, y, on);
+            if focus {
+                let focus_rect = RECT {
+                    left: x - 5,
+                    top: y - 5,
+                    right: x + 51,
+                    bottom: y + 29,
+                };
+                frame(dc, &focus_rect, TEXT);
+            }
+            drop(pass);
+            if message == WM_PAINT {
+                EndPaint(window, &paint);
+            }
+            return 0;
+        }
+        let result = DefSubclassProc(window, message, wp, lp);
+        if matches!(
+            message,
+            WM_SETFOCUS | WM_KILLFOCUS | BM_SETCHECK | BM_SETSTATE | WM_SETTEXT
+        ) {
+            InvalidateRect(window, ptr::null(), 0);
+        }
+        result
+    }
 }
 
+unsafe extern "system" fn filter_style(
+    window: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        let picker = GetDlgCtrlID(window) == SEASON as i32;
+        // The native editor exposes the active day/month/year to keyboard users.
+        if picker && GetFocus() == window && matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+            return DefSubclassProc(window, message, wp, lp);
+        }
+        if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = if message == WM_PAINT {
+                BeginPaint(window, &mut paint)
+            } else {
+                wp as HDC
+            };
+            if dc.is_null() {
+                return 0;
+            }
+            let mut rect = RECT::default();
+            GetClientRect(window, &mut rect);
+            let Some(pass) = Canvas::begin(
+                dc,
+                rect,
+                if GetDlgCtrlID(window) == PERIOD as i32 || GetDlgCtrlID(window) == RETENTION as i32
+                {
+                    Layer::Combo
+                } else {
+                    Layer::Switch
+                },
+            ) else {
+                if message == WM_PAINT {
+                    EndPaint(window, &paint);
+                }
+                return 0;
+            };
+            let dc = &pass;
+            let rect = logical(rect);
+            fill(dc, &rect, BACKGROUND);
+            let focused = GetFocus() == window;
+            rounded(dc, rect, INPUT, if focused { TEXT } else { BORDER }, 10);
+            let mut value = [0u16; 128];
+            let length = if picker {
+                GetWindowTextW(window, value.as_mut_ptr(), value.len() as i32) as isize
+            } else {
+                let current = SendMessageW(window, CB_GETCURSEL, 0, 0) as usize;
+                let len = SendMessageW(window, CB_GETLBTEXTLEN, current, 0);
+                if (0..value.len() as isize).contains(&len) {
+                    SendMessageW(window, CB_GETLBTEXT, current, value.as_mut_ptr() as LPARAM);
+                }
+                len
+            };
+            if (0..value.len() as isize).contains(&length) {
+                let caption = String::from_utf16_lossy(&value[..length as usize]);
+                draw_text(
+                    dc,
+                    &caption,
+                    10,
+                    (rect.bottom - 18).max(0) / 2,
+                    SendMessageW(window, WM_GETFONT, 0, 0) as HFONT,
+                    TEXT,
+                    rect.right - 32,
+                );
+            }
+            dc.text(
+                "⌄",
+                RECT {
+                    left: rect.right - 32,
+                    top: -4,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                },
+                SendMessageW(window, WM_GETFONT, 0, 0) as HFONT,
+                MUTED,
+                true,
+            );
+            drop(pass);
+            if message == WM_PAINT {
+                EndPaint(window, &paint);
+            }
+            return 0;
+        }
+        let result = DefSubclassProc(window, message, wp, lp);
+        if matches!(
+            message,
+            WM_SETFOCUS | WM_KILLFOCUS | CB_SETCURSEL | CB_SHOWDROPDOWN
+        ) {
+            InvalidateRect(window, ptr::null(), 0);
+        }
+        result
+    }
+}
+
+fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
+    unsafe {
+        MoveWindow(
+            window,
+            px(x),
+            px(y),
+            px(x + width) - px(x),
+            px(y + height) - px(y),
+            0,
+        )
+    };
+}
+
+// Reserve the same system gutter whether or not this particular filter needs it.
+// Column widths are physical pixels, so round once for the whole row.
+fn list_width_px(window: HWND) -> i32 {
+    unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(window, &mut r);
+        (r.right - r.left - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window)) - 2)
+            .max(0)
+    }
+}
 fn list_row(window: HWND, index: usize, texts: &[&str]) {
     unsafe {
         for (column, text) in texts.iter().enumerate() {
@@ -320,7 +982,7 @@ fn list_row(window: HWND, index: usize, texts: &[&str]) {
             };
             SendMessageW(
                 window,
-                if column == 0 {
+                if column == 0 && index >= SendMessageW(window, LVM_GETITEMCOUNT, 0, 0) as usize {
                     LVM_INSERTITEMW
                 } else {
                     LVM_SETITEMW
@@ -332,8 +994,12 @@ fn list_row(window: HWND, index: usize, texts: &[&str]) {
     }
 }
 
+fn row_lists() -> [HIMAGELIST; 3] {
+    [29, 39, 50].map(|h| unsafe { ImageList_Create(1, px(h), ILC_COLOR32, 1, 0) })
+}
 fn prepare_list(window: HWND, columns: &[&str]) {
     unsafe {
+        SetWindowTheme(window, w!("DarkMode_Explorer"), ptr::null());
         SendMessageW(window, LVM_SETBKCOLOR, 0, PANEL as LPARAM);
         SendMessageW(window, LVM_SETTEXTBKCOLOR, 0, PANEL as LPARAM);
         SendMessageW(window, LVM_SETTEXTCOLOR, 0, TEXT as LPARAM);
@@ -367,6 +1033,7 @@ impl Journal {
         instance: HINSTANCE,
         data: Shared,
         keep_running: bool,
+        demo: bool,
     ) -> Result<Self, &'static str> {
         let period = child(
             window,
@@ -376,48 +1043,185 @@ impl Journal {
             PERIOD,
             (CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32 | WS_VSCROLL,
         );
-        let map = child(
+        let button = |id, title| {
+            child(
+                window,
+                instance,
+                w!("BUTTON"),
+                title,
+                id,
+                if matches!(
+                    id,
+                    AUTOSTART
+                        | SYNC
+                        | OCR
+                        | CLEANUP
+                        | COMBAT
+                        | BG_CAPTURE
+                        | BORDERLESS
+                        | TO_TRAY
+                        | NOTIFY_SAVED
+                ) {
+                    BS_CHECKBOX as u32
+                } else {
+                    BS_OWNERDRAW as u32
+                },
+            )
+        };
+        let nav = [
+            button(BACK, text("←  К журналу", "←  Back to journal")),
+            button(PREV, text("←  Новее", "←  Newer")),
+            button(NEXT, text("Старее  →", "Older  →")),
+        ];
+        let density = button(DENSITY, list_label(2));
+        let modes = std::array::from_fn(|i| button(MODE + i as u16, mode_name(i)));
+        let english = button(ENGLISH, "EN");
+        let network = button(NETWORK, "");
+        let switch_design = button(STYLE, text("Стиль 3/3", "Style 3/3"));
+        let site = button(SITE, text("Войти", "Sign in"));
+        let season_picker = child(
+            window,
+            instance,
+            w!("SysDateTimePick32"),
+            text("Начало сезона", "Season start"),
+            SEASON,
+            DTS_SHORTDATEFORMAT,
+        );
+        let season_start = if demo {
+            None
+        } else {
+            crate::windows::season_start()
+        }
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 26).unwrap());
+        unsafe {
+            let as_system = |d: NaiveDate| SYSTEMTIME {
+                wYear: d.year() as u16,
+                wMonth: d.month() as u16,
+                wDay: d.day() as u16,
+                ..Default::default()
+            };
+            let limits = [
+                as_system(NaiveDate::from_ymd_opt(2016, 1, 1).unwrap()),
+                as_system(NaiveDate::from_ymd_opt(2099, 12, 31).unwrap()),
+            ];
+            SendMessageW(
+                season_picker,
+                DTM_SETRANGE,
+                (GDTR_MIN | GDTR_MAX) as usize,
+                limits.as_ptr() as LPARAM,
+            );
+            SendMessageW(season_picker, DTM_SETFORMATW, 0, w!("dd.MM.yyyy") as LPARAM);
+            SendMessageW(
+                season_picker,
+                DTM_SETSYSTEMTIME,
+                GDT_VALID as usize,
+                &as_system(season_start) as *const _ as LPARAM,
+            );
+            SetWindowTheme(season_picker, w!("DarkMode_Explorer"), ptr::null());
+            SetWindowSubclass(season_picker, Some(filter_style), 1, 0);
+        }
+        let update_button = button(UPDATE, text("Проверить обновления", "Check for updates"));
+        let extra = std::array::from_fn(|i| button(ROLE + i as u16, extra_label(i)));
+        unsafe {
+            for h in extra {
+                SetWindowLongW(
+                    h,
+                    GWL_STYLE,
+                    (GetWindowLongW(h, GWL_STYLE) as u32 & !WS_VISIBLE) as i32,
+                );
+            }
+            SetWindowLongW(
+                extra[7],
+                GWL_STYLE,
+                (GetWindowLongW(extra[7], GWL_STYLE) as u32 & !WS_TABSTOP) as i32,
+            );
+        }
+        let home = button(HOME, text("Журнал рейдов", "Raid journal"));
+        let settings = button(SETTINGS, text("⚙  Настройки", "⚙  Settings"));
+        let all_days = button(ALL_DAYS, text("Все дни", "All days"));
+        let profile = button(PROFILE, text("Рейтинг игроков", "Leaderboard"));
+        let calendar: Vec<_> = (0..CALENDAR_DAYS)
+            .map(|index| button(FIRST_DAY + index as u16, ""))
+            .collect();
+        unsafe {
+            for (i, &day) in calendar.iter().enumerate() {
+                SetWindowSubclass(day, Some(day_events), 1, i);
+            }
+        }
+        let setting_buttons = [
+            button(AUTOSTART, ""),
+            button(SYNC, ""),
+            button(LANGUAGE, ""),
+            button(CLEANUP, ""),
+            button(UNINSTALL, text("Удалить приложение…", "Uninstall app…")),
+            button(QUIT, text("Закрыть приложение", "Quit application")),
+            button(OCR, ""),
+            button(COMBAT, ""),
+            button(BG_CAPTURE, ""),
+            button(BORDERLESS, ""),
+            button(TO_TRAY, ""),
+            button(NOTIFY_SAVED, ""),
+            button(QUIETER, ""),
+            button(TEST_SOUND, ""),
+            button(LOUDER, ""),
+        ];
+        let retention = child(
             window,
             instance,
             w!("COMBOBOX"),
-            text("Карта", "Map"),
-            MAP,
-            (CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32 | WS_VSCROLL,
-        );
-        let exit = child(
-            window,
-            instance,
-            w!("BUTTON"),
-            text("Закрыть приложение", "Quit application"),
-            EXIT,
-            BS_OWNERDRAW as u32,
-        );
-        let site = child(
-            window,
-            instance,
-            w!("BUTTON"),
-            text("На сайт", "Website"),
-            SITE,
-            BS_OWNERDRAW as u32,
+            text("Хранить логи", "Keep logs for"),
+            RETENTION,
+            (CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32,
         );
         let history = child(
             window,
             instance,
             WC_LISTVIEWW,
             "",
-            105,
-            LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+            HISTORY,
+            LVS_REPORT
+                | LVS_SHAREIMAGELISTS
+                | LVS_SINGLESEL
+                | LVS_SHOWSELALWAYS
+                | LVS_NOCOLUMNHEADER
+                | LVS_NOSORTHEADER,
         );
         let maps = child(
             window,
             instance,
             WC_LISTVIEWW,
             "",
-            106,
-            LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+            MAPS_LIST,
+            LVS_REPORT
+                | LVS_SINGLESEL
+                | LVS_SHOWSELALWAYS
+                | LVS_NOCOLUMNHEADER
+                | LVS_SHAREIMAGELISTS,
         );
-        let controls = [period, map, exit, site, history, maps];
-        if controls.iter().any(|control| control.is_null()) {
+        let bars = scroll::attach(window, instance, [history, maps]);
+        let controls = [
+            season_picker,
+            site,
+            home,
+            settings,
+            profile,
+            period,
+            maps,
+            all_days,
+            history,
+            retention,
+            switch_design,
+        ]
+        .into_iter()
+        .chain(calendar.iter().copied())
+        .chain(setting_buttons)
+        .chain(nav)
+        .chain(modes)
+        .chain(extra)
+        .chain(bars)
+        .chain([update_button])
+        .chain([density, network, english]);
+        if controls.clone().any(|control| control.is_null()) {
             return Err(text(
                 "Не удалось создать элементы журнала.",
                 "Could not create the journal controls.",
@@ -427,106 +1231,687 @@ impl Journal {
         for control in controls {
             set_font(control, font);
         }
+        unsafe {
+            for i in [0, 1, 3, 6, 7, 8, 9, 10, 11] {
+                SetWindowSubclass(setting_buttons[i], Some(toggle_style), 1, 0);
+            }
+            for control in [period, retention] {
+                SetWindowTheme(control, w!("DarkMode_Explorer"), ptr::null());
+                SetWindowSubclass(control, Some(filter_style), 1, 0);
+                SendMessageW(control, CB_SETITEMHEIGHT, usize::MAX, px(31) as LPARAM);
+            }
+        }
         for item in [
-            text("Последние 7 дней", "Last 7 days"),
-            text("Последние 30 дней", "Last 30 days"),
-            text("Весь журнал", "All raids"),
+            text("30 дней", "30 days"),
+            text("90 дней", "90 days"),
+            text("С начала сезона", "Since season start"),
+            text("7 дней", "7 days"),
         ] {
             add_option(period, item);
         }
-        add_option(map, text("Все карты", "All maps"));
-        for (_, ru, en) in MAPS {
-            add_option(map, text(ru, en));
-        }
         unsafe {
             SendMessageW(period, CB_SETCURSEL, 0, 0);
-            SendMessageW(map, CB_SETCURSEL, 0, 0);
         }
         prepare_list(
             history,
             &[
                 text("Дата и время", "Date and time"),
                 text("Карта", "Map"),
-                text("Длительность и перезаходы", "Duration and reconnects"),
+                text(
+                    "Исход, время и перезаходы",
+                    "Outcome, duration and reconnects",
+                ),
             ],
         );
         prepare_list(maps, &[text("Карта", "Map"), text("Рейды", "Raids")]);
-        Ok(Self {
+        let today = Local::now().date_naive();
+        let has_arena = data.lock().is_ok_and(|app| !app.arena.is_empty());
+        let ui = Self {
+            has_arena,
+            design: 2,
+            switch_design,
+            english,
+            network,
+            expanded: false,
+
+            account: "local",
             data,
+            demo,
             keep_running,
             raids: vec![],
             status: String::new(),
-            totals: ["0".into(), "—".into(), "0".into()],
+            summary: Default::default(),
             period,
-            map,
-            exit,
+            season_picker,
+            season_start,
+            role: 0,
+            base_mode: 0,
+            month: today.with_day(1).unwrap(),
+            extra,
+            update_button,
+            updates: Updates::default(),
+            manual_check: false,
+            hover: None,
+            slide: None,
+            kill_page: 0,
+            chosen: None,
+            mode: 0,
+            modes,
             site,
+            home,
+            settings,
+            all_days,
+            profile,
+            calendar,
+            setting_buttons,
+            retention,
+            sync: crate::windows::sync_enabled(),
+            ocr: crate::windows::ocr_enabled(),
+            combat: crate::windows::combat_enabled(),
+            background: crate::windows::background_enabled(),
+            borderless: crate::windows::borderless(),
+            cleanup: crate::windows::cleanup_enabled(),
+            close_to_tray: crate::windows::close_to_tray(),
+            notify: crate::windows::notify_enabled(),
+            volume: crate::windows::notify_volume(),
+            settings_open: false,
+            selected_day: None,
+            calendar_start: today,
+            today,
+            calendar_counts: BTreeMap::new(),
+            ranked_maps: Vec::new(),
+            map_stats: BTreeMap::new(),
+            bars,
             history,
+            entries: Vec::new(),
+            detail: None,
+            nav,
+            density,
+            style: 2,
+            fade: None,
+            rowsize: row_lists(),
             maps,
-            background: unsafe { CreateSolidBrush(BACKGROUND) },
-            panel: unsafe { CreateSolidBrush(PANEL) },
-            input: unsafe { CreateSolidBrush(INPUT) },
-            border: unsafe { CreateSolidBrush(BORDER) },
             font,
-            bold: self::font(23, 650),
-            title: self::font(35, 700),
-        })
+            small: face(14, 400, 2),
+            heading: face(17, 600, 2),
+            bold: face(31, 600, 2),
+            title: face(34, 600, 2),
+        };
+        ui.setting_labels();
+        ui.update_retention(if demo { 1 } else { saved_retention_index() });
+        Ok(ui)
     }
 
-    fn panels(width: i32, height: i32) -> (RECT, RECT) {
-        let narrow = width < 750;
-        let history = RECT {
-            left: 18,
-            top: 252,
-            right: if narrow { width - 18 } else { width - 244 },
-            bottom: if narrow { height - 195 } else { height - 18 },
-        };
-        let maps = RECT {
-            left: if narrow { 18 } else { history.right + 12 },
-            top: if narrow { history.bottom + 12 } else { 252 },
-            right: width - 18,
-            bottom: height - 18,
-        };
-        (history, maps)
+    fn sidebar(width: i32) -> i32 {
+        if width < 880 { 0 } else { 215 }
+    }
+    fn content_left(width: i32) -> i32 {
+        Self::sidebar(width) + 16
+    }
+    fn settings_panels(width: i32) -> [RECT; 3] {
+        let left = ((width - 720) / 2).max(16);
+        let right = width - left;
+        [(125, 259), (289, 578), (582, 650)].map(|(top, bottom)| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
     }
 
     fn layout(&self, window: HWND) {
         let (width, height) = size(window);
-        place(self.exit, width - 285, 14, 174, 30);
-        place(self.site, width - 103, 14, 85, 30);
-        place(self.period, 18, 206, 180, 160);
-        place(self.map, 208, 206, 203, 300);
-        let (history, maps) = Self::panels(width, height);
-        for (control, panel) in [(self.history, history), (self.maps, maps)] {
+        let edge = ((width - 880) / 2).max(16);
+        self.layout_journal(width, height);
+        let [app, storage, actions] = Self::settings_panels(width);
+        place(self.season_picker, app.right - 128, 68, 128, 30);
+        let settings_width = app.right - app.left;
+        for (i, y) in [
+            (1, app.top + 46),
+            (6, storage.top + 2),
+            (7, storage.top + 43),
+            (8, storage.top + 84),
+            (9, storage.top + 125),
+            (3, storage.top + 166),
+        ] {
             place(
-                control,
-                panel.left + 8,
-                panel.top + 57,
-                panel.right - panel.left - 16,
-                panel.bottom - panel.top - 65,
+                self.setting_buttons[i],
+                app.left + 8,
+                y,
+                settings_width - 16,
+                40,
             );
         }
-        let history_width = history.right - history.left - 36;
-        let columns = [108, (history_width / 3).clamp(128, 240), 0];
-        let last = (history_width - columns[0] - columns[1]).max(145);
-        unsafe {
-            for (index, width) in [columns[0], columns[1], last].into_iter().enumerate() {
-                SendMessageW(self.history, LVM_SETCOLUMNWIDTH, index, width as LPARAM);
-            }
-            SendMessageW(
-                self.maps,
-                LVM_SETCOLUMNWIDTH,
-                0,
-                (maps.right - maps.left - 79) as LPARAM,
+        place(
+            self.setting_buttons[2],
+            app.right - 153,
+            app.top + 94,
+            65,
+            32,
+        );
+        let half = settings_width / 2;
+        place(
+            self.setting_buttons[0],
+            app.left + 8,
+            app.top + 3,
+            half - 12,
+            40,
+        );
+        place(
+            self.setting_buttons[10],
+            app.left + half + 4,
+            app.top + 3,
+            half - 12,
+            40,
+        );
+        place(
+            self.setting_buttons[11],
+            app.left + 8,
+            storage.top + 248,
+            settings_width - 212,
+            40,
+        );
+        for (i, x, w) in [(12, 202, 50), (13, 148, 74), (14, 70, 62)] {
+            place(
+                self.setting_buttons[i],
+                storage.right - x,
+                storage.top + 252,
+                w,
+                32,
             );
-            SendMessageW(self.maps, LVM_SETCOLUMNWIDTH, 1, 45);
+        }
+        place(self.english, app.right - 83, app.top + 94, 65, 32);
+        place(self.network, edge, height - 45, 232, 32);
+        place(self.extra[5], (width - 54) / 2, actions.top + 27, 54, 34);
+        place(
+            self.retention,
+            storage.right - 153,
+            storage.top + 210,
+            135,
+            130,
+        );
+        place(
+            self.setting_buttons[4],
+            actions.left,
+            actions.top + 27,
+            183,
+            34,
+        );
+        place(
+            self.setting_buttons[5],
+            actions.right - 182,
+            actions.top + 27,
+            182,
+            34,
+        );
+        unsafe {
+            let detail_width = dip(list_width_px(self.history));
+            let compact = detail_width < 665;
+            let list = self.rowsize[if compact { 2 } else { self.style }];
+            if SendMessageW(self.history, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) != list {
+                SendMessageW(
+                    self.history,
+                    LVM_SETIMAGELIST,
+                    LVSIL_SMALL as usize,
+                    list as LPARAM,
+                );
+            }
+            let history_width = list_width_px(self.history);
+            let name = (history_width / 3).clamp(px(72), px(235));
+            let map_width = list_width_px(self.maps);
+            for (list, widths) in [
+                (
+                    self.history,
+                    &[px(100), name, (history_width - name - px(100)).max(0)][..],
+                ),
+                (
+                    self.maps,
+                    &[(map_width - px(38)).max(0), map_width.min(px(38))][..],
+                ),
+            ] {
+                for (index, &width) in widths.iter().enumerate() {
+                    if SendMessageW(list, LVM_GETCOLUMNWIDTH, index, 0) != width as isize {
+                        SendMessageW(list, LVM_SETCOLUMNWIDTH, index, width as LPARAM);
+                    }
+                }
+            }
             InvalidateRect(window, ptr::null(), 0);
         }
+        self.show_page();
+        unsafe {
+            RedrawWindow(
+                window,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    fn day_at(&self, index: usize) -> NaiveDate {
+        self.calendar_start + Days::new(index as u64)
+    }
+
+    fn settings_page(&mut self, window: HWND, open: bool) {
+        self.settings_open = open;
+        if open {
+            self.show_page();
+        } else {
+            self.filter(window);
+        }
+        unsafe {
+            focus_control(if open {
+                self.setting_buttons[0]
+            } else if self.detail.is_some() {
+                self.nav[0]
+            } else {
+                self.settings
+            });
+            RedrawWindow(
+                window,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    fn show_page(&self) {
+        unsafe {
+            ShowWindow(
+                self.season_picker,
+                if self.settings_open {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+        set_caption(
+            self.settings,
+            if self.settings_open {
+                text("←  Назад", "←  Back")
+            } else {
+                text("⚙  Настройки", "⚙  Settings")
+            },
+        );
+        unsafe {
+            ShowWindow(
+                self.home,
+                if self.settings_open || self.detail.is_some() {
+                    SW_HIDE
+                } else {
+                    SW_SHOWNA
+                },
+            );
+        }
+        unsafe {
+            ShowWindow(
+                self.switch_design,
+                if self.demo && self.settings_open {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+        self.network_label();
+        unsafe {
+            ShowWindow(
+                self.english,
+                if self.settings_open {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+            ShowWindow(
+                self.network,
+                if !self.settings_open
+                    && self
+                        .position()
+                        .is_some_and(|p| self.raids[self.entries[p]].arena.is_none())
+                {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+        let calendar_focus = self
+            .selected_day
+            .or_else(|| {
+                self.calendar_counts
+                    .keys()
+                    .rev()
+                    .find(|d| d.month() == self.month.month())
+                    .copied()
+            })
+            .unwrap_or(self.today);
+        self.extra_visibility();
+        set_caption(
+            self.home,
+            if self.settings_open || self.detail.is_some() {
+                text("К обзору", "Overview")
+            } else if self.chosen.is_some() || self.selected_day.is_some() {
+                text("Сброс фильтров", "Clear filters")
+            } else if self.mode == ARENA {
+                text("Матчи ↓", "Matches ↓")
+            } else {
+                text("Журнал", "Journal")
+            },
+        );
+        unsafe {
+            let showing = self.detail.is_some() && !self.settings_open;
+            for control in self.modes {
+                ShowWindow(
+                    control,
+                    if showing
+                        || self.settings_open
+                        || (control == self.modes[ARENA] && !self.has_arena)
+                    {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNA
+                    },
+                );
+            }
+            for control in self.nav {
+                ShowWindow(control, if showing { SW_SHOWNA } else { SW_HIDE });
+            }
+            ShowWindow(
+                self.density,
+                if !showing && !self.settings_open && dip(list_width_px(self.history)) >= 665 {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+            for control in [
+                self.profile,
+                self.period,
+                self.maps,
+                self.all_days,
+                self.history,
+            ] {
+                ShowWindow(
+                    control,
+                    if self.settings_open
+                        || showing
+                        || (control == self.maps && size(self.maps).0 < 50)
+                        || (control == self.profile && (!self.sync || self.demo))
+                        || (control == self.history && self.entries.is_empty())
+                        || (control == self.all_days && self.selected_day.is_none())
+                    {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNA
+                    },
+                );
+            }
+            for (index, &control) in self.calendar.iter().enumerate() {
+                let day = self.day_at(index);
+                let visible = !self.settings_open && !showing && day.month() == self.month.month();
+                let style = GetWindowLongW(control, GWL_STYLE) as u32;
+                if visible != (style & WS_VISIBLE != 0) {
+                    ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
+                }
+                if (day == calendar_focus) != (style & WS_TABSTOP != 0) {
+                    let current = GetWindowLongW(control, GWL_STYLE) as u32;
+                    SetWindowLongW(control, GWL_STYLE, (current ^ WS_TABSTOP) as i32);
+                }
+            }
+            for control in self.setting_buttons {
+                ShowWindow(
+                    control,
+                    if self.settings_open && !(self.demo && control == self.setting_buttons[4]) {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+            ShowWindow(
+                self.retention,
+                if self.settings_open {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+        scroll::sync(self.history, self.bars[0]);
+        scroll::sync(self.maps, self.bars[1]);
+    }
+
+    fn leaderboard(&self, window: HWND) {
+        crate::ranking::show(window, self.mode)
+    }
+    fn update_sync_hint(&self) {
+        let h = self.setting_buttons[1];
+        unsafe {
+            SetWindowLongPtrW(
+                h,
+                GWLP_USERDATA,
+                if self.demo {
+                    1
+                } else if !self.sync {
+                    2
+                } else {
+                    match self.account {
+                        "auth" => 3,
+                        "ok" => 4,
+                        "waiting" => 5,
+                        "unavailable" => 6,
+                        "error" => 7,
+                        _ => 0,
+                    }
+                },
+            );
+            InvalidateRect(h, ptr::null(), 0);
+        }
+    }
+    fn network_label(&self) {
+        set_caption(
+            self.network,
+            if self.expanded {
+                text("−  Скрыть данные сети", "−  Hide network details")
+            } else {
+                text("+  Сетевые показатели", "+  Network details")
+            },
+        );
+    }
+
+    fn setting_labels(&self) {
+        self.update_sync_hint();
+        for (i, title, on) in [
+            (
+                10,
+                text("Скрывать в трей", "Hide to tray"),
+                self.close_to_tray,
+            ),
+            (11, text("Звук автоскрина", "Capture sound"), self.notify),
+            (
+                0,
+                text("Автозапуск", "Automatic startup"),
+                self.keep_running,
+            ),
+            (
+                1,
+                text("Делиться статистикой", "Share statistics"),
+                self.sync,
+            ),
+            (
+                7,
+                text("Убийства и статистика рейда", "Kills and raid statistics"),
+                self.combat,
+            ),
+            (
+                8,
+                text("Захват после Alt+Tab", "Capture after Alt+Tab"),
+                self.background,
+            ),
+            (
+                9,
+                text("Скрыть жёлтую рамку", "Hide yellow border"),
+                self.borderless,
+            ),
+            (
+                3,
+                text("Автоочистка логов", "Automatic log cleanup"),
+                self.cleanup,
+            ),
+            (
+                6,
+                text("Распознавание исхода рейда", "Raid result recognition"),
+                self.ocr,
+            ),
+        ] {
+            let h = self.setting_buttons[i];
+            set_caption(h, title);
+            unsafe {
+                SendMessageW(h, BM_SETCHECK, on as usize, 0);
+                InvalidateRect(h, ptr::null(), 0);
+            }
+        }
+        set_caption(self.setting_buttons[12], text("Тише", "Less"));
+        set_caption(
+            self.setting_buttons[13],
+            &format!("{} {}%", text("Тест", "Test"), self.volume),
+        );
+        set_caption(self.setting_buttons[14], text("Громче", "More"));
+        set_caption(self.setting_buttons[2], "RU");
+        set_caption(self.english, "EN");
+        unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                self.retention,
+                i32::from(self.cleanup),
+            );
+        }
+    }
+
+    fn update_retention(&self, selected: usize) {
+        unsafe {
+            SendMessageW(self.retention, CB_RESETCONTENT, 0, 0);
+            set_caption(self.retention, text("Хранить логи", "Keep logs for"));
+            for days in crate::windows::RETENTION_DAYS {
+                let unit = if days == 3 {
+                    text("дня", "days")
+                } else {
+                    text("дней", "days")
+                };
+                add_option(self.retention, &format!("{days} {unit}"));
+            }
+            SendMessageW(self.retention, CB_SETCURSEL, selected, 0);
+        }
+    }
+
+    fn select_day(&mut self, window: HWND, index: i32) {
+        let Some(&control) = self.calendar.get(index as usize) else {
+            return;
+        };
+        if unsafe {
+            IsWindowVisible(control) == 0
+                || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(control) == 0
+        } {
+            return;
+        }
+
+        let day = self.day_at(index as usize);
+        if !self.calendar_counts.contains_key(&day) || self.selected_day == Some(day) {
+            return;
+        }
+        self.selected_day = Some(day);
+        self.mode = self.mode_for_day(day);
+        self.filter(window);
+        unsafe { focus_control(control) };
+    }
+
+    fn change_language(&mut self, window: HWND) {
+        let english = text("ru", "en") == "ru";
+        if !self.is_demo() && !crate::windows::save_language(english) {
+            show_message(
+                window,
+                text("Не удалось сохранить язык.", "Could not save the language."),
+                MB_ICONERROR,
+            );
+            return;
+        }
+        crate::windows::set_english(english);
+
+        self.update_label();
+        if !self.demo {
+            update_tray();
+        }
+        for (control, title) in [
+            (
+                window,
+                text("Tarkov Stats — Мои рейды", "Tarkov Stats — My raids"),
+            ),
+            (self.home, text("Журнал рейдов", "Raid journal")),
+            (self.settings, text("⚙  Настройки", "⚙  Settings")),
+            (self.profile, text("Рейтинг игроков", "Leaderboard")),
+            (self.nav[0], text("←  К журналу", "←  Back to journal")),
+            (self.nav[1], text("←  Новее", "←  Newer")),
+            (self.nav[2], text("Старее  →", "Older  →")),
+            (self.all_days, text("Все дни", "All days")),
+            (
+                self.setting_buttons[4],
+                text("Удалить приложение…", "Uninstall app…"),
+            ),
+            (
+                self.setting_buttons[5],
+                text("Закрыть приложение", "Quit application"),
+            ),
+        ] {
+            set_caption(control, title);
+        }
+        set_caption(self.density, list_label(self.style));
+        let retention = unsafe { SendMessageW(self.retention, CB_GETCURSEL, 0, 0) };
+        self.update_retention(usize::try_from(retention).unwrap_or(1));
+        for (control, default, options) in [(
+            self.period,
+            1,
+            vec![
+                text("30 дней", "30 days"),
+                text("90 дней", "90 days"),
+                text("С начала сезона", "Since season start"),
+                text("7 дней", "7 days"),
+            ],
+        )] {
+            unsafe {
+                let selected = SendMessageW(control, CB_GETCURSEL, 0, 0);
+                SendMessageW(control, CB_RESETCONTENT, 0, 0);
+                for caption in options {
+                    add_option(control, caption);
+                }
+                SendMessageW(
+                    control,
+                    CB_SETCURSEL,
+                    usize::try_from(selected).unwrap_or(default),
+                    0,
+                );
+            }
+        }
+        set_caption(
+            self.switch_design,
+            &format!("{} {}/3", text("Стиль", "Style"), self.design + 1),
+        );
+        set_caption(self.modes[0], mode_name(0));
+        self.setting_labels();
+        self.refresh(window);
+        self.filter(window);
+    }
+
+    fn is_demo(&self) -> bool {
+        self.demo
     }
 
     fn refresh(&mut self, window: HWND) {
         let snapshot = self.data.try_lock().ok().and_then(|app| {
-            let status = if app.demo {
+            let status = if app.state == "preview" {
+                text("Предпросмотр · только чтение", "Read-only preview")
+            } else if app.demo {
                 text("Демонстрационные данные", "Demo data")
             } else {
                 match (app.state, app.sync) {
@@ -534,6 +1919,10 @@ impl Journal {
                     ("error", _) => text(
                         "Ошибка чтения логов. Сохранённый журнал доступен.",
                         "Could not read logs. The saved journal is still available.",
+                    ),
+                    ("cleanup", _) => text(
+                        "Часть старых логов не удалось удалить.",
+                        "Could not delete some old logs.",
                     ),
                     ("path", _) => text(
                         "Папка Logs не найдена. Укажите её в установщике.",
@@ -551,73 +1940,126 @@ impl Journal {
                         "Ошибка синхронизации, записи сохранены",
                         "Sync failed. Records were saved.",
                     ),
-                    (_, "off") => text("Локальный журнал", "Local journal"),
+                    (_, "off") => "",
+                    (_, "local") => "",
+                    (_, "waiting") => text("Подключение не проверено", "Connection not verified"),
                     _ => text("Синхронизация включена", "Sync enabled"),
                 }
             };
-            Some((status, rows(&app.db, false).ok()?))
+            let mut rows = rows(&app.db, false).ok()?;
+            rows.extend_from_slice(&app.arena);
+            Some((status, rows, app.sync))
         });
-        if let Some((status, raids)) = snapshot {
+        if let Some((status, raids, account)) = snapshot {
+            if self.account != account {
+                self.account = account;
+                self.update_sync_hint();
+            }
             if self.status != status {
+                if status == text("Предпросмотр · только чтение", "Read-only preview")
+                {
+                    set_caption(
+                        window,
+                        text("Tarkov Stats — Предпросмотр", "Tarkov Stats — Preview"),
+                    );
+                }
                 self.status = status.into();
                 unsafe { InvalidateRect(window, ptr::null(), 0) };
             }
-            if self.raids != raids {
+            if self.raids != raids || self.today != Local::now().date_naive() {
                 self.raids = raids;
                 self.filter(window);
             }
         }
     }
 
+    fn metric(&self, s: Stats) -> String {
+        if self.mode == ARENA {
+            if s.raids == 0 {
+                "—".into()
+            } else {
+                s.deaths.to_string()
+            }
+        } else {
+            s.rate()
+        }
+    }
+    fn metric_label(&self, short: bool) -> &'static str {
+        if self.mode == ARENA {
+            text("Смерти", "Deaths")
+        } else if short {
+            text("Выжили", "Survival")
+        } else {
+            text("Выживаемость", "Survival")
+        }
+    }
+    fn games(&self) -> &'static str {
+        if self.mode == ARENA {
+            text("Матчи", "Matches")
+        } else {
+            text("Рейды", "Raids")
+        }
+    }
     fn filter(&mut self, window: HWND) {
         let selected_period = unsafe { SendMessageW(self.period, CB_GETCURSEL, 0, 0) };
-        let selected_map = unsafe { SendMessageW(self.map, CB_GETCURSEL, 0, 0) };
-        let map = usize::try_from(selected_map - 1)
-            .ok()
-            .and_then(|index| MAPS.get(index))
-            .map(|entry| entry.0);
-        let cutoff = match selected_period {
-            0 => Some(6),
-            1 => Some(29),
-            _ => None,
-        }
-        .and_then(|days| Local::now().date_naive().checked_sub_days(Days::new(days)));
-        let mut aggregate = BTreeMap::new();
-        let mut total = 0;
-        let mut reconnects = 0;
-        let mut duration = 0i64;
-        let mut has_end = false;
+        self.today = Local::now().date_naive();
+        let cutoff = self.cutoff(selected_period);
+        self.month = self.month.clamp(
+            cutoff.min(self.today).with_day(1).unwrap(),
+            self.today.with_day(1).unwrap(),
+        );
+        self.hover = None;
+
+        self.selected_day = self
+            .selected_day
+            .filter(|day| (cutoff..=self.today).contains(day));
+        self.calendar_counts.clear();
+        self.map_stats.clear();
+        self.summary = Default::default();
         unsafe {
             for control in [self.history, self.maps] {
                 SendMessageW(control, WM_SETREDRAW, 0, 0);
-                SendMessageW(control, LVM_DELETEALLITEMS, 0, 0);
             }
         }
-        for raid in &self.raids {
-            if map.is_some_and(|map| raid.map != map) {
-                continue;
-            }
+        self.entries.clear();
+        for (raid_index, raid) in self.raids.iter().enumerate() {
             let Ok(start) = DateTime::parse_from_rfc3339(&raid.started_at) else {
                 continue;
             };
             let local = start.with_timezone(&Local);
-            if cutoff.is_some_and(|cutoff| local.date_naive() < cutoff) {
+            let day = local.date_naive();
+            if !(cutoff..=self.today).contains(&day)
+                || (self.mode == ARENA) != raid.arena.is_some()
+                || !self.role_matches(raid)
+                || (self.mode != 0 && raid.mode.as_deref() != Some(MODES[self.mode]))
+            {
                 continue;
             }
-            let length = raid
-                .ended_at
-                .as_ref()
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|end| (end - start).num_seconds())
-                .filter(|&value| value >= 0);
-            let mut details = length.map_or_else(
-                || text("Конец не записан", "End not recorded").into(),
-                display_duration,
-            );
-            if let Some(length) = length {
-                has_end = true;
-                duration += length;
+            if self.selected_day.is_none_or(|d| d == day) {
+                self.map_stats
+                    .entry(raid.map.clone())
+                    .or_default()
+                    .add(raid, None);
             }
+            if self.chosen.as_ref().is_some_and(|map| &raid.map != map) {
+                continue;
+            }
+            let length = duration(raid);
+            self.calendar_counts
+                .entry(day)
+                .or_default()
+                .add(raid, length);
+            if self.selected_day.is_some_and(|selected| selected != day) {
+                continue;
+            }
+            self.summary[0].add(raid, length);
+            if day >= self.today - Days::new(6) {
+                self.summary[1].add(raid, length);
+            }
+            if day == self.today {
+                self.summary[2].add(raid, length);
+            }
+            let mut details = format!("{} · {}", result_label(raid), duration_label(raid));
             if raid.reconnects > 0 {
                 details.push_str(&format!(
                     "  ·  {} {}",
@@ -632,9 +2074,16 @@ impl Journal {
                     ));
                 }
             }
+            details.push_str(&format!(
+                " · {} · {} {}",
+                role_label(raid),
+                text("Убийства", "Kills"),
+                kill_count(raid)
+            ));
+            self.entries.push(raid_index);
             list_row(
                 self.history,
-                total,
+                self.entries.len() - 1,
                 &[
                     &local
                         .format(text("%d.%m  %H:%M", "%b %d  %H:%M"))
@@ -643,31 +2092,64 @@ impl Journal {
                     &details,
                 ],
             );
-            *aggregate.entry(label(&raid.map)).or_insert(0_u32) += 1;
-            total += 1;
-            reconnects += raid.reconnects;
         }
-        let mut maps: Vec<_> = aggregate.into_iter().collect();
-        maps.sort_by_key(|(name, count)| (std::cmp::Reverse(*count), *name));
-        for (index, (name, count)) in maps.into_iter().enumerate() {
-            list_row(self.maps, index, &[name, &count.to_string()]);
+        let maps = rank_maps(&self.map_stats, self.mode, self.chosen.as_deref());
+        let reordered = self
+            .ranked_maps
+            .iter()
+            .map(|m| &m.0)
+            .ne(maps.iter().map(|m| &m.0));
+        self.ranked_maps = maps;
+        for (index, (slug, count)) in self.ranked_maps.iter().enumerate() {
+            list_row(self.maps, index, &[label(slug), &count.to_string()]);
         }
-        self.totals = [
-            total.to_string(),
-            if has_end {
-                display_duration(duration)
-            } else {
-                "—".into()
-            },
-            reconnects.to_string(),
-        ];
+        if reordered && !self.ranked_maps.is_empty() {
+            unsafe {
+                SendMessageW(self.maps, LVM_ENSUREVISIBLE, 0, 0);
+            }
+        }
+        self.calendar_start =
+            self.month - Days::new(self.month.weekday().num_days_from_monday().into());
+        for (index, &control) in self.calendar.iter().enumerate() {
+            let day = self.day_at(index);
+            let stat = self.calendar_counts.get(&day).copied().unwrap_or_default();
+            set_caption(
+                control,
+                &format!(
+                    "{} · {} {} · {} {}",
+                    day.format("%d.%m.%Y"),
+                    self.metric_label(false),
+                    self.metric(stat),
+                    self.games(),
+                    stat.raids
+                ),
+            );
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                    control,
+                    i32::from(stat.raids > 0),
+                );
+                InvalidateRect(control, ptr::null(), 0);
+            }
+        }
+        if self.position().is_none() {
+            self.detail = None;
+        }
         unsafe {
-            for control in [self.history, self.maps] {
+            for (control, len) in [
+                (self.history, self.entries.len()),
+                (self.maps, self.ranked_maps.len()),
+            ] {
+                let old = SendMessageW(control, LVM_GETITEMCOUNT, 0, 0) as usize;
+                for i in (len..old).rev() {
+                    SendMessageW(control, LVM_DELETEITEM, i, 0);
+                }
                 SendMessageW(control, WM_SETREDRAW, 1, 0);
                 InvalidateRect(control, ptr::null(), 0);
             }
             InvalidateRect(window, ptr::null(), 0);
         }
+        self.layout(window);
     }
 
     fn message(&mut self, window: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -679,55 +2161,659 @@ impl Journal {
                     }
                 }
                 WM_PAINT => self.paint(window),
+                WM_MOUSEWHEEL if self.detail.is_some() && !self.settings_open => {
+                    let delta = (wp >> 16) as i16;
+                    if delta.unsigned_abs() >= 120 {
+                        PostMessageW(
+                            window,
+                            WM_COMMAND,
+                            if delta > 0 { PREV } else { NEXT } as usize,
+                            0,
+                        );
+                    }
+                }
+                DAY_TIP => self.day_tip(window, wp, lp != 0),
+                WM_TIMER if wp == 4 => self.tick(window),
+                WM_TIMER if wp == FADE => {
+                    if let Some((start, hiding)) = self.fade {
+                        let t = (start.elapsed().as_secs_f32() / 0.14).min(1.0);
+                        let alpha = if hiding {
+                            1. - t * t
+                        } else {
+                            1. - (1. - t).powi(3)
+                        };
+                        SetLayeredWindowAttributes(window, 0, (alpha * 255.) as u8, LWA_ALPHA);
+                        if t >= 1. {
+                            self.fade = None;
+                            KillTimer(window, FADE);
+                            if hiding {
+                                ShowWindow(window, SW_HIDE);
+                            }
+                            let flags = GetWindowLongW(window, GWL_EXSTYLE);
+                            SetWindowLongW(window, GWL_EXSTYLE, flags & !(WS_EX_LAYERED as i32));
+                            if hiding && (self.demo || !self.close_to_tray) {
+                                DestroyWindow(window);
+                            }
+                        }
+                    }
+                }
                 WM_TIMER => {
+                    self.poll_update(window);
                     if IsWindowVisible(window) != 0 {
                         self.refresh(window);
                     }
                 }
                 SHOW_JOURNAL => {
+                    if IsWindowVisible(window) == 0 || self.fade.is_some() {
+                        self.fade_window(window, false);
+                    }
                     ShowWindow(window, SW_RESTORE);
                     SetForegroundWindow(window);
                     self.refresh(window);
-                    SetFocus(self.period);
+                    focus_control(if self.detail.is_some() {
+                        self.nav[0]
+                    } else if self.settings_open {
+                        self.home
+                    } else {
+                        self.period
+                    });
                 }
                 WM_CLOSE => {
-                    if self.keep_running {
+                    if IsWindowVisible(window) != 0
+                        && IsIconic(window) == 0
+                        && self.fade_window(window, true)
+                    {
+                        return Some(0);
+                    }
+                    if self.close_to_tray && !self.demo {
                         ShowWindow(window, SW_HIDE);
                     } else {
                         DestroyWindow(window);
                     }
                 }
                 WM_COMMAND => match (wp as u16, (wp >> 16) as u16) {
-                    (PERIOD | MAP, code) if code == CBN_SELCHANGE as u16 => self.filter(window),
-                    (EXIT, 0) => {
+                    (UPDATE, 0) => self.request_update(window),
+                    (id, 0) if (ROLE..=KNEXT).contains(&id) => self.extra_command(window, id),
+                    (BACK, 0) | (2, 0) if self.settings_open || self.detail.is_some() => {
+                        if self.settings_open {
+                            self.settings_page(window, false);
+                        } else {
+                            self.back(window);
+                        }
+                    }
+                    (PREV | NEXT, 0) => {
+                        if let Some(i) = self.position() {
+                            let j = if wp as u16 == PREV {
+                                i.saturating_sub(1)
+                            } else {
+                                (i + 1).min(self.entries.len() - 1)
+                            };
+                            if i != j {
+                                self.open_raid(window, j);
+                            }
+                        }
+                    }
+                    (id, 0) if (MODE..MODE + 5).contains(&id) => {
+                        let mode = (id - MODE) as usize;
+                        if self.mode != mode || self.base_mode != mode {
+                            self.mode = mode;
+                            self.base_mode = mode;
+                            if mode == 2 {
+                                SendMessageW(self.period, CB_SETCURSEL, 2, 0);
+                            } else if SendMessageW(self.period, CB_GETCURSEL, 0, 0) == 2 {
+                                SendMessageW(self.period, CB_SETCURSEL, 0, 0);
+                            }
+                            self.month = self.today.with_day(1).unwrap();
+                            self.chosen = None;
+                            self.selected_day = None;
+                            self.mode = self.base_mode;
+                            self.filter(window);
+                            for h in self.modes {
+                                InvalidateRect(h, ptr::null(), 0);
+                            }
+                        }
+                    }
+                    (STYLE, 0) if self.demo => {
+                        self.design = (self.design + 1) % 3;
+                        let v = self.design;
+                        set_caption(
+                            self.switch_design,
+                            &format!("{} {}/3", text("Стиль", "Style"), v + 1),
+                        );
+                        for (slot, h, weight) in [
+                            (&mut self.heading, [16, 17, 17][v], 600),
+                            (&mut self.bold, [26, 30, 31][v], 600),
+                            (&mut self.title, [30, 32, 34][v], 600),
+                            (&mut self.small, [14, 14, 14][v], 400),
+                        ] {
+                            render::clear_fonts();
+                            let f = face(h, weight, v);
+                            if !f.is_null() {
+                                DeleteObject(std::mem::replace(slot, f));
+                            }
+                        }
+                        self.layout(window);
+                        RedrawWindow(
+                            window,
+                            ptr::null(),
+                            ptr::null_mut(),
+                            RDW_INVALIDATE | RDW_ALLCHILDREN,
+                        );
+                    }
+                    (DENSITY, 0) => {
+                        self.style = (self.style + 1) % 3;
+                        set_caption(self.density, list_label(self.style));
+                        self.layout(window);
+                    }
+                    (PERIOD, code) if code == CBN_SELCHANGE as u16 => {
+                        self.month = self.today.with_day(1).unwrap();
+                        self.selected_day = None;
+                        self.mode = self.base_mode;
+                        self.chosen = None;
+                        self.filter(window);
+                    }
+                    (QUIT, 0) => {
                         DestroyWindow(window);
                     }
-                    (SITE, 0) => {
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg("https://tarkovstats.ru/")
-                            .env_remove(TOKEN_ENV)
-                            .spawn();
+                    (SITE, 0) => open_site(window),
+                    (PROFILE, 0) if self.sync && !self.demo => self.leaderboard(window),
+                    (HOME | SETTINGS, 0) if self.settings_open || wp as u16 == SETTINGS => {
+                        self.settings_page(window, !self.settings_open)
+                    }
+                    (HOME, 0) => {
+                        if !self.settings_open
+                            && self.detail.is_none()
+                            && self.chosen.is_none()
+                            && self.selected_day.is_none()
+                        {
+                            if !self.entries.is_empty() {
+                                let mut state = LVITEMW {
+                                    state: LVIS_SELECTED | LVIS_FOCUSED,
+                                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                                    ..Default::default()
+                                };
+                                SendMessageW(
+                                    self.history,
+                                    LVM_SETITEMSTATE,
+                                    0,
+                                    &mut state as *mut _ as LPARAM,
+                                );
+                                SendMessageW(self.history, LVM_ENSUREVISIBLE, 0, 0);
+                                focus_control(self.history);
+                            }
+                            return Some(0);
+                        }
+                        self.detail = None;
+                        self.chosen = None;
+                        self.selected_day = None;
+                        self.mode = self.base_mode;
+                        self.settings_open = false;
+                        self.filter(window);
+                        focus_control(if self.entries.is_empty() {
+                            self.period
+                        } else {
+                            self.history
+                        });
+                    }
+                    (ALL_DAYS, 0) => {
+                        self.selected_day = None;
+                        self.mode = self.base_mode;
+                        self.filter(window);
+                    }
+                    (AUTOSTART, 0) => {
+                        if self.demo || crate::windows::save_autostart(!self.keep_running) {
+                            self.keep_running = !self.keep_running;
+                            self.setting_labels();
+                        } else {
+                            show_message(
+                                window,
+                                text(
+                                    "Не удалось сохранить автозапуск.",
+                                    "Could not save the startup setting.",
+                                ),
+                                MB_ICONERROR,
+                            );
+                        }
+                    }
+                    (SYNC, 0) => {
+                        if self.demo || crate::windows::save_sync(!self.sync) {
+                            self.sync = !self.sync;
+                            self.setting_labels();
+                        } else {
+                            show_message(
+                                window,
+                                text(
+                                    "Не удалось сохранить настройку синхронизации.",
+                                    "Could not save the sync setting.",
+                                ),
+                                MB_ICONERROR,
+                            );
+                        }
+                    }
+                    (LANGUAGE | ENGLISH, 0) => {
+                        if (wp as u16 == ENGLISH) != (text("ru", "en") == "en") {
+                            self.change_language(window);
+                        }
+                    }
+                    (NETWORK, 0) if self.detail.is_some() => {
+                        self.expanded = !self.expanded;
+                        self.show_page();
+                        InvalidateRect(window, ptr::null(), 0);
+                    }
+                    (TEST_SOUND, 0) => crate::chime::play(self.volume),
+                    (TO_TRAY | NOTIFY_SAVED | QUIETER | LOUDER, 0) => {
+                        let ok = match wp as u16 {
+                            TO_TRAY => {
+                                let ok = self.demo
+                                    || crate::windows::save_close_to_tray(!self.close_to_tray);
+                                if ok {
+                                    self.close_to_tray = !self.close_to_tray;
+                                }
+                                ok
+                            }
+                            NOTIFY_SAVED => {
+                                let ok = self.demo || crate::windows::save_notify(!self.notify);
+                                if ok {
+                                    self.notify = !self.notify;
+                                }
+                                ok
+                            }
+                            _ => {
+                                let v = if wp as u16 == QUIETER {
+                                    self.volume.saturating_sub(5).max(5)
+                                } else {
+                                    (self.volume + 5).min(100)
+                                };
+                                let ok = self.demo || crate::windows::save_volume(v);
+                                if ok {
+                                    self.volume = v;
+                                }
+                                ok
+                            }
+                        };
+                        if !ok {
+                            show_message(
+                                window,
+                                text("Не удалось сохранить настройку", "Could not save setting"),
+                                MB_ICONERROR,
+                            );
+                        }
+                        self.setting_labels();
+                    }
+                    (COMBAT | BG_CAPTURE | BORDERLESS, 0) => {
+                        let id = wp as u16;
+                        if !self.demo
+                            && ((id == BG_CAPTURE && !self.background)
+                                || (id == COMBAT && !self.combat))
+                        {
+                            let msg = if id == BG_CAPTURE {
+                                text(
+                                    "После рейда читать только окно Tarkov до 90 секунд, даже когда активно другое окно?",
+                                    "Read only the Tarkov window for up to 90 seconds after raids, even while another window is active?",
+                                )
+                            } else {
+                                text(
+                                    "Распознавать список убийств и статистику в окне Tarkov после рейда? Данные остаются на этом ПК.",
+                                    "Read kills and stats from the Tarkov window after raids? Data stays on this PC.",
+                                )
+                            };
+                            if show_message(
+                                window,
+                                msg,
+                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION,
+                            ) != IDYES
+                            {
+                                return Some(0);
+                            }
+                        }
+                        let ok = match id {
+                            COMBAT => self.demo || crate::windows::save_combat(!self.combat),
+                            BG_CAPTURE => {
+                                self.demo || crate::windows::save_background(!self.background)
+                            }
+                            BORDERLESS => {
+                                self.demo
+                                    || ((self.borderless || crate::windows::request_borderless())
+                                        && crate::windows::save_borderless(!self.borderless))
+                            }
+                            _ => false,
+                        };
+                        if ok {
+                            match id {
+                                COMBAT => self.combat = !self.combat,
+                                BG_CAPTURE => self.background = !self.background,
+                                BORDERLESS => self.borderless = !self.borderless,
+                                _ => {}
+                            }
+                        } else {
+                            show_message(
+                                window,
+                                if id == BORDERLESS {
+                                    text(
+                                        "Рамка остаётся. Нужен пакет с разрешением Windows на захват без рамки.",
+                                        "Border remains visible. Requires a package with Windows borderless capture permission.",
+                                    )
+                                } else {
+                                    text("Не удалось сохранить настройку", "Could not save setting")
+                                },
+                                MB_ICONERROR,
+                            );
+                        }
+                        self.setting_labels();
+                    }
+                    (OCR, 0) => {
+                        if !self.demo
+                            && !self.ocr
+                            && show_message(
+                                window,
+                                if crate::outcomes::sheet::enabled() {
+                                    text(
+                                        "Диагностика сохраняет миниатюры активного окна Tarkov после рейда на этом ПК. Включить распознавание?",
+                                        "Diagnostics saves local thumbnails of the active Tarkov window after raids. Enable recognition?",
+                                    )
+                                } else {
+                                    text(
+                                        "После рейда Windows прочитает часть активного окна Tarkov. Снимки обрабатываются в памяти. В журнале останется только исход. Включить распознавание?",
+                                        "After each raid Windows reads part of the active Tarkov window in memory. Only the result is stored locally. Enable recognition?",
+                                    )
+                                },
+                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION,
+                            ) != IDYES
+                        {
+                            return Some(0);
+                        }
+                        if self.demo || crate::windows::save_ocr(!self.ocr) {
+                            self.ocr = !self.ocr;
+                            self.setting_labels();
+                        } else {
+                            show_message(
+                                window,
+                                text("Не удалось сохранить настройку.", "Could not save setting."),
+                                MB_ICONERROR,
+                            );
+                        }
+                    }
+                    (CLEANUP, 0) => {
+                        if !self.cleanup
+                            && !self.demo
+                            && show_message(
+                                window,
+                                text(
+                                    "Автоматически удалять обработанные старые логи игры? Журнал рейдов сохранится.",
+                                    "Automatically delete old game logs after processing? Your raid journal will be kept.",
+                                ),
+                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                            ) != IDYES
+                        {
+                            return Some(0);
+                        }
+                        if self.demo || crate::windows::save_cleanup(!self.cleanup) {
+                            self.cleanup = !self.cleanup;
+                            self.setting_labels();
+                        } else {
+                            show_message(
+                                window,
+                                text(
+                                    "Не удалось сохранить настройку очистки.",
+                                    "Could not save the cleanup setting.",
+                                ),
+                                MB_ICONERROR,
+                            );
+                        }
+                    }
+                    (RETENTION, code) if code == CBN_SELCHANGE as u16 => {
+                        let index = SendMessageW(self.retention, CB_GETCURSEL, 0, 0);
+                        if !self.demo
+                            && let Some(&days) = crate::windows::RETENTION_DAYS.get(index as usize)
+                            && !crate::windows::save_retention(days)
+                        {
+                            self.update_retention(saved_retention_index());
+                            show_message(
+                                window,
+                                text(
+                                    "Не удалось сохранить срок хранения.",
+                                    "Could not save the log retention period.",
+                                ),
+                                MB_ICONERROR,
+                            );
+                        }
+                    }
+                    (UNINSTALL, 0) => {
+                        if !self.demo
+                            && let Some(uninstaller) = crate::windows::uninstaller()
+                        {
+                            let answer = show_message(
+                                window,
+                                text(
+                                    "Удалить Tarkov Stats и его ярлыки? Локальный журнал рейдов останется на этом ПК.",
+                                    "Uninstall Tarkov Stats and its shortcuts? Your local raid journal will stay on this PC.",
+                                ),
+                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                            );
+                            if answer == IDYES {
+                                if crate::windows::start_uninstaller(uninstaller) {
+                                    DestroyWindow(window);
+                                } else {
+                                    show_message(
+                                        window,
+                                        text(
+                                            "Не удалось запустить удаление.",
+                                            "Could not start the uninstaller.",
+                                        ),
+                                        MB_ICONERROR,
+                                    );
+                                }
+                            }
+                        } else {
+                            show_message(
+                                window,
+                                text(
+                                    "Удаление доступно для приложения, установленного через установщик.",
+                                    "Uninstall is available for copies installed through Setup.",
+                                ),
+                                MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                    (id, 0) if (FIRST_DAY..FIRST_DAY + CALENDAR_DAYS as u16).contains(&id) => {
+                        self.select_day(window, i32::from(id - FIRST_DAY));
                     }
                     _ => return None,
                 },
+                WM_NOTIFY => {
+                    let notification = &*(lp as *const NMHDR);
+                    if notification.idFrom == SEASON as usize
+                        && notification.code == DTN_DATETIMECHANGE
+                    {
+                        let d = (*(lp as *const NMDATETIMECHANGE)).st;
+                        if let Some(date) =
+                            NaiveDate::from_ymd_opt(d.wYear as i32, d.wMonth as u32, d.wDay as u32)
+                            && date != self.season_start
+                        {
+                            if self.demo || crate::windows::save_season_start(date) {
+                                self.season_start = date;
+                            } else {
+                                show_message(
+                                    window,
+                                    text(
+                                        "Не удалось сохранить дату сезона.",
+                                        "Could not save season date.",
+                                    ),
+                                    MB_ICONERROR,
+                                );
+                            }
+                        }
+                        return Some(0);
+                    }
+                    if notification.idFrom == HISTORY as usize {
+                        if notification.code == NM_CUSTOMDRAW {
+                            return Some(self.draw_history(&*(lp as *const NMLVCUSTOMDRAW)));
+                        }
+                        if matches!(notification.code, NM_CLICK | NM_RETURN) {
+                            let index = if notification.code == NM_CLICK {
+                                (*(lp as *const NMITEMACTIVATE)).iItem
+                            } else {
+                                SendMessageW(
+                                    self.history,
+                                    LVM_GETNEXTITEM,
+                                    usize::MAX,
+                                    LVNI_SELECTED as LPARAM,
+                                ) as i32
+                            };
+                            if index >= 0 {
+                                self.open_raid(window, index as usize);
+                            }
+                            return Some(0);
+                        }
+                    }
+                    if notification.idFrom != MAPS_LIST as usize {
+                        return None;
+                    }
+                    if notification.code == NM_CUSTOMDRAW {
+                        return Some(self.draw_location(&*(lp as *const NMLVCUSTOMDRAW)));
+                    }
+                    if !matches!(notification.code, NM_CLICK | NM_RETURN) {
+                        return None;
+                    }
+                    let index = SendMessageW(
+                        self.maps,
+                        LVM_GETNEXTITEM,
+                        usize::MAX,
+                        LVNI_SELECTED as LPARAM,
+                    );
+                    if let Some((slug, _)) = self.ranked_maps.get(index as usize) {
+                        self.chosen = (self.chosen.as_ref() != Some(slug)).then(|| slug.clone());
+                        if let Some(d) = self.selected_day {
+                            self.mode = self.mode_for_day(d);
+                        }
+                        self.filter(window);
+                    }
+                }
                 WM_DRAWITEM => {
                     let item = &*(lp as *const DRAWITEMSTRUCT);
-                    let focused = item.itemState & ODS_FOCUS != 0;
-                    let selected = item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0;
-                    FillRect(
+                    let Some(pass) = Canvas::begin(
                         item.hDC,
-                        &item.rcItem,
-                        if selected { self.border } else { self.input },
-                    );
-                    if item.CtlType == ODT_BUTTON || item.itemState & ODS_COMBOBOXEDIT != 0 {
-                        FrameRect(
-                            item.hDC,
-                            &item.rcItem,
+                        item.rcItem,
+                        if item.CtlID >= FIRST_DAY as u32 {
+                            Layer::Day
+                        } else {
+                            Layer::Button
+                        },
+                    ) else {
+                        return Some(0);
+                    };
+                    let canvas = &pass;
+                    let bounds = logical(item.rcItem);
+                    let focused = item.itemState & ODS_FOCUS != 0;
+                    let selected = item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0
+                        || item.CtlID == MODE as u32 + self.mode as u32;
+                    if let Some(index) = item.CtlID.checked_sub(FIRST_DAY.into())
+                        && index < CALENDAR_DAYS as u32
+                    {
+                        let day = self.day_at(index as usize);
+                        self.draw_date(canvas, bounds, day, focused);
+                        return Some(1);
+                    }
+                    let id = item.CtlID as u16;
+                    if id == UPDATE {
+                        self.update_icon(canvas, bounds, focused, selected);
+                        return Some(1);
+                    }
+                    if self.draw_extra(
+                        canvas,
+                        bounds,
+                        id,
+                        focused,
+                        selected,
+                        item.itemState & ODS_DISABLED != 0,
+                    ) {
+                        return Some(1);
+                    }
+                    if matches!(id, LANGUAGE | ENGLISH) {
+                        let active = (id == ENGLISH) == (text("ru", "en") == "en");
+                        fill(canvas, &bounds, PANEL);
+                        rounded(
+                            canvas,
+                            bounds,
+                            if active { BORDER } else { INPUT },
                             if focused {
-                                GetStockObject(WHITE_BRUSH)
+                                TEXT
+                            } else if active {
+                                MUTED
                             } else {
-                                self.border
+                                BORDER
                             },
+                            10,
+                        );
+                        canvas.text(
+                            if id == ENGLISH { "EN" } else { "RU" },
+                            bounds,
+                            self.font,
+                            if active { TEXT } else { MUTED },
+                            true,
+                        );
+                        return Some(1);
+                    }
+                    if (MODE..MODE + 5).contains(&id)
+                        && (self.design != 0 || self.has_arena && size(window).0 < 560)
+                    {
+                        let dc = canvas;
+                        let rect = bounds;
+                        let active = self.mode == (id - MODE) as usize;
+                        fill(dc, &rect, BACKGROUND);
+                        if self.design == 1 {
+                            rounded(
+                                dc,
+                                rect,
+                                if active || selected { BORDER } else { INPUT },
+                                if active { MUTED } else { INPUT },
+                                12,
+                            );
+                        } else {
+                            fill(
+                                dc,
+                                &RECT {
+                                    top: rect.bottom - if active { 2 } else { 1 },
+                                    ..rect
+                                },
+                                if active { TEXT } else { BORDER },
+                            );
+                        }
+                        dc.text(
+                            mode_name((id - MODE) as usize),
+                            rect,
+                            if rect.right < 90 {
+                                self.small
+                            } else {
+                                self.font
+                            },
+                            if active || selected { TEXT } else { MUTED },
+                            true,
+                        );
+                        if focused {
+                            frame(dc, &rect, TEXT);
+                        }
+                        return Some(1);
+                    }
+                    let header_link = matches!(item.CtlID as u16, SITE | HOME | PROFILE);
+                    fill(
+                        canvas,
+                        &bounds,
+                        if selected {
+                            BORDER
+                        } else if header_link {
+                            PANEL
+                        } else {
+                            INPUT
+                        },
+                    );
+                    if item.CtlType == ODT_BUTTON && (!header_link || focused) {
+                        rounded(
+                            canvas,
+                            bounds,
+                            if selected { BORDER } else { INPUT },
+                            if focused { TEXT } else { BORDER },
+                            9,
                         );
                     }
                     let mut buffer = [0u16; 128];
@@ -750,23 +2836,27 @@ impl Journal {
                         .position(|&value| value == 0)
                         .unwrap_or(buffer.len());
                     let value = String::from_utf16_lossy(&buffer[..end]);
-                    let rect = item.rcItem;
+                    let rect = bounds;
                     draw_text(
-                        item.hDC,
+                        canvas,
                         &value,
                         rect.left + 8,
                         rect.top + (rect.bottom - rect.top - 18).max(0) / 2,
-                        self.font,
-                        TEXT,
-                        rect.right - rect.left - 14,
+                        match item.CtlID as u16 {
+                            SITE => self.heading,
+                            HOME | PROFILE | QUIETER | LOUDER | TEST_SOUND => self.small,
+                            _ => self.font,
+                        },
+                        if item.CtlID == u32::from(UNINSTALL) {
+                            0xaeb4f3
+                        } else if item.itemState & ODS_DISABLED == 0 {
+                            TEXT
+                        } else {
+                            MUTED
+                        },
+                        rect.right - rect.left - if item.CtlID == u32::from(SITE) { 9 } else { 14 },
                     );
                     return Some(1);
-                }
-                WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                    let dc = wp as HDC;
-                    SetTextColor(dc, TEXT);
-                    SetBkColor(dc, INPUT);
-                    return Some(self.input as LRESULT);
                 }
                 _ => return None,
             }
@@ -774,114 +2864,283 @@ impl Journal {
         Some(0)
     }
 
+    fn draw_location(&self, item: &NMLVCUSTOMDRAW) -> LRESULT {
+        let d = &item.nmcd;
+        if d.dwDrawStage == CDDS_PREPAINT {
+            return CDRF_NOTIFYITEMDRAW as LRESULT;
+        }
+        if d.dwDrawStage != CDDS_ITEMPREPAINT {
+            return CDRF_DODEFAULT as LRESULT;
+        }
+        let Some((slug, n)) = self.ranked_maps.get(d.dwItemSpec) else {
+            return CDRF_DODEFAULT as LRESULT;
+        };
+        let active = self.chosen.as_ref() == Some(slug);
+        unsafe {
+            let mut row = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            SendMessageW(
+                self.maps,
+                LVM_GETITEMRECT,
+                d.dwItemSpec,
+                &mut row as *mut _ as LPARAM,
+            );
+            row.right = list_width_px(self.maps);
+            let Some(canvas) = Canvas::begin(d.hdc, row, Layer::Locations) else {
+                return CDRF_DODEFAULT as LRESULT;
+            };
+            let dc = &canvas;
+            let row = logical(row);
+            let hovered = scroll::hovered(self.maps, d.dwItemSpec);
+            let tint = self.map_stats.get(slug).map_or(MUTED, |s| s.color());
+            fill(
+                dc,
+                &row,
+                if hovered {
+                    scroll::tint(tint)
+                } else if active {
+                    0x221f14
+                } else {
+                    PANEL
+                },
+            );
+            if hovered {
+                fill(dc, &RECT { right: 3, ..row }, tint);
+            }
+            let y = (row.top + row.bottom) / 2;
+            let wide = row.right > 170;
+            let with_tile = self.mode != ARENA && (wide || self.design == 2);
+            let x = if with_tile {
+                if wide { 42 } else { 33 }
+            } else {
+                7
+            };
+            if self.design == 2 && wide {
+                let track = RECT {
+                    left: x,
+                    top: row.bottom - 3,
+                    right: row.right - 10,
+                    bottom: row.bottom - 1,
+                };
+                fill(dc, &track, INPUT);
+
+                if *n > 0 {
+                    let peak = self
+                        .ranked_maps
+                        .iter()
+                        .map(|m| m.1)
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    fill(
+                        dc,
+                        &RECT {
+                            right: x + ((track.right - x) * (*n as i32) / peak as i32).max(2),
+                            ..track
+                        },
+                        MUTED,
+                    );
+                }
+            }
+            if with_tile && let Some(i) = TILE_MAPS.iter().position(|m| *m == slug) {
+                let w = if wide { 34 } else { 29 };
+                dc.map(i, if wide { 3 } else { 1 }, y - w * 3 / 8, w);
+            }
+            draw_text(
+                dc,
+                label(slug),
+                x,
+                y - 10,
+                if row.right < 205 {
+                    self.small
+                } else {
+                    self.font
+                },
+                TEXT,
+                row.right - x - if wide { 39 } else { 30 },
+            );
+            let value = n.to_string();
+            draw_text(
+                dc,
+                &value,
+                row.right - if wide { 10 } else { 3 } - value.len() as i32 * 8,
+                y - 10,
+                self.font,
+                if active { TEXT } else { MUTED },
+                34,
+            );
+            if GetFocus() == self.maps
+                && SendMessageW(
+                    self.maps,
+                    LVM_GETITEMSTATE,
+                    d.dwItemSpec,
+                    LVIS_FOCUSED as LPARAM,
+                ) != 0
+            {
+                frame(dc, &row, TEXT);
+            }
+        }
+        CDRF_SKIPDEFAULT as LRESULT
+    }
+
     fn paint(&self, window: HWND) {
         unsafe {
             let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(window, &mut paint);
+            let target = BeginPaint(window, &mut paint);
             let (width, height) = size(window);
-            FillRect(dc, &paint.rcPaint, self.background);
-            let draw = |text, x, y, font, color, max_width| {
-                draw_text(dc, text, x, y, font, color, max_width)
+            let mut bounds = RECT::default();
+            GetClientRect(window, &mut bounds);
+            let Some(pass) = Canvas::begin(target, bounds, Layer::Page) else {
+                EndPaint(window, &paint);
+                return;
             };
-            draw("TARKOV STATS", 18, 22, self.font, TEXT, 165);
-            FillRect(
+            let dc = &pass;
+            fill(dc, &logical(bounds), BACKGROUND);
+            let draw = |value: &str, x, y, font, color, max_width| {
+                draw_text(dc, value, x, y, font, color, max_width)
+            };
+            let box_at = |left, top, right, bottom| {
+                rounded(
+                    dc,
+                    RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                    PANEL,
+                    BORDER,
+                    12,
+                );
+            };
+            let rule = |left, top, right, bottom| {
+                fill(
+                    dc,
+                    &RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                    BORDER,
+                );
+            };
+            fill(
                 dc,
                 &RECT {
                     left: 0,
-                    top: 59,
+                    top: 0,
                     right: width,
-                    bottom: 60,
+                    bottom: 51,
                 },
-                self.border,
+                PANEL,
             );
-            draw(
-                text("МОИ РЕЙДЫ", "MY RAIDS"),
-                18,
-                72,
-                self.title,
-                TEXT,
-                width - 36,
-            );
-            draw(&self.status, 20, 118, self.font, MUTED, width - 40);
-            let card = (width - 56) / 3;
-            for (i, title) in [
-                text("Рейды", "Raids"),
-                text("Время рейдов", "Raid duration"),
-                text("Перезаходы", "Reconnects"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let left = 18 + i as i32 * (card + 10);
-                let rect = RECT {
-                    left,
-                    top: 146,
-                    right: left + card,
-                    bottom: 196,
-                };
-                FillRect(dc, &rect, self.panel);
-                FrameRect(dc, &rect, self.border);
-                draw(title, left + 10, 148, self.font, MUTED, card - 17);
-                draw(&self.totals[i], left + 10, 165, self.bold, TEXT, card - 17);
+            rule(0, 50, width, 51);
+            if !self.settings_open && !self.status.is_empty() && width > 560 {
+                draw(&self.status, 173, 16, self.small, MUTED, width - 382);
             }
-            let (history, maps) = Self::panels(width, height);
-            for (panel, title) in [
-                (history, text("ИСТОРИЯ", "HISTORY")),
-                (maps, text("ПО КАРТАМ", "BY MAP")),
-            ] {
-                FillRect(dc, &panel, self.panel);
-                FrameRect(dc, &panel, self.border);
+
+            if self.detail.is_some() && !self.settings_open {
                 draw(
-                    title,
-                    panel.left + 9,
-                    panel.top + 7,
-                    self.bold,
+                    if self.mode == ARENA {
+                        text("Матч", "Match")
+                    } else {
+                        text("Рейд", "Raid")
+                    },
+                    18,
+                    14,
+                    self.heading,
                     TEXT,
-                    panel.right - panel.left - 14,
+                    130,
                 );
             }
-            let history_width = history.right - history.left - 36;
-            draw(
-                text("Дата и время", "Date and time"),
-                history.left + 12,
-                history.top + 37,
-                self.font,
-                MUTED,
-                106,
-            );
-            draw(
-                text("Карта", "Map"),
-                history.left + 120,
-                history.top + 37,
-                self.font,
-                MUTED,
-                110,
-            );
-            let third = history.left + 120 + (history_width / 3).clamp(128, 240);
-            draw(
-                text("Длительность", "Duration"),
-                third,
-                history.top + 37,
-                self.font,
-                MUTED,
-                history.right - third - 11,
-            );
-            draw(
-                text("Карта", "Map"),
-                maps.left + 12,
-                maps.top + 37,
-                self.font,
-                MUTED,
-                100,
-            );
-            draw(
-                text("Рейды", "Raids"),
-                maps.right - 66,
-                maps.top + 37,
-                self.font,
-                MUTED,
-                53,
-            );
+            if self.settings_open {
+                let [app, storage, actions] = Self::settings_panels(width);
+                let full = app.right - app.left;
+                draw(
+                    text("Настройки", "Settings"),
+                    app.left,
+                    64,
+                    self.title,
+                    TEXT,
+                    full - 85,
+                );
+                draw(
+                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    18,
+                    16,
+                    self.small,
+                    MUTED,
+                    64,
+                );
+                draw(
+                    text("Начало сезона", "Season start"),
+                    app.right - 243,
+                    74,
+                    self.small,
+                    MUTED,
+                    111,
+                );
+                for (rect, name) in [
+                    (app, text("ПРИЛОЖЕНИЕ", "APPLICATION")),
+                    (storage, text("РЕЙДЫ И ДАННЫЕ", "RAIDS AND DATA")),
+                ] {
+                    draw(name, rect.left, rect.top - 22, self.small, MUTED, full);
+                    box_at(rect.left, rect.top, rect.right, rect.bottom);
+                    for y in if rect.top == app.top {
+                        vec![rect.top + 44, rect.top + 88]
+                    } else {
+                        (1..=6).map(|i| rect.top + 41 * i + 1).collect()
+                    } {
+                        rule(rect.left + 18, y, rect.right - 18, y + 1);
+                    }
+                }
+                draw(
+                    text("Язык интерфейса", "Interface language"),
+                    app.left + 18,
+                    app.top + 100,
+                    self.font,
+                    TEXT,
+                    full - 185,
+                );
+                draw(
+                    text("Срок хранения логов", "Keep log files for"),
+                    storage.left + 18,
+                    storage.top + 216,
+                    self.font,
+                    if self.cleanup { TEXT } else { MUTED },
+                    full - 185,
+                );
+                draw(
+                    if self.demo {
+                        text(
+                            "В предпросмотре настройки не сохраняются.",
+                            "Preview changes apply only to this window.",
+                        )
+                    } else {
+                        text(
+                            "После удаления приложения журнал останется на компьютере.",
+                            "Uninstalling keeps the journal on this computer.",
+                        )
+                    },
+                    actions.left,
+                    actions.top + 4,
+                    self.small,
+                    MUTED,
+                    full,
+                );
+            } else if let Some(i) = self.position() {
+                if self.raids[self.entries[i]].arena.is_some() {
+                    self.paint_arena(dc, width, i);
+                } else {
+                    self.paint_details(dc, width, height, i);
+                }
+            } else {
+                self.dashboard(dc, width, height);
+            }
+            drop(pass);
             EndPaint(window, &paint);
         }
     }
@@ -890,43 +3149,464 @@ impl Journal {
 fn size(window: HWND) -> (i32, i32) {
     let mut rect = RECT::default();
     unsafe { GetClientRect(window, &mut rect) };
-    (rect.right, rect.bottom)
+    (dip(rect.right), dip(rect.bottom))
 }
 
-fn draw_text(dc: HDC, text: &str, x: i32, y: i32, font: HFONT, color: u32, width: i32) {
-    let mut text = wide(text);
-    unsafe {
-        let old = SelectObject(dc, font);
-        SetTextColor(dc, color);
-        SetBkMode(dc, TRANSPARENT as i32);
-        let mut rect = RECT {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + 42,
-        };
-        DrawTextW(
-            dc,
-            text.as_mut_ptr(),
-            -1,
-            &mut rect,
-            DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS,
+fn show_message(window: HWND, message: &str, flags: MESSAGEBOX_STYLE) -> i32 {
+    unsafe { MessageBoxW(window, wide(message).as_ptr(), w!("Tarkov Stats"), flags) }
+}
+
+fn saved_retention_index() -> usize {
+    let days = crate::windows::retention_days();
+    crate::windows::RETENTION_DAYS
+        .iter()
+        .position(|&value| value == days)
+        .unwrap_or(1)
+}
+
+fn open_site(window: HWND) {
+    let opened = std::env::var_os("SystemRoot").is_some_and(|root| {
+        std::process::Command::new(std::path::PathBuf::from(root).join("explorer.exe"))
+            .arg("https://tarkovstats.ru/")
+            .env_remove(TOKEN_ENV)
+            .spawn()
+            .is_ok()
+    });
+    if !opened {
+        show_message(
+            window,
+            text(
+                "Не удалось открыть tarkovstats.ru.",
+                "Could not open tarkovstats.ru.",
+            ),
+            MB_ICONERROR,
         );
-        SelectObject(dc, old);
     }
 }
 
-fn display_duration(seconds: i64) -> String {
-    let minutes = (seconds + 30) / 60;
-    if minutes >= 60 {
+fn draw_text(dc: &Canvas, value: &str, x: i32, y: i32, font: HFONT, c: u32, width: i32) {
+    dc.text(
+        value,
+        RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + 44,
+        },
+        font,
+        c,
+        false,
+    )
+}
+
+fn motion_allowed() -> bool {
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        ) != 0
+            && enabled != 0
+    }
+}
+
+// Draw one small antialiased circle in memory, then transfer the cell in one GDI call.
+fn precise(seconds: i64) -> String {
+    if seconds >= 3600 {
         format!(
-            "{} {} {} {}",
-            minutes / 60,
-            text("ч", "h"),
-            minutes % 60,
-            text("мин", "min")
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
         )
     } else {
-        format!("{minutes} {}", text("мин", "min"))
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+impl Journal {
+    fn fade_window(&mut self, window: HWND, hiding: bool) -> bool {
+        if !motion_allowed() {
+            return false;
+        }
+        unsafe {
+            let flags = GetWindowLongW(window, GWL_EXSTYLE);
+            SetWindowLongW(window, GWL_EXSTYLE, flags | WS_EX_LAYERED as i32);
+            if SetLayeredWindowAttributes(window, 0, if hiding { 255 } else { 0 }, LWA_ALPHA) == 0
+                || SetTimer(window, FADE, 16, None) == 0
+            {
+                SetWindowLongW(window, GWL_EXSTYLE, flags);
+                return false;
+            }
+        }
+        self.fade = Some((std::time::Instant::now(), hiding));
+        true
+    }
+
+    fn position(&self) -> Option<usize> {
+        let id = self.detail.as_ref()?;
+        self.entries
+            .iter()
+            .position(|idx| self.raids[*idx].id == *id)
+    }
+
+    fn open_raid(&mut self, window: HWND, i: usize) {
+        let Some(index) = self.entries.get(i) else {
+            return;
+        };
+        if self.detail.is_none() {
+            self.expanded = false;
+        }
+        self.kill_page = 0;
+        if motion_allowed() {
+            self.slide = Some((
+                std::time::Instant::now(),
+                if self.position().is_some_and(|p| p > i) {
+                    -1
+                } else {
+                    1
+                },
+            ));
+            unsafe {
+                SetTimer(window, 4, 16, None);
+            }
+        }
+        self.detail = Some(self.raids[*index].id.clone());
+
+        self.layout(window);
+        unsafe {
+            let focus = GetFocus();
+            for (button, ok) in [
+                (self.nav[1], i > 0),
+                (self.nav[2], i + 1 < self.entries.len()),
+            ] {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                    button,
+                    i32::from(ok),
+                );
+            }
+            if !self.nav.contains(&focus)
+                || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(focus) == 0
+            {
+                focus_control(self.nav[0]);
+            }
+            InvalidateRect(window, ptr::null(), 0);
+        }
+    }
+
+    fn back(&mut self, window: HWND) {
+        let pos = self.position();
+        self.detail = None;
+        self.layout(window);
+        unsafe {
+            if let Some(i) = pos {
+                let state = LVITEMW {
+                    stateMask: LVIS_FOCUSED | LVIS_SELECTED,
+                    state: LVIS_FOCUSED,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.history,
+                    LVM_SETITEMSTATE,
+                    i,
+                    &state as *const _ as LPARAM,
+                );
+                SendMessageW(self.history, LVM_ENSUREVISIBLE, i, 0);
+            }
+            focus_control(self.history);
+            InvalidateRect(self.history, ptr::null(), 0);
+            InvalidateRect(window, ptr::null(), 0);
+        }
+    }
+
+    fn draw_history(&self, item: &NMLVCUSTOMDRAW) -> LRESULT {
+        let d = &item.nmcd;
+        if d.dwDrawStage == CDDS_PREPAINT {
+            return CDRF_NOTIFYITEMDRAW as LRESULT;
+        }
+        if d.dwDrawStage != CDDS_ITEMPREPAINT {
+            return CDRF_DODEFAULT as LRESULT;
+        }
+        let Some(index) = self.entries.get(d.dwItemSpec) else {
+            return CDRF_DODEFAULT as LRESULT;
+        };
+        let r = &self.raids[*index];
+        let Ok(start) = DateTime::parse_from_rfc3339(&r.started_at) else {
+            return CDRF_DODEFAULT as LRESULT;
+        };
+        let start = start.with_timezone(&Local);
+        let dc = d.hdc;
+        let mut row = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..Default::default()
+        };
+        if unsafe {
+            SendMessageW(
+                self.history,
+                LVM_GETITEMRECT,
+                d.dwItemSpec,
+                &mut row as *mut RECT as LPARAM,
+            )
+        } == 0
+        {
+            return CDRF_DODEFAULT as LRESULT;
+        }
+        let space = dip(list_width_px(self.history));
+        row.right = px(space);
+        let Some(canvas) = Canvas::begin(dc, row, Layer::History) else {
+            return CDRF_DODEFAULT as LRESULT;
+        };
+        let dc = &canvas;
+        self.history_row(dc, logical(row), space, r, start, d.dwItemSpec);
+        CDRF_SKIPDEFAULT as LRESULT
+    }
+    fn paint_arena(&self, dc: &Canvas, width: i32, pos: usize) {
+        let r = &self.raids[self.entries[pos]];
+        let edge = ((width - 880) / 2).max(16);
+        let area = width - 2 * edge;
+
+        let draw = |v: &str, x, y, f, c, w| draw_text(dc, v, x, y, f, c, w);
+        let Ok(start) = DateTime::parse_from_rfc3339(&r.started_at) else {
+            return;
+        };
+        let start = start.with_timezone(&Local);
+        let end = r
+            .ended_at
+            .as_ref()
+            .or(r.estimated_end.as_ref())
+            .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+            .map(|e| e.with_timezone(&Local));
+        let unknown = "—".to_string();
+        let actual = r.combat.as_ref().and_then(|s| s.seconds);
+        let time = actual
+            .map(|v| precise(i64::from(v)))
+            .or_else(|| end.map(|t| precise((t - start).num_seconds())))
+            .unwrap_or(unknown.clone());
+        let fmt = if end.is_some_and(|t| t.date_naive() != start.date_naive()) {
+            "%d.%m  %H:%M:%S"
+        } else {
+            "%H:%M:%S"
+        };
+        draw(
+            &format!(
+                "{}    ·    {} {} / {}",
+                start.format("%d.%m.%Y"),
+                if r.arena.is_some() {
+                    text("Матч", "Match")
+                } else {
+                    text("Рейд", "Raid")
+                },
+                pos + 1,
+                self.entries.len()
+            ),
+            edge,
+            129,
+            self.small,
+            MUTED,
+            area,
+        );
+        let mut map_x = edge;
+        if let Some(i) = TILE_MAPS.iter().position(|m| *m == r.map) {
+            dc.map(i, edge, 157, 40);
+            map_x += 51;
+        }
+        draw(
+            label(&r.map),
+            map_x,
+            151,
+            if area < 500 && label(&r.map).chars().count() > 10 {
+                self.bold
+            } else {
+                self.title
+            },
+            TEXT,
+            area - 118 - (map_x - edge),
+        );
+        draw(&time, width - edge - 114, 160, self.bold, TEXT, 114);
+        let mut tiles = vec![
+            (text("Начало", "Started"), start.format(fmt).to_string()),
+            (
+                text("Завершение", "Ended"),
+                end.map(|e| e.format(fmt).to_string())
+                    .unwrap_or(unknown.clone()),
+            ),
+        ];
+        if let Some(m) = &r.arena {
+            tiles.extend([
+                (text("Смерти", "Deaths"), m.deaths.to_string()),
+                (
+                    text("Раундов завершено", "Rounds finished"),
+                    if m.finished > 0 {
+                        m.finished.to_string()
+                    } else {
+                        unknown.clone()
+                    },
+                ),
+                (text("Игра", "Game"), "Arena".into()),
+                (
+                    text("Размер группы", "Party size"),
+                    m.party.map(|n| n.to_string()).unwrap_or(unknown.clone()),
+                ),
+                (
+                    text("Признак режима", "Mode signal"),
+                    m.system.unwrap_or("—").into(),
+                ),
+                (
+                    text("Конец матча", "Match end"),
+                    if end.is_some() {
+                        text("Записан", "Recorded").into()
+                    } else {
+                        text("Нет записи", "Not recorded").into()
+                    },
+                ),
+            ]);
+        }
+        let cols = if area >= 675 { 4 } else { 2 };
+        let step = if cols == 4 { 70 } else { 56 };
+        let network_y = 221 + 8 / cols * step;
+        for (i, (k, v)) in tiles.drain(..).enumerate() {
+            let x = edge + i as i32 % cols * (area / cols);
+            let y = 216 + i as i32 / cols * step;
+            draw(k, x, y, self.small, MUTED, area / cols - 5);
+            let color = TEXT;
+            draw(&v, x, y + 18, self.heading, color, area / cols - 5);
+        }
+        {
+            for y in [202, network_y] {
+                fill(
+                    dc,
+                    &RECT {
+                        left: edge,
+                        right: width - edge,
+                        top: y,
+                        bottom: y + 1,
+                    },
+                    BORDER,
+                );
+            }
+        }
+        if r.arena.is_some() {
+            draw(
+                text(
+                    "Счёт и победитель не записаны",
+                    "Score and winner not recorded",
+                ),
+                edge,
+                network_y + 14,
+                self.heading,
+                TEXT,
+                area,
+            );
+            draw(
+                text(
+                    "События Dead и Finished из журнала игры.",
+                    "Counts use Dead and Finished events.",
+                ),
+                edge,
+                network_y + 48,
+                self.small,
+                MUTED,
+                area,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+    #[test]
+    fn map_order_uses_filtered_totals() {
+        let stats = [
+            ("customs", 17),
+            ("factory", 6),
+            ("woods", 10),
+            ("shoreline", 3),
+            ("ground-zero", 4),
+        ]
+        .into_iter()
+        .map(|(m, raids)| {
+            (
+                m.to_string(),
+                Stats {
+                    raids,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+        let pvp = rank_maps(&stats, 2, None);
+        assert_eq!(pvp[0].0, "customs");
+        assert_eq!(pvp.len(), 5);
+        let pve = rank_maps(&BTreeMap::new(), 3, None);
+        assert_eq!(pve.len(), MAPS.len());
+        assert!(pve.iter().all(|m| m.1 == 0));
+    }
+    #[test]
+    fn survival_counts_run_throughs_but_ignores_unknowns() {
+        let mut row = RaidRow {
+            combat: None,
+            id: "1".into(),
+            map: "woods".into(),
+            started_at: String::new(),
+            ended_at: None,
+            estimated_end: None,
+            role: None,
+            screen_seconds: None,
+            outcome: None,
+            mode: None,
+            preparation: None,
+            network: None,
+            arena: None,
+            reconnects: 0,
+            fast_reconnects: 0,
+        };
+        let mut s = Stats::default();
+        s.add(&row, None);
+        assert_eq!(s.rate(), "—");
+        row.outcome = Some("killed".into());
+        s.add(&row, Some(580));
+        assert_eq!(s.color(), RED);
+        row.outcome = Some("survived".into());
+        s.add(&row, None);
+        assert_eq!((s.color(), s.rate()), (ORANGE, "50%".to_string()));
+        assert_eq!(precise(s.seconds / s.timed as i64), "09:40");
+        let mut only_win = Stats::default();
+        only_win.add(&row, None);
+        assert_eq!(only_win.color(), GREEN);
+        row.outcome = Some("missing".into());
+        s.add(&row, None);
+        assert_eq!(s.rate(), "33%");
+        let mut profile = Stats::default();
+        for (outcome, n) in [("survived", 7), ("killed", 2), ("runner", 1)] {
+            row.outcome = Some(outcome.into());
+            for _ in 0..n {
+                profile.add(&row, None);
+            }
+        }
+        assert_eq!(profile.rate(), "70%");
+        profile.add(&row, None);
+        profile.add(&row, None);
+        assert_eq!(profile.rate(), "58%");
+        for outcome in ["missing", "left"] {
+            row.outcome = Some(outcome.into());
+            profile.add(&row, None);
+        }
+        assert_eq!(profile.rate(), "50%");
+        assert_eq!(profile.raids, 14);
+        for (outcome, color) in [("runner", 0xffffff), ("missing", MISSING), ("left", YELLOW)] {
+            row.outcome = Some(outcome.into());
+            let mut day = Stats::default();
+            day.add(&row, None);
+            assert_eq!(day.color(), color);
+        }
+        row.screen_seconds = Some(85);
+        row.combat = Some(crate::combat::Stats {
+            seconds: Some(128),
+            ..Default::default()
+        });
+        assert_eq!(duration_label(&row), "01:25");
     }
 }

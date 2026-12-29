@@ -1,0 +1,606 @@
+//! Only structured values from post-raid UI are retained locally.
+use crate::text;
+use serde::{Deserialize, Serialize};
+
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<Kill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatal_hit: Option<String>,
+    pub victims: Vec<String>,
+    pub kills: Option<u32>,
+    pub shots: Option<u32>,
+    pub hits: Option<u32>,
+    pub damage: Option<u32>,
+    pub meters: Option<u32>,
+    pub seconds: Option<u32>,
+    pub xp: Option<u32>,
+    pub headshots: Option<u32>,
+    pub health_centi: Option<u32>,
+    pub fractures: Option<u32>,
+    pub bodies: Option<u32>,
+    pub safes: Option<u32>,
+    pub weapons: Option<u32>,
+    pub mods: Option<u32>,
+    pub gear: Option<u32>,
+}
+pub(crate) fn faction(s: &str) -> Option<&'static str> {
+    let key = s
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .collect::<String>();
+    Some(match key.as_str() {
+        "дикий" | "дикие" | "scav" | "scavs" | "playerscav" | "челобот" => "SCAV",
+        "bear" | "беар" | "веар" => "BEAR",
+        "usec" | "юсек" | "усек" => "USEC",
+        "чвк" | "pmc" => "PMC",
+        "untar" | "унтар" | "оон" | "миротворец" => "UNTAR",
+        "босс" | "богг" | "boss" | "scavboss" => "BOSS",
+        "снайпер" | "дикийснайпер" | "sniper" | "sniperscav" | "scavsniper" => {
+            "SNIPER"
+        }
+        "рейдер" | "рейдеры" | "raider" | "raiders" | "scavraider" => "RAIDER",
+        "охрана" | "охранник" | "свита" | "guard" | "bossguard" | "follower" => {
+            "GUARD"
+        }
+        "отступник" | "отступники" | "rogue" | "rogues" => "ROGUE",
+        "сектант" | "сектанты" | "cultist" | "cultists" | "жрец" | "cultistpriest"
+        | "cultistwarrior" => "CULTIST",
+        "blackdivision" | "черныйотряд" | "чернаядивизия" | "черныйдивизион" | "блэкдивижн" => {
+            "BLACK_DIVISION"
+        }
+        "зараженный" | "зомби" | "infected" | "zombie" => "INFECTED",
+        "головорез" | "goon" | "goons" => "GOON",
+        _ => return None,
+    })
+}
+
+fn clock(s: &str) -> Option<u32> {
+    let mut parts = s.trim_matches(|c: char| !c.is_ascii_digit()).split(':');
+    let h = parts.next()?.parse::<u32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let sec = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || h > 3 || m > 59 || sec > 59 {
+        return None;
+    }
+    Some(h * 3600 + m * 60 + sec)
+}
+fn number(s: &str) -> Option<u32> {
+    let x = s
+        .trim_matches(|c: char| !c.is_ascii_digit())
+        .replace(',', ".")
+        .parse::<f64>()
+        .ok()?;
+    (x <= 100000.).then(|| x.round() as u32)
+}
+impl Stats {
+    pub fn parse(lines: &[String]) -> Self {
+        let mut result = Self::default();
+        let joined = lines.join(" ").to_lowercase().replace('ё', "е");
+        if ![
+            "рейд окончен",
+            "рейд завершен",
+            "raid ended",
+            "raid exit status",
+        ]
+        .iter()
+        .any(|k| joined.contains(k))
+        {
+            return result;
+        }
+        let list = joined.contains("убитые")
+            || joined.contains("убийств")
+            || joined.contains("список убит")
+            || joined.contains("kill list")
+            || joined.contains("kills")
+            || joined.contains("фракция")
+            || joined.contains("faction")
+            || joined.contains("сторона")
+            || joined.contains("статус");
+        for l in lines {
+            let row = l.to_lowercase().replace('ё', "е");
+            let words: Vec<_> = row.split_whitespace().collect();
+            if words.len() < 2 {
+                continue;
+            }
+            let time = words.iter().find_map(|s| clock(s));
+            let indexed = words[0]
+                .trim_end_matches('.')
+                .parse::<u32>()
+                .is_ok_and(|n| (1..=100).contains(&n));
+            if list && (time.is_some() || indexed) && words.len() >= 3 {
+                let faction = words
+                    .iter()
+                    .skip(1)
+                    .filter_map(|s| faction(s))
+                    .collect::<Vec<_>>();
+                if faction.len() == 1 {
+                    result.victims.push(faction[0].to_owned());
+                }
+                continue;
+            }
+            let has = |keys: &[&str]| keys.iter().any(|k| row.contains(k));
+            if has(&["raid time", "время рейда", "time in raid", "время в рейде"])
+            {
+                result.seconds = time;
+                continue;
+            }
+            let Some(v) = words.iter().rev().take(2).find_map(|s| number(s)) else {
+                continue;
+            };
+            if has(&[
+                "пройденное расстояние",
+                "пройденная дистанция",
+                "пройдено",
+                "distance traveled",
+                "distance travelled",
+                "пройденный путь",
+            ]) {
+                let distance = if has(&["км", "km"]) {
+                    words
+                        .iter()
+                        .rev()
+                        .take(2)
+                        .find_map(|s| {
+                            s.trim_matches(|c: char| !c.is_ascii_digit())
+                                .replace(',', ".")
+                                .parse::<f64>()
+                                .ok()
+                        })
+                        .map(|n| (n * 1000.).round() as u32)
+                } else {
+                    Some(v)
+                };
+                result.meters = distance.filter(|n| *n <= 100000)
+            } else if has(&[
+                "ammo used",
+                "shots fired",
+                "израсходовано боеприпасов",
+                "израсходовано патронов",
+                "боеприпасов использовано",
+                "произведено выстрелов",
+                "выстрелов",
+            ]) && v < 10000
+            {
+                result.shots = Some(v)
+            } else if has(&["hit count", "попаданий", "число попаданий"])
+                && !has(&["точность", "%", "голов"])
+                && v < 10000
+            {
+                result.hits = Some(v)
+            } else if has(&[
+                "damage dealt to body",
+                "нанесено урона телу",
+                "урон по телу",
+                "урон телу",
+                "урон нанесенный по телу",
+            ]) {
+                result.damage = Some(v)
+            } else if words.len() == 2
+                && matches!(
+                    words[0].trim_end_matches(':'),
+                    "kills" | "убийства" | "убийств" | "убито"
+                )
+                && v <= 100
+            {
+                result.kills = Some(v)
+            }
+        }
+        result
+    }
+    pub fn has_numbers(&self) -> bool {
+        [
+            self.kills,
+            self.shots,
+            self.hits,
+            self.damage,
+            self.meters,
+            self.seconds,
+            self.xp,
+            self.headshots,
+            self.health_centi,
+            self.fractures,
+            self.bodies,
+            self.safes,
+            self.weapons,
+            self.mods,
+            self.gear,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![];
+        if !self.victims.is_empty() {
+            if self.kills != Some(self.victims.len() as u32) {
+                let n = self.victims.len();
+                lines.push(if let Some(k) = self.kills {
+                    format!("{} {n} / {k}", text("Прочитано строк", "Rows read"))
+                } else {
+                    format!(
+                        "{} {n} · {}",
+                        text("Убийств не менее", "At least"),
+                        text("Список неполный", "Partial list")
+                    )
+                });
+            }
+            let n = |s: &str| self.victims.iter().filter(|v| *v == s).count();
+            let pmc = n("USEC") + n("BEAR") + n("PMC");
+            lines.push(format!(
+                "{} {}   ·   USEC {}   ·   BEAR {}   ·   {} {}",
+                text("ЧВК", "PMC"),
+                pmc,
+                n("USEC"),
+                n("BEAR"),
+                text("Дикие", "Scavs"),
+                n("SCAV")
+            ));
+            let mut other = vec![];
+            for (key, name) in [
+                ("UNTAR", "UNTAR"),
+                ("BLACK_DIVISION", "Black Division"),
+                ("GOON", text("Головорезы", "Goons")),
+                ("INFECTED", text("Заражённые", "Infected")),
+                ("UNKNOWN", text("Прочие", "Other")),
+                ("BOSS", text("Боссы", "Bosses")),
+                ("SNIPER", text("Снайперы", "Snipers")),
+                ("RAIDER", text("Рейдеры", "Raiders")),
+                ("GUARD", text("Охрана", "Guards")),
+                ("ROGUE", text("Отступники", "Rogues")),
+                ("CULTIST", text("Сектанты", "Cultists")),
+            ] {
+                if n(key) > 0 {
+                    other.push(format!("{name} {}", n(key)))
+                }
+            }
+            if !other.is_empty() {
+                lines.extend(other.chunks(3).map(|c| c.join(" · ")));
+            }
+        }
+        let mut fields = vec![];
+        for (name, value) in [
+            (text("Убийства", "Kills"), self.kills),
+            (text("В голову", "Headshots"), self.headshots),
+            (text("Опыт", "XP"), self.xp),
+            (text("Выстрелы", "Shots"), self.shots),
+            (text("Попадания", "Hits"), self.hits),
+            (text("Урон", "Damage"), self.damage),
+            (text("Метры", "Meters"), self.meters),
+            (text("Тел обыскано", "Bodies searched"), self.bodies),
+            (text("Сейфы", "Safes"), self.safes),
+            (text("Оружие", "Weapons"), self.weapons),
+            (text("Обвесы", "Mods"), self.mods),
+            (text("Снаряжение", "Gear"), self.gear),
+            (text("Переломы", "Fractures"), self.fractures),
+        ] {
+            if let Some(v) = value {
+                let display = if v >= 1000 {
+                    format!("{} {:03}", v / 1000, v % 1000)
+                } else {
+                    v.to_string()
+                };
+                fields.push(format!("{name} {display}"))
+            }
+        }
+        if let Some(v) = self.health_centi {
+            fields.push(format!(
+                "{} {}{}{:02}",
+                text("Восстановлено HP", "HP restored"),
+                v / 100,
+                text(",", "."),
+                v % 100
+            ));
+        }
+        lines.extend(fields.chunks(3).map(|c| c.join("   ·   ")));
+        lines
+    }
+}
+#[derive(Default)]
+pub struct Confirm {
+    pub result: Stats,
+    previous: Option<Stats>,
+}
+impl Confirm {
+    pub fn observe(&mut self, s: Stats) {
+        if let Some(p) = &self.previous {
+            if s.victims == p.victims && s.victims.len() > self.result.victims.len() {
+                self.result.victims = s.victims.clone()
+            }
+            macro_rules! field {
+                ($f:ident) => {
+                    if s.$f.is_some() && s.$f == p.$f {
+                        self.result.$f = s.$f;
+                    }
+                };
+            }
+            field!(kills);
+            field!(shots);
+            field!(hits);
+            field!(meters);
+            field!(seconds);
+            field!(xp);
+            field!(damage);
+        }
+        self.previous = Some(s);
+    }
+}
+#[test]
+fn bilingual_pages() {
+    let mut c = Confirm::default();
+    let page = Stats::parse(&[
+        "РЕЙД ОКОНЧЕН".into(),
+        "Убитые".into(),
+        "1 00:01:03 name USEC".into(),
+        "2 00:02:15 nick BEAR".into(),
+        "3 00:04:36 кто-то Дикий".into(),
+    ]);
+    c.observe(page.clone());
+    assert!(c.result.victims.is_empty());
+    c.observe(page);
+    assert_eq!(c.result.victims, ["USEC", "BEAR", "SCAV"]);
+    let p = Stats::parse(&[
+        "RAID ENDED".into(),
+        "Ammo used 36".into(),
+        "Hit count 11".into(),
+        "Distance traveled 2.45 km".into(),
+        "Time in raid 00:16:23".into(),
+    ]);
+    c.observe(p.clone());
+    c.observe(p);
+    assert_eq!(
+        (
+            c.result.shots,
+            c.result.hits,
+            c.result.meters,
+            c.result.seconds
+        ),
+        (Some(36), Some(11), Some(2450), Some(983))
+    );
+    assert_eq!(Stats::parse(&["Kills 45".into()]), Stats::default());
+}
+
+#[test]
+fn bilingual_factions() {
+    for (a, b, kind) in [
+        ("БЕАР", "BEAR", "BEAR"),
+        ("юсек", "USEC", "USEC"),
+        ("ЧВК", "PMC", "PMC"),
+        ("Дикий", "SCAV", "SCAV"),
+        ("Сектант", "Cultist", "CULTIST"),
+        ("Босс", "Boss", "BOSS"),
+        ("Рейдер", "Raider", "RAIDER"),
+        ("Чёрная дивизия", "Black Division", "BLACK_DIVISION"),
+        ("Охрана", "Boss Guard", "GUARD"),
+        ("Снайпер", "Sniper", "SNIPER"),
+        ("Отступник", "Rogue", "ROGUE"),
+        ("Заражённый", "Infected", "INFECTED"),
+        ("Головорез", "Goon", "GOON"),
+        ("Миротворец", "UNTAR", "UNTAR"),
+    ] {
+        assert_eq!(faction(a), Some(kind));
+        assert_eq!(faction(b), Some(kind));
+    }
+    assert_eq!(faction("future event"), None);
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kill {
+    pub index: u32,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub weapon: Option<String>,
+    pub elapsed: Option<u32>,
+    pub hit: Option<String>,
+    pub distance: Option<String>,
+}
+
+impl Kill {
+    pub fn status(&mut self, raw: &str) {
+        if self.weapon.is_none()
+            && let Some((_, tail)) = raw.split_once(['(', '['])
+            && let Some((weapon, _)) = tail.split_once(',')
+        {
+            let weapon = weapon.trim().replace("НК ", "HK ").replace("Нк ", "HK ");
+            let weapon = if weapon.chars().any(|c| c.is_ascii_alphabetic()) {
+                weapon
+                    .replace('А', "A")
+                    .replace('К', "K")
+                    .replace('Н', "H")
+                    .replace('М', "M")
+                    .replace('С', "C")
+                    .replace('В', "B")
+                    .replace('Р', "P")
+            } else {
+                weapon
+            };
+            if ![" м", " m", " М", " M"].iter().any(|q| weapon.ends_with(q))
+                && (2..=36).contains(&weapon.chars().count())
+                && weapon
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " .-/".contains(c))
+                && body_part(&weapon).is_none()
+            {
+                self.weapon = Some(weapon);
+            }
+        }
+        let line = raw.to_lowercase().replace('ё', "е");
+        let body = body_part(&line);
+        if self.hit.is_none() {
+            self.hit = body.map(str::to_owned);
+        }
+        let clean = line.trim_end_matches([')', ']', '.', ' ']);
+        if let Some(prefix) = clean.strip_suffix(['м', 'm']) {
+            let n = prefix
+                .trim_end()
+                .rsplit([' ', '('])
+                .next()
+                .unwrap_or("")
+                .replace(',', ".");
+            if n.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                && n.parse::<f32>().is_ok_and(|v| v > 0. && v <= 3000.)
+            {
+                self.distance.get_or_insert(n);
+            }
+        }
+    }
+    pub fn hit_label(&self) -> &'static str {
+        body_label(self.hit.as_deref())
+    }
+}
+pub fn body_part(raw: &str) -> Option<&'static str> {
+    let l = raw.to_lowercase().replace('ё', "е");
+    let words = l.split(|c: char| !c.is_alphabetic()).collect::<Vec<_>>();
+    let has = |stems: &[&str]| words.iter().any(|w| stems.iter().any(|s| w.starts_with(s)));
+    let right = has(&["прав", "right"]) || words.contains(&"пр") || words.contains(&"r");
+    let left = has(&["лев", "left"])
+        || words.contains(&"л")
+        || words.contains(&"лв")
+        || words.contains(&"лев")
+        || words.contains(&"l");
+    let head = has(&["голов", "head"]);
+    let chest = has(&["груд", "thorax", "chest"]);
+    let stomach = has(&["живот", "stomach"]);
+    if has(&["горл", "throat"]) {
+        Some(if head {
+            "head_throat"
+        } else if chest {
+            "thorax_throat"
+        } else {
+            "throat"
+        })
+    } else if has(&["шея", "шею", "neck"]) {
+        Some(if head {
+            "head_neck"
+        } else if chest {
+            "thorax_neck"
+        } else {
+            "neck"
+        })
+    } else if has(&["подмыш", "armpit"]) {
+        Some(if left {
+            "left_pit"
+        } else if right {
+            "right_pit"
+        } else {
+            "pit"
+        })
+    } else if head {
+        Some(if has(&["глаз", "eyes"]) {
+            "eyes"
+        } else if has(&["темен", "темя", "top"]) {
+            "top"
+        } else if has(&["челюст", "jaw"]) {
+            "jaw"
+        } else if has(&["уши", "ухо", "ears"]) {
+            "ears"
+        } else if has(&["затыл", "nape"]) {
+            "nape"
+        } else if has(&["лицо", "face"]) {
+            "face"
+        } else {
+            "head"
+        })
+    } else if has(&["пах", "groin"]) {
+        Some("groin")
+    } else if has(&["ягодиц", "buttocks"]) {
+        Some("buttocks")
+    } else if chest || stomach {
+        let back = has(&["спин", "back"]);
+        let front = has(&["перед", "front"]);
+        Some(match (chest, back, front, left, right) {
+            (true, true, ..) => "thorax_back",
+            (false, true, ..) => "stomach_back",
+            (true, _, true, ..) => "thorax_front",
+            (false, _, true, ..) => "stomach_front",
+            (true, _, _, true, _) => "thorax_left",
+            (false, _, _, true, _) => "stomach_left",
+            (true, _, _, _, true) => "thorax_right",
+            (false, _, _, _, true) => "stomach_right",
+            (true, ..) => "thorax",
+            _ => "stomach",
+        })
+    } else if has(&["рук"]) || words.contains(&"arm") {
+        Some(if right {
+            "right_arm"
+        } else if left {
+            "left_arm"
+        } else {
+            "arm"
+        })
+    } else if has(&["ног"]) || words.contains(&"leg") {
+        Some(if right {
+            "right_leg"
+        } else if left {
+            "left_leg"
+        } else {
+            "leg"
+        })
+    } else {
+        None
+    }
+}
+pub fn body_label(part: Option<&str>) -> &'static str {
+    match part {
+        Some("top") => text("Голова, темя", "Head, top of the head"),
+        Some("jaw") => text("Голова, челюсть", "Head, jaws"),
+        Some("ears") => text("Голова, уши", "Head, ears"),
+        Some("nape") => text("Голова, затылок", "Head, nape"),
+        Some("face") => text("Голова, лицо", "Head, face"),
+        Some("pit") => text("Подмышка", "Armpit"),
+        Some("left_pit") => text("Левая подмышка", "Left armpit"),
+        Some("right_pit") => text("Правая подмышка", "Right armpit"),
+        Some("groin") => text("Живот, пах", "Stomach, groin"),
+        Some("buttocks") => text("Живот, ягодицы", "Stomach, buttocks"),
+        Some("neck") => text("Шея", "Neck"),
+        Some("head_neck") => text("Голова, шея", "Head, neck"),
+        Some("thorax_neck") => text("Грудь, шея", "Thorax, neck"),
+        Some("throat") => text("Горло", "Throat"),
+        Some("head_throat") => text("Голова, горло", "Head, throat"),
+        Some("thorax_throat") => text("Грудь, горло", "Thorax, throat"),
+        Some("thorax_left") => text("Грудь, слева", "Thorax, left"),
+        Some("thorax_right") => text("Грудь, справа", "Thorax, right"),
+        Some("thorax_back") => text("Грудь, со спины", "Thorax, back"),
+        Some("thorax_front") => text("Грудь, спереди", "Thorax, front"),
+        Some("stomach_left") => text("Живот, слева", "Stomach, left"),
+        Some("stomach_right") => text("Живот, справа", "Stomach, right"),
+        Some("stomach_back") => text("Живот, со спины", "Stomach, back"),
+        Some("stomach_front") => text("Живот, спереди", "Stomach, front"),
+        Some("eyes") => text("Голова, глаза", "Head, eyes"),
+        Some("left_arm") => text("Левая рука", "Left arm"),
+        Some("right_arm") => text("Правая рука", "Right arm"),
+        Some("left_leg") => text("Левая нога", "Left leg"),
+        Some("right_leg") => text("Правая нога", "Right leg"),
+        Some("head") => text("Голова", "Head"),
+        Some("thorax") => text("Грудь", "Thorax"),
+        Some("stomach") => text("Живот", "Stomach"),
+        Some("arm") => text("Рука", "Arm"),
+        Some("leg") => text("Нога", "Leg"),
+        Some("body") => text("Тело", "Body"),
+        _ => "—",
+    }
+}
+
+#[test]
+fn hit_zones() {
+    for (raw, expected) in [
+        ("Head, Top of the head", "top"),
+        ("Голова, теменная часть", "top"),
+        ("Head, Jaws", "jaw"),
+        ("Голова, уши", "ears"),
+        ("Thorax, Throat", "thorax_throat"),
+        ("пр.рук", "right_arm"),
+        ("лев. ног.", "left_leg"),
+        ("правая нога", "right_leg"),
+        ("Left arm", "left_arm"),
+        ("живот", "stomach"),
+        ("голова, глаза", "eyes"),
+        ("в голову", "head"),
+        ("грудная клетка", "thorax"),
+    ] {
+        assert_eq!(body_part(raw), Some(expected));
+    }
+    assert_eq!(body_part("Убит (AK, 4 м)"), None);
+}

@@ -1,9 +1,17 @@
-﻿#define AppName "Tarkov Stats"
-#define AppVersion "0.3.1"
+﻿#ifdef Preview
+#define AppName "Tarkov Stats Preview"
+#else
+#define AppName "Tarkov Stats"
+#endif
+#define AppVersion "0.5.0"
 #define SettingsKey "Software\TarkovStatsApp"
 
 [Setup]
+#ifdef Preview
+AppId=TarkovStatsWizardPreview
+#else
 AppId=TarkovStatsApp
+#endif
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=Tarkov Stats
@@ -18,14 +26,20 @@ WizardStyle=modern dark
 SetupIconFile=tarkov-stats.ico
 UninstallDisplayIcon={app}\tarkov-stats.ico
 OutputDir=..\target\installer
+#ifdef Preview
+OutputBaseFilename=TarkovStatsPreview
+DisableReadyPage=no
+#else
 OutputBaseFilename=TarkovStatsSetup
 AppMutex=Local\TarkovStatsApp
+#endif
 ShowLanguageDialog=yes
+LanguageDetectionMethod=none
 UsePreviousLanguage=no
 
 [Languages]
-Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
 russian.AppLanguage=ru
@@ -49,27 +63,59 @@ english.LogsRequired=Choose an existing game Logs folder.
 russian.StartupHelp=При входе в Windows Tarkov Stats запускается в фоне.%nОн ждёт запуска игры, читает журналы во время рейдов и проверяет последние записи после выхода.%nОтключить запуск можно в параметрах Windows, в разделе «Автозагрузка».
 english.StartupHelp=Tarkov Stats starts in the background when you sign in to Windows.%nIt waits for the game, reads logs during raids, and checks for final entries after you exit.%nYou can turn this off under Startup in Windows Settings.
 
+russian.Privacy=Данные и распознавание
+english.Privacy=Data and recognition
+russian.Choices=Отметьте нужные функции. Без передачи данных журнал работает локально.
+english.Choices=Select features. Leave sharing off to keep the journal offline.
+russian.CaptionOCR=Распознавать исход по окну Tarkov после рейда
+english.CaptionOCR=Read the raid outcome from the Tarkov window
+russian.Combat=Сохранять локально имена, оружие и статистику убийств
+english.Combat=Save names, weapons and kill stats locally
+russian.BG=Захватывать окно игры после Alt+Tab (до 90 секунд)
+english.BG=Capture the game after Alt+Tab (up to 90 seconds)
+russian.Border=Запросить у Windows захват без жёлтой рамки
+english.Border=Ask Windows to hide the yellow capture border
+russian.Sharing=Передавать рейды сайту и показывать общий рейтинг
+english.Sharing=Share raids with the website and show overall rankings
+russian.RemoveLogs=Удалять импортированные логи Tarkov после выхода из игры
+english.RemoveLogs=Remove imported Tarkov logs after the game exits
+russian.Days=Срок хранения логов в днях
+english.Days=Log retention in days
+russian.InMemory=Снимки обрабатываются в памяти. История рейдов остаётся на ПК.
+english.InMemory=Images stay in memory. Raid history is kept on this PC.
+russian.Requires=Сначала выберите распознавание исхода или статистики.
+english.Requires=Enable outcome or statistics recognition first.
+
 [Tasks]
 Name: "watchgame"; Description: "{cm:WatchGame}"; GroupDescription: "{cm:StartupGroup}"
 
 [Files]
 Source: "..\target\release\tarkov-stats-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tarkov-stats.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\map-thumbnails\LICENSE.md"; DestDir: "{app}"; DestName: "Map-Thumbnails-License.md"
 
 [Icons]
-Name: "{userdesktop}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\tarkov-stats.ico"
-Name: "{userprograms}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\tarkov-stats.ico"
-Name: "{userstartup}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--watch-game"; IconFilename: "{app}\tarkov-stats.ico"; Tasks: watchgame
-
+Name: "{userdesktop}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\tarkov-stats.ico"; Check: FreshSettings
+Name: "{userprograms}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\tarkov-stats.ico"; Check: FreshSettings
 [InstallDelete]
-Type: files; Name: "{userstartup}\Tarkov Stats.lnk"; Check: WatchDisabled
+Type: files; Name: "{userstartup}\Tarkov Stats.lnk"; Check: FreshSettings
 
 [Registry]
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "WatchGame"; ValueData: "{code:WatchValue}"; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "Language"; ValueData: "{cm:AppLanguage}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TarkovStatsApp"; ValueData: """{app}\tarkov-stats-app.exe"" --watch-game"; Tasks: watchgame; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "TarkovStatsApp"; Check: FreshSettings and WatchDisabled; Flags: deletevalue
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RaidOCR"; ValueData: "{code:Choice|0}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; ValueData: "{code:Choice|1}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "BackgroundOCR"; ValueData: "{code:Choice|2}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless"; ValueData: "{code:Choice|3}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncEnabled"; ValueData: "{code:Choice|4}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CleanupEnabled"; ValueData: "{code:Choice|5}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RetentionDays"; ValueData: "{code:Choice|6}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "WatchGame"; ValueData: "{code:WatchValue}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "Language"; ValueData: "{cm:AppLanguage}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
 
 [Run]
+Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--request-borderless"; Check: WantBorder; Flags: waituntilterminated skipifsilent
 Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--watch-game"; Tasks: watchgame; Flags: nowait runhidden skipifsilent
 Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: postinstall nowait skipifsilent
 
@@ -77,6 +123,33 @@ Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: 
 var
   LogsPage: TInputDirWizardPage;
   StartupHelp: TNewButton;
+  Prefs: TInputOptionWizardPage;
+  Days: TNewComboBox;
+  DaysLabel: TNewStaticText;
+
+function FreshSettings(): Boolean;
+begin
+  Result := ExpandConstant('{param:APPUPDATE|0}') <> '1';
+end;
+
+function ReadChoice(Name: String): Boolean;
+var N: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKCU, '{#SettingsKey}', Name, N) and (N = 1);
+end;
+
+function WantBorder(): Boolean;
+begin
+  Result := Prefs.Values[3] and not ReadChoice('Borderless');
+end;
+
+function Choice(Param: String): String;
+begin
+  if Param = '6' then Result := Days.Text
+  else if (Param = '3') and WantBorder() then Result := '0'
+  else if Prefs.Values[StrToInt(Param)] then Result := '1' else Result := '0';
+end;
+
 
 procedure ShowStartupHelp(Sender: TObject);
 begin
@@ -226,6 +299,7 @@ end;
 procedure InitializeWizard();
 var
   Suggested: String;
+  SavedDays: Cardinal;
 begin
   LogsPage := CreateInputDirPage(wpSelectDir, CustomMessage('LogsTitle'),
     CustomMessage('LogsDescription'), CustomMessage('LogsInstructions'), False, '');
@@ -236,6 +310,37 @@ begin
   if Suggested = '' then Suggested := DetectLogs();
   LogsPage.Values[0] := Suggested;
 
+  Prefs := CreateInputOptionPage(LogsPage.ID, CustomMessage('Privacy'), CustomMessage('Choices'), CustomMessage('InMemory'), False, False);
+  Prefs.Add(CustomMessage('CaptionOCR'));
+  Prefs.Add(CustomMessage('Combat'));
+  Prefs.Add(CustomMessage('BG'));
+  Prefs.Add(CustomMessage('Border'));
+  Prefs.Add(CustomMessage('Sharing'));
+  Prefs.Add(CustomMessage('RemoveLogs'));
+  Prefs.CheckListBox.Height := Prefs.SurfaceHeight - Prefs.CheckListBox.Top - ScaleY(40);
+  Prefs.Values[0] := ReadChoice('RaidOCR');
+  Prefs.Values[1] := ReadChoice('CombatOCR');
+  Prefs.Values[2] := ReadChoice('BackgroundOCR');
+  Prefs.Values[3] := ReadChoice('Borderless');
+  Prefs.Values[4] := ReadChoice('SyncEnabled');
+  Prefs.Values[5] := ReadChoice('CleanupEnabled');
+  DaysLabel := TNewStaticText.Create(Prefs);
+  DaysLabel.Parent := Prefs.Surface;
+  DaysLabel.Top := Prefs.SurfaceHeight - ScaleY(29);
+  DaysLabel.Caption := CustomMessage('Days');
+  Days := TNewComboBox.Create(Prefs);
+  Days.Parent := Prefs.Surface;
+  Days.Style := csDropDownList;
+  Days.Width := ScaleX(92);
+  Days.Left := Prefs.SurfaceWidth - Days.Width;
+  Days.Top := Prefs.SurfaceHeight - ScaleY(33);
+  Days.Items.Add('3');
+  Days.Items.Add('7');
+  Days.Items.Add('14');
+  Days.Items.Add('30');
+  Days.ItemIndex := 1;
+  if RegQueryDWordValue(HKCU, '{#SettingsKey}', 'RetentionDays', SavedDays) then
+    if Days.Items.IndexOf(IntToStr(SavedDays)) >= 0 then Days.ItemIndex := Days.Items.IndexOf(IntToStr(SavedDays));
   WizardForm.ShowHint := True;
   StartupHelp := TNewButton.Create(WizardForm);
   StartupHelp.Parent := WizardForm.FinishedPage;
@@ -249,11 +354,28 @@ begin
   StartupHelp.OnClick := @ShowStartupHelp;
 end;
 
+#ifdef Preview
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  WizardForm.NextButton.Enabled := CurPageID <> wpReady;
+end;
+#endif
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Folder: String;
 begin
   Result := True;
+  if (CurPageID = Prefs.ID) and (Prefs.Values[2] or Prefs.Values[3]) and not (Prefs.Values[0] or Prefs.Values[1]) then begin
+    MsgBox(CustomMessage('Requires'), mbInformation, MB_OK);
+    Result := False;
+    Exit;
+  end;
+#ifdef Preview
+  Result := CurPageID <> wpReady;
+  Exit;
+#endif
+  if not FreshSettings() then Exit;
   if CurPageID <> LogsPage.ID then Exit;
   Folder := ResolveLogFolder(LogsPage.Values[0]);
   Result := Folder <> '';
@@ -263,8 +385,12 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+#ifdef Preview
+  Result := 'Preview only';
+  Exit;
+#endif
   Result := '';
-  if ResolveLogFolder(LogsPage.Values[0]) = '' then
+  if FreshSettings() and (ResolveLogFolder(LogsPage.Values[0]) = '') then
     Result := CustomMessage('LogsRequired');
 end;
 

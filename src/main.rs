@@ -1,8 +1,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod arena;
+#[cfg(windows)]
+mod chime;
+mod combat;
 #[cfg(windows)]
 mod desktop;
 mod logs;
+#[cfg(windows)]
+mod outcomes;
+#[cfg(windows)]
+mod ranking;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -33,7 +41,18 @@ const SCHEMA: &str = "
         id TEXT PRIMARY KEY, map TEXT NOT NULL, started_at TEXT NOT NULL,
         ended_at TEXT, reconnects INTEGER NOT NULL, fast_reconnects INTEGER NOT NULL,
         dirty INTEGER NOT NULL DEFAULT 1
-    )";
+    );
+    CREATE TABLE IF NOT EXISTS network_ends (
+        id TEXT PRIMARY KEY REFERENCES raids(id), estimated_end TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS raid_metrics(
+        id TEXT PRIMARY KEY REFERENCES raids(id), mode TEXT, preparation INTEGER,
+        rtt REAL, sent INTEGER, received INTEGER, reconnects INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS excluded_raids(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS raid_screen(id TEXT PRIMARY KEY REFERENCES raids(id), role TEXT, seconds INTEGER);
+    CREATE TABLE IF NOT EXISTS raid_combat(id TEXT PRIMARY KEY REFERENCES raids(id), data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS outcomes(id TEXT PRIMARY KEY REFERENCES raids(id), outcome TEXT NOT NULL)";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct RaidRow {
@@ -41,11 +60,30 @@ struct RaidRow {
     map: String,
     started_at: String,
     ended_at: Option<String>,
+    #[serde(skip)]
+    estimated_end: Option<String>,
+    #[serde(skip)]
+    outcome: Option<String>,
+    #[serde(skip)]
+    role: Option<String>,
+    #[serde(skip)]
+    screen_seconds: Option<u32>,
+    #[serde(skip)]
+    mode: Option<String>,
+    #[serde(skip)]
+    preparation: Option<i64>,
+    #[serde(skip)]
+    network: Option<(f64, u32, u32)>,
+    #[serde(skip)]
+    arena: Option<arena::Match>,
+    #[serde(skip)]
+    combat: Option<combat::Stats>,
     reconnects: u32,
     fast_reconnects: u32,
 }
 
 struct App {
+    arena: Vec<RaidRow>,
     db: Connection,
     demo: bool,
     state: &'static str,
@@ -68,8 +106,24 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
                 OR excluded.reconnects>raids.reconnects
                 OR excluded.fast_reconnects>raids.fast_reconnects",
         )?;
+        let mut estimate = transaction.prepare_cached(
+            "INSERT INTO network_ends(id,estimated_end)
+             SELECT id,?2 FROM raids WHERE id=?1 AND ended_at IS NULL AND reconnects=?3
+             ON CONFLICT(id) DO UPDATE SET estimated_end=excluded.estimated_end
+             WHERE estimated_end<>excluded.estimated_end",
+        )?;
+        let mut clear = transaction.prepare_cached("DELETE FROM network_ends WHERE id=?1")?;
+        let mut metrics=transaction.prepare_cached(
+            "INSERT INTO raid_metrics VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET mode=coalesce(excluded.mode,mode),
+             preparation=coalesce(excluded.preparation,preparation),
+             rtt=excluded.rtt,sent=excluded.sent,received=excluded.received,reconnects=excluded.reconnects
+             WHERE excluded.reconnects>reconnects OR (excluded.reconnects=reconnects AND
+             ((excluded.rtt IS NOT NULL AND (excluded.rtt IS NOT rtt OR excluded.sent IS NOT sent OR excluded.received IS NOT received)) OR
+              (rtt IS NULL AND (excluded.mode IS NOT NULL AND mode IS NULL OR excluded.preparation IS NOT NULL AND preparation IS NULL))))"
+        )?;
         for raid in raids {
-            insert.execute(params![
+            let changed = insert.execute(params![
                 raid.id,
                 raid.map,
                 raid.started_at.to_rfc3339(),
@@ -77,6 +131,21 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
                 raid.reconnects,
                 raid.fast_reconnects
             ])?;
+            let m = raid.metrics;
+            metrics.execute(params![
+                raid.id,
+                m.mode,
+                m.preparation,
+                m.network.map(|v| v.0),
+                m.network.map(|v| v.1),
+                m.network.map(|v| v.2),
+                raid.reconnects
+            ])?;
+            if let Some(end) = raid.estimated_end {
+                estimate.execute(params![raid.id, end.to_rfc3339(), raid.reconnects])?;
+            } else if changed > 0 {
+                clear.execute([raid.id])?;
+            }
         }
     }
     transaction.commit()
@@ -84,9 +153,9 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
 
 fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<RaidRow>> {
     let mut query = db.prepare(if pending {
-        "SELECT id,map,started_at,ended_at,reconnects,fast_reconnects FROM raids WHERE dirty=1 ORDER BY started_at LIMIT 100"
+        "SELECT id,map,started_at,ended_at,reconnects,fast_reconnects,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM raids WHERE dirty=1 AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at LIMIT 100"
     } else {
-        "SELECT id,map,started_at,ended_at,reconnects,fast_reconnects FROM raids ORDER BY started_at DESC"
+        "SELECT id,map,started_at,ended_at,raids.reconnects,fast_reconnects,estimated_end,outcome,mode,preparation,rtt,sent,received,raid_combat.data,role,seconds FROM raids LEFT JOIN raid_screen USING(id) LEFT JOIN raid_combat USING(id) LEFT JOIN network_ends USING(id) LEFT JOIN outcomes USING(id) LEFT JOIN raid_metrics USING(id) WHERE id NOT IN (SELECT id FROM excluded_raids) ORDER BY started_at DESC"
     })?;
     query
         .query_map([], |row| {
@@ -95,6 +164,20 @@ fn rows(db: &Connection, pending: bool) -> rusqlite::Result<Vec<RaidRow>> {
                 map: row.get(1)?,
                 started_at: row.get(2)?,
                 ended_at: row.get(3)?,
+                estimated_end: row.get(6)?,
+                outcome: row.get(7)?,
+                role: row.get(14)?,
+                screen_seconds: row.get(15)?,
+                combat: row
+                    .get::<_, Option<String>>(13)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
+                mode: row.get(8)?,
+                preparation: row.get(9)?,
+                arena: None,
+                network: match row.get::<_, Option<f64>>(10)? {
+                    Some(rtt) => Some((rtt, row.get(11)?, row.get(12)?)),
+                    None => None,
+                },
                 reconnects: row.get(4)?,
                 fast_reconnects: row.get(5)?,
             })
@@ -116,7 +199,13 @@ fn upload(token: &str, records: &[RaidRow]) -> io::Result<u16> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let payload = serde_json::json!({"version":1,"raids":records}).to_string();
-    let mut child = Command::new(folder.join("System32/curl.exe"))
+    let mut command = Command::new(folder.join("System32/curl.exe"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
         .args([
             "-q",
             "--proto",
@@ -153,7 +242,22 @@ fn upload(token: &str, records: &[RaidRow]) -> io::Result<u16> {
 }
 
 fn tick(data: &Shared, folder: Option<&Path>, sync_token: Option<&str>) {
-    let scan = folder.map(logs::scan);
+    #[cfg(windows)]
+    let mut processed = Vec::new();
+    let scan = folder.map(|root| {
+        #[cfg(windows)]
+        if windows::cleanup_enabled() && !windows::game_running() {
+            let minimum_age = Duration::from_secs(u64::from(windows::retention_days()) * 86_400);
+            return logs::scan_files(root, |file, metadata| {
+                if let Ok(modified) = metadata.modified()
+                    && modified.elapsed().is_ok_and(|age| age >= minimum_age)
+                {
+                    processed.push((file.path(), modified, metadata.len()));
+                }
+            });
+        }
+        logs::scan(root)
+    });
     let Ok(mut app) = data.lock() else { return };
     app.state = match scan {
         Some(Ok(raids)) => {
@@ -166,13 +270,39 @@ fn tick(data: &Shared, folder: Option<&Path>, sync_token: Option<&str>) {
         Some(_) => "error",
         None => "path",
     };
-    let Some(sync_token) = sync_token else { return };
+    #[cfg(windows)]
+    if app.state == "ready"
+        && !processed.is_empty()
+        && windows::cleanup_enabled()
+        && !windows::game_running()
+    {
+        if let Some(root) = folder.and_then(|folder| folder.canonicalize().ok()) {
+            for (file, modified, length) in processed {
+                if windows::unchanged_log_under(&root, &file, modified, length)
+                    && fs::remove_file(file).is_err()
+                {
+                    app.state = "cleanup";
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if !windows::sync_enabled() {
+        app.sync = "off";
+        return;
+    }
+    let Some(sync_token) = sync_token else {
+        app.sync = "local";
+        return;
+    };
     let Ok(records) = rows(&app.db, true) else {
         app.sync = "error";
         return;
     };
     if records.is_empty() {
-        app.sync = "ok";
+        if app.sync == "off" {
+            app.sync = "waiting";
+        }
         return;
     }
     drop(app);
@@ -197,23 +327,39 @@ fn tick(data: &Shared, folder: Option<&Path>, sync_token: Option<&str>) {
 
 fn demo() -> Vec<logs::Raid> {
     let base = Utc::now();
-    [
+    let maps = [
         "streets", "woods", "customs", "woods", "labs", "factory", "customs", "streets",
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, map)| {
+    ];
+    let recent = maps.into_iter().enumerate().map(|(i, map)| {
         let start = base - ChronoDuration::hours(i as i64 * 8 + 1);
         logs::Raid {
             id: format!("demo-{i}"),
             map,
             started_at: start,
+            estimated_end: None,
+            metrics: logs::Metrics::default(),
             ended_at: (i != 2).then_some(start + ChronoDuration::minutes(11 + i as i64 * 3)),
             reconnects: if i == 0 { 2 } else { 0 },
             fast_reconnects: u32::from(i == 0),
         }
-    })
-    .collect()
+    });
+    let older = (4_i64..90)
+        .filter(|day| (day * 17 + 3) % 31 < 12)
+        .flat_map(|day| (0..=day % 5).map(move |raid| (day, raid)))
+        .map(|(day, raid)| {
+            let start = base - ChronoDuration::days(day) - ChronoDuration::minutes(raid * 41);
+            logs::Raid {
+                id: format!("demo-{day}-{raid}"),
+                map: maps[((day * 3 + raid * 5) as usize) % maps.len()],
+                started_at: start,
+                estimated_end: None,
+                metrics: logs::Metrics::default(),
+                ended_at: Some(start + ChronoDuration::minutes(12 + (day + raid * 7) % 28)),
+                reconnects: 0,
+                fast_reconnects: 0,
+            }
+        });
+    recent.chain(older).collect()
 }
 
 #[tokio::main]
@@ -230,12 +376,33 @@ async fn main() {
 
 fn run() -> Result<(), &'static str> {
     let mut demo_mode = false;
+    let mut preview = None;
+    let mut arena_root = None;
     let mut visible = true;
     let mut watch_game = false;
     let mut folder = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--request-borderless") => {
+                if !windows::request_borderless() || !windows::save_borderless(true) {
+                    return Err(text(
+                        "Windows не разрешила убрать рамку. Нужен пакет с разрешением graphicsCaptureWithoutBorder и согласие пользователя.",
+                        "Windows did not grant borderless capture. A package with graphicsCaptureWithoutBorder and user approval are required.",
+                    ));
+                }
+                return Ok(());
+            }
+            Some("--arena-logs") => {
+                arena_root = Some(PathBuf::from(args.next().ok_or("Missing Arena log path")?))
+            }
+            Some("--preview-logs") => {
+                preview = Some(PathBuf::from(
+                    args.next()
+                        .ok_or(text("Укажите папку Logs.", "Specify the Logs folder."))?,
+                ));
+                demo_mode = true;
+            }
             Some("--demo") => demo_mode = true,
             Some("--background" | "--no-browser") => visible = false,
             Some("--watch-game") => {
@@ -261,7 +428,7 @@ fn run() -> Result<(), &'static str> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Tarkov Stats App [--logs <folder>] [--lang ru|en] [--demo] [--background] [--watch-game]"
+                    "Tarkov Stats App [--logs <folder>] [--arena-logs <folder>] [--lang ru|en] [--demo | --preview-logs <folder>] [--background] [--watch-game]"
                 );
                 return Ok(());
             }
@@ -272,6 +439,10 @@ fn run() -> Result<(), &'static str> {
                 ));
             }
         }
+    }
+    #[cfg(windows)]
+    if watch_game && !demo_mode && windows::watch_preference() == Some(false) {
+        return Ok(());
     }
     #[cfg(windows)]
     let _instance = match windows::instance(demo_mode)? {
@@ -286,7 +457,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     {
         folder = folder.or_else(windows::logs_folder);
-        watch_game |= windows::watch_enabled();
+        watch_game |= windows::watch_preference().unwrap_or(false);
     }
     folder = folder.or_else(|| {
         [
@@ -323,8 +494,27 @@ fn run() -> Result<(), &'static str> {
             "Could not initialize the journal.",
         )
     })?;
-    if demo_mode {
-        save(&mut db, demo()).map_err(|_| {
+    let previewing = preview.is_some();
+    if let Some(path) = preview {
+        let raids =
+            logs::scan(&path).map_err(|_| text("Ошибка чтения логов.", "Could not read logs."))?;
+        save(&mut db, raids).map_err(|_| text("Ошибка предпросмотра.", "Preview failed."))?;
+    } else if demo_mode {
+        save(&mut db, demo()).and_then(|_|db.execute_batch(
+            "INSERT INTO outcomes VALUES ('demo-0','survived'),('demo-1','killed'),('demo-3','runner'),('demo-4','missing'),('demo-5','left');
+  INSERT INTO raid_screen SELECT id,CASE WHEN rowid%3=2 THEN 'scav' ELSE 'pmc' END,CASE WHEN id='demo-0' THEN 618 END FROM raids;
+  UPDATE raid_metrics SET mode=CASE rowid%3 WHEN 0 THEN 'Regular' WHEN 1 THEN 'PvpSeason' ELSE 'Pve' END;
+             INSERT INTO outcomes SELECT id, CASE
+               WHEN CAST(substr(id,6, instr(substr(id,6),'-')-1) AS INTEGER)%3=0 THEN 'survived'
+               WHEN CAST(substr(id,6, instr(substr(id,6),'-')-1) AS INTEGER)%3=1 THEN 'killed'
+               WHEN substr(id,-1) IN ('1','3') THEN 'killed' ELSE 'survived' END
+             FROM raids WHERE id LIKE 'demo-%-%' AND id NOT LIKE 'demo-1_-%'"
+        )).and_then(|_| {
+             let stats= combat::Stats{kills:Some(2),shots:Some(17),hits:Some(6),damage:Some(324),xp:Some(1370),
+             victims:vec!["BEAR".into(),"SCAV".into()],
+             details:[("North_7",164,"head","4"),("Степан Тихий",500,"right_arm","7.9")].into_iter().enumerate().map(|(i,(name,time,hit,distance))|combat::Kill{index:i as u32+1,name:Some(name.into()),weapon:Some("HK 417A2".into()),elapsed:Some(time),hit:Some(hit.into()),distance:Some(distance.into())}).collect(),..Default::default()};
+             db.execute("INSERT INTO raid_combat VALUES ('demo-0',?1)",[serde_json::to_string(&stats).unwrap()])
+         }).map_err(|_| {
             text(
                 "Не удалось загрузить демонстрацию.",
                 "Could not load the demo.",
@@ -333,15 +523,37 @@ fn run() -> Result<(), &'static str> {
     }
     let sync_token = if demo_mode { None } else { token() };
     let data = Arc::new(Mutex::new(App {
+        arena: arena_root
+            .as_deref()
+            .map(arena::scan)
+            .transpose()
+            .map_err(|_| text("Ошибка чтения логов Arena", "Cannot read Arena logs"))?
+            .unwrap_or_default(),
         db,
         demo: demo_mode,
-        state: if demo_mode { "ready" } else { "loading" },
-        sync: if sync_token.is_some() {
+        state: if previewing {
+            "preview"
+        } else if demo_mode {
+            "ready"
+        } else {
+            "loading"
+        },
+        sync: if !demo_mode && sync_token.is_none() {
+            "local"
+        } else if sync_token.is_some() {
             "waiting"
         } else {
             "off"
         },
     }));
+    #[cfg(windows)]
+    let _watcher = if demo_mode {
+        None
+    } else {
+        folder
+            .clone()
+            .map(|root| outcomes::start(data.clone(), root))
+    };
     if !demo_mode {
         tokio::spawn(monitor(data.clone(), folder, sync_token, watch_game));
     }
@@ -356,6 +568,8 @@ async fn monitor(app: Shared, folder: Option<PathBuf>, token: Option<String>, wa
     let mut last_scan: Option<Instant> = None;
     let mut was_running = false;
     loop {
+        #[cfg(windows)]
+        let watch_game = windows::watch_preference().unwrap_or(watch_game);
         #[cfg(windows)]
         let running = !watch_game || windows::game_running();
         #[cfg(not(windows))]
@@ -378,5 +592,93 @@ async fn monitor(app: Shared, folder: Option<PathBuf>, token: Option<String>, wa
             SCAN_INTERVAL
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_tests_stay_out_of_history_and_upload_after_rescan() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let raids = demo().into_iter().take(2).collect::<Vec<_>>();
+        save(&mut db, raids.clone()).unwrap();
+        db.execute("INSERT INTO excluded_raids VALUES(?1)", [&raids[0].id])
+            .unwrap();
+        save(&mut db, raids.clone()).unwrap();
+        for pending in [false, true] {
+            let visible = rows(&db, pending).unwrap();
+            assert!(visible.iter().all(|r| r.id != raids[0].id));
+            assert!(visible.iter().any(|r| r.id == raids[1].id));
+        }
+    }
+
+    #[test]
+    fn estimates_are_local_and_yield_to_reconnects_and_notifications() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let mut raid = demo().remove(2);
+        raid.metrics.network = Some((22.8, 100, 101));
+        save(&mut db, vec![raid.clone()]).unwrap();
+        raid.metrics.network = Some((22.8, 105, 107));
+        raid.estimated_end = Some(raid.started_at + ChronoDuration::minutes(2));
+        save(&mut db, vec![raid.clone()]).unwrap();
+        assert!(rows(&db, false).unwrap()[0].estimated_end.is_some());
+        db.execute("INSERT INTO outcomes VALUES (?1,'survived')", [&raid.id])
+            .unwrap();
+        assert_eq!(
+            rows(&db, false).unwrap()[0].outcome.as_deref(),
+            Some("survived")
+        );
+        db.execute(
+            "INSERT INTO raid_combat VALUES(?1,?2)",
+            [
+                raid.id.clone(),
+                serde_json::to_string(&combat::Stats {
+                    shots: Some(55),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&db, false).unwrap()[0].combat.as_ref().unwrap().shots,
+            Some(55)
+        );
+        assert!(
+            serde_json::to_value(&rows(&db, false).unwrap()[0])
+                .unwrap()
+                .get("combat")
+                .is_none()
+        );
+        db.execute("INSERT INTO raid_screen VALUES (?1,'scav',85)", [&raid.id])
+            .unwrap();
+        let local = rows(&db, false).unwrap().remove(0);
+        assert_eq!(local.role.as_deref(), Some("scav"));
+        assert_eq!(local.screen_seconds, Some(85));
+        let payload = serde_json::to_value(&rows(&db, true).unwrap()[0]).unwrap();
+        assert!(payload["ended_at"].is_null());
+        assert!(payload.get("estimated_end").is_none());
+        assert!(payload.get("outcome").is_none());
+        assert_eq!(payload.as_object().unwrap().len(), 6);
+        assert_eq!(rows(&db, false).unwrap()[0].network, raid.metrics.network);
+        let old = raid.clone();
+        raid.reconnects += 1;
+        raid.metrics.network = None;
+        raid.estimated_end = None;
+        save(&mut db, vec![raid.clone(), old]).unwrap();
+        assert_eq!(rows(&db, false).unwrap()[0].network, None);
+        assert!(rows(&db, false).unwrap()[0].estimated_end.is_none());
+        raid.estimated_end = Some(raid.started_at + ChronoDuration::minutes(6));
+        let estimate = raid.clone();
+        raid.ended_at = Some(raid.estimated_end.take().unwrap() - ChronoDuration::seconds(1));
+        save(&mut db, vec![estimate.clone(), raid.clone(), estimate]).unwrap();
+        let result = rows(&db, false).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].ended_at, raid.ended_at.map(|t| t.to_rfc3339()));
+        assert!(result[0].estimated_end.is_none());
     }
 }

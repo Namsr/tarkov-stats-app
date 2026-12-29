@@ -1,0 +1,349 @@
+//! The ListView retains native wheel, keyboard and accessibility handling.
+// Cover only its reserved scrollbar gutter, keeping the columns fixed.
+use super::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+const LEAVE: u32 = 0x02a3;
+const BAR: u16 = 181;
+fn track(h: HWND) {
+    unsafe {
+        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: h,
+            dwHoverTime: 0,
+        });
+    }
+}
+fn y(lp: LPARAM) -> i32 {
+    (lp >> 16) as i16 as i32
+}
+pub(super) fn hovered(list: HWND, index: usize) -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) == 0 || WindowFromPoint(pt) != list {
+            return false;
+        }
+        ScreenToClient(list, &mut pt);
+        let mut hit = LVHITTESTINFO {
+            pt,
+            ..Default::default()
+        };
+        SendMessageW(list, LVM_HITTEST, 0, &mut hit as *mut _ as LPARAM) == index as isize
+    }
+}
+fn hover(list: HWND, pos: Option<POINT>) {
+    unsafe {
+        let index = pos.map_or(-1, |pt| {
+            let mut hit = LVHITTESTINFO {
+                pt,
+                ..Default::default()
+            };
+            SendMessageW(list, LVM_HITTEST, 0, &mut hit as *mut _ as LPARAM)
+        });
+        let old = GetWindowLongPtrW(list, GWLP_USERDATA) - 1;
+        if old == index {
+            return;
+        }
+        SetWindowLongPtrW(list, GWLP_USERDATA, index + 1);
+        for i in [old, index] {
+            if i >= 0 {
+                SendMessageW(list, LVM_REDRAWITEMS, i as usize, i);
+            }
+        }
+    }
+}
+pub(super) fn tint(c: u32) -> u32 {
+    let channel = |i: u32| ((17 * 4 + ((c >> i) & 255)) / 5) << i;
+    channel(0) | channel(8) | channel(16)
+}
+#[derive(Clone, Copy)]
+struct Thumb {
+    travel: i32,
+    top: i32,
+    height: i32,
+    last: i32,
+    first: i32,
+}
+impl Thumb {
+    fn new(height: i32, count: i32, page: i32, first: i32, min_height: i32) -> Option<Self> {
+        if page <= 0 || count <= page || height <= min_height {
+            return None;
+        }
+        let h = (height * page / count).max(min_height);
+        let last = count - page;
+        let travel = height - h;
+        Some(Self {
+            travel,
+            top: (first.min(last) * travel + last / 2) / last,
+            height: h,
+            last,
+            first,
+        })
+    }
+    fn target(self, y: i32) -> i32 {
+        (y.clamp(0, self.travel) * self.last + self.travel / 2) / self.travel
+    }
+}
+fn thumb(list: HWND, bar: HWND) -> Option<Thumb> {
+    unsafe {
+        let mut r = RECT::default();
+        GetClientRect(bar, &mut r);
+        let get = |msg| SendMessageW(list, msg, 0, 0) as i32;
+        Thumb::new(
+            r.bottom,
+            get(LVM_GETITEMCOUNT),
+            get(LVM_GETCOUNTPERPAGE),
+            get(LVM_GETTOPINDEX),
+            px(42),
+        )
+    }
+}
+fn go(list: HWND, t: Thumb, top: i32) {
+    unsafe {
+        let mut r = RECT::default();
+        if SendMessageW(
+            list,
+            LVM_GETITEMRECT,
+            t.first as usize,
+            &mut r as *mut _ as LPARAM,
+        ) != 0
+        {
+            let dy = (top.clamp(0, t.last) - t.first) * (r.bottom - r.top);
+            if dy != 0 {
+                SendMessageW(list, LVM_SCROLL, 0, dy as LPARAM);
+            }
+        }
+    }
+}
+unsafe extern "system" fn list_events(
+    list: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    data: usize,
+) -> LRESULT {
+    unsafe {
+        // ListView can copy highlighted pixels while moving the viewport.
+        // Repaint the full visible area from the new hit test after scrolling.
+        let scrolling = matches!(
+            msg,
+            WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | LVM_SCROLL | LVM_ENSUREVISIBLE
+        );
+        if scrolling {
+            hover(list, None);
+        }
+        let result = DefSubclassProc(list, msg, wp, lp);
+        match msg {
+            WM_MOUSEMOVE => {
+                track(list);
+                hover(
+                    list,
+                    Some(POINT {
+                        x: lp as i16 as i32,
+                        y: y(lp),
+                    }),
+                );
+            }
+            LEAVE | WM_SHOWWINDOW => hover(list, None),
+            WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | LVM_SCROLL | LVM_ENSUREVISIBLE
+            | WM_LBUTTONDOWN => {
+                let mut pt = POINT::default();
+                GetCursorPos(&mut pt);
+                if WindowFromPoint(pt) == list {
+                    ScreenToClient(list, &mut pt);
+                    hover(list, Some(pt));
+                } else {
+                    hover(list, None);
+                }
+                if scrolling {
+                    InvalidateRect(list, ptr::null(), 0);
+                }
+                InvalidateRect(data as HWND, ptr::null(), 0);
+            }
+            _ => {}
+        }
+        result
+    }
+}
+fn draw(bar: HWND, list: HWND, hdc: HDC) {
+    unsafe {
+        let mut r = RECT::default();
+        GetClientRect(bar, &mut r);
+        if let Some(dc) = Canvas::begin(hdc, r, Layer::Button) {
+            let rect = logical(r);
+            fill(&dc, &rect, PANEL);
+            if let Some(t) = thumb(list, bar) {
+                let active = GetWindowLongPtrW(bar, GWLP_USERDATA) != 0;
+                let x = rect.right / 2;
+                let top = dip(t.top);
+                let bottom = dip(t.top + t.height);
+                let c = if active { 0x4c6933 } else { 0x484b45 };
+                let half = (x - 1).clamp(4, 7);
+                rounded(
+                    &dc,
+                    RECT {
+                        left: x - half,
+                        right: x + half,
+                        top,
+                        bottom,
+                    },
+                    c,
+                    c,
+                    12,
+                );
+                for j in [-4, 0, 4] {
+                    let y = (top + bottom) / 2 + j;
+                    fill(
+                        &dc,
+                        &RECT {
+                            left: x - 4,
+                            right: x + 4,
+                            top: y,
+                            bottom: y + 1,
+                        },
+                        0xd5d8d3,
+                    );
+                }
+            }
+        }
+    }
+}
+unsafe extern "system" fn bar_events(
+    bar: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    data: usize,
+) -> LRESULT {
+    unsafe {
+        let list = data as HWND;
+        let state = GetWindowLongPtrW(bar, GWLP_USERDATA);
+        match msg {
+            WM_ERASEBKGND => return 1,
+            WM_PRINTCLIENT => {
+                draw(bar, list, wp as HDC);
+                return 0;
+            }
+            WM_PAINT => {
+                let mut p = PAINTSTRUCT::default();
+                let dc = BeginPaint(bar, &mut p);
+                draw(bar, list, dc);
+                EndPaint(bar, &p);
+                return 0;
+            }
+            WM_MOUSEWHEEL => return SendMessageW(list, msg, wp, lp),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if let Some(t) = thumb(list, bar) {
+                    native_focus(list);
+                    let offset = y(lp) - t.top;
+                    let grab = if (0..t.height).contains(&offset) {
+                        offset
+                    } else {
+                        t.height / 2
+                    };
+                    SetWindowLongPtrW(bar, GWLP_USERDATA, (grab + 1) as isize);
+                    SetCapture(bar);
+                    go(list, t, t.target(y(lp) - grab));
+                    InvalidateRect(bar, ptr::null(), 0);
+                }
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                track(bar);
+                if let Some(t) = thumb(list, bar) {
+                    if GetCapture() == bar && state > 0 {
+                        go(list, t, t.target(y(lp) - state as i32 + 1));
+                    } else {
+                        let hot = if (t.top..t.top + t.height).contains(&y(lp)) {
+                            -1
+                        } else {
+                            0
+                        };
+                        if hot != state {
+                            SetWindowLongPtrW(bar, GWLP_USERDATA, hot);
+                            InvalidateRect(bar, ptr::null(), 0);
+                        }
+                    }
+                }
+                return 0;
+            }
+            WM_LBUTTONUP | WM_CANCELMODE => {
+                if GetCapture() == bar {
+                    ReleaseCapture();
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED | LEAVE if GetCapture() != bar => {
+                SetWindowLongPtrW(bar, GWLP_USERDATA, 0);
+                InvalidateRect(bar, ptr::null(), 0);
+            }
+            _ => {}
+        }
+        DefSubclassProc(bar, msg, wp, lp)
+    }
+}
+pub(super) fn attach(parent: HWND, instance: HINSTANCE, lists: [HWND; 2]) -> [HWND; 2] {
+    std::array::from_fn(|i| unsafe {
+        let list = lists[i];
+        let bar = child(
+            parent,
+            instance,
+            w!("STATIC"),
+            text("Прокрутка", "Scroll"),
+            BAR + i as u16,
+            0x0100, // SS_NOTIFY
+        );
+        SetWindowLongW(
+            bar,
+            GWL_STYLE,
+            (GetWindowLongW(bar, GWL_STYLE) as u32 & !WS_TABSTOP) as i32,
+        );
+        if SetWindowSubclass(bar, Some(bar_events), 1, list as usize) == 0
+            || SetWindowSubclass(list, Some(list_events), 1, bar as usize) == 0
+        {
+            return ptr::null_mut();
+        }
+        bar
+    })
+}
+pub(super) fn sync(list: HWND, bar: HWND) {
+    unsafe {
+        if GetWindowLongW(list, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+            ShowWindow(bar, SW_HIDE);
+            return;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(list, &mut r);
+        let mut origin = POINT::default();
+        ClientToScreen(GetParent(list), &mut origin);
+        let left = r.left + list_width_px(list);
+        SetWindowPos(
+            bar,
+            HWND_TOP,
+            left - origin.x,
+            r.top - origin.y,
+            r.right - left,
+            r.bottom - r.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        InvalidateRect(bar, ptr::null(), 0);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scroll_bounds() {
+        assert!(Thumb::new(280, 5, 5, 0, 42).is_none());
+        for first in [0, 1, 100, 261] {
+            let t = Thumb::new(300, 266, 5, first, 42).unwrap();
+            assert_eq!(t.target(-100), 0);
+            assert_eq!(t.target(400), 261);
+            assert!((t.target(t.top) - first).abs() <= 1);
+        }
+    }
+}
