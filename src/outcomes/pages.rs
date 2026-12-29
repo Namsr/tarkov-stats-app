@@ -325,6 +325,14 @@ impl Collector {
             && valid()
             && let Some(tx) = &self.tx
         {
+            // XP can replace a spinner after outcome detection has stopped.
+            // Reuse the captured page only while the result timer matches.
+            STATS.with_borrow_mut(|d| {
+                if d.screen.xp.is_none() && d.screen.seconds.is_some() {
+                    let (seconds, xp) = page.numbers();
+                    d.screen.observe_xp(seconds, xp);
+                }
+            });
             page.badge = badge;
             if tx.try_send((at, page)).is_ok() {
                 self.last_sent = Some(at);
@@ -342,6 +350,9 @@ impl Collector {
         let Ok(mut stats) = self.worker.join() else {
             return;
         };
+        let screen = STATS.with_borrow(|d| d.screen);
+        stats.xp = screen.xp.or(stats.xp);
+        stats.pmc_level = screen.pmc_level;
         if !windows::combat_details_enabled() {
             for kill in &mut stats.details {
                 kill.name = None;
@@ -476,6 +487,31 @@ mod digits;
 pub(super) struct Screen {
     pub role: Option<&'static str>,
     pub seconds: Option<u32>,
+    pub xp: Option<u32>,
+    pub pmc_level: Option<u32>,
+}
+
+impl Screen {
+    fn observe_xp(&mut self, seconds: Option<u32>, xp: Option<u32>) {
+        if seconds.is_some() && self.seconds == seconds && self.xp.is_none() {
+            self.xp = xp;
+        }
+    }
+}
+
+#[test]
+fn delayed_xp_requires_matching_result_timer() {
+    let mut screen = Screen {
+        seconds: Some(54),
+        ..Default::default()
+    };
+    screen.observe_xp(None, Some(99));
+    screen.observe_xp(Some(55), Some(99));
+    screen.observe_xp(Some(54), None);
+    assert_eq!(screen.xp, None);
+    screen.observe_xp(Some(54), Some(0));
+    screen.observe_xp(Some(54), Some(168));
+    assert_eq!(screen.xp, Some(0));
 }
 
 // The result header combines a level emblem and a gold EXP tag for a PMC.
@@ -510,7 +546,10 @@ fn role(pixels: &[u8], w: usize, h: usize) -> Option<&'static str> {
 pub(super) fn screen(dc: HDC, r: RECT) -> Screen {
     let mut info = Screen::default();
     if let Some(p) = unsafe { Page::sample(dc, r, Some(&mut info)) } {
-        info.seconds = p.numbers().0;
+        (info.seconds, info.xp) = p.numbers();
+        if info.role == Some("pmc") {
+            info.pmc_level = p.pmc_level();
+        }
     }
     info
 }
