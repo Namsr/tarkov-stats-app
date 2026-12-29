@@ -440,6 +440,41 @@ pub fn draw_switch(dc: &Canvas, x: i32, y: i32, on: bool) {
         if on { BACKGROUND } else { TEXT },
     );
 }
+pub fn tab_icon(dc: &Canvas, journal: bool, c: u32, base: u32) {
+    let line = |x, y, u, v| {
+        let mut a = D2D1_ELLIPSE::default().point;
+        a.X = x;
+        a.Y = y;
+        let mut b = a;
+        b.X = u;
+        b.Y = v;
+        unsafe {
+            dc.surface.target.DrawLine(a, b, dc.brush(c), 1.6, None);
+        }
+    };
+    if journal {
+        frame(
+            dc,
+            &RECT {
+                left: 15,
+                top: 17,
+                right: 32,
+                bottom: 34,
+            },
+            c,
+        );
+        line(20., 17., 20., 34.);
+        line(23., 22., 29., 22.);
+        line(23., 26., 29., 26.);
+    } else {
+        circle(dc, 23., 25., 8., c);
+        circle(dc, 23., 25., 6.5, base);
+        for d in [-1., 1.] {
+            line(23. + 4. * d, 25., 23. + 11. * d, 25.);
+            line(23., 25. + 4. * d, 23., 25. + 11. * d);
+        }
+    }
+}
 pub fn user_icon(dc: &Canvas, x: f32, y: f32, c: u32, base: u32) {
     circle(dc, x, y - 5., 4.5, c);
     circle(dc, x, y - 5., 3., base);
