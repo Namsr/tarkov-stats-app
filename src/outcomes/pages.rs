@@ -186,6 +186,7 @@ impl Collector {
                 return Stats::default();
             }
             let mut session = layout::Session::default();
+            session.omit_details = !windows::combat_details_enabled();
             let mut flags = [false; 4];
             let mut examples = 0;
             let mut previous = Vec::new();
@@ -338,9 +339,16 @@ impl Collector {
     pub fn finish(mut self, app: &Shared, root: &Path, end: DateTime<Utc>, notify: bool) {
         drop(self.tx.take());
         diagnostic(format_args!("page_queue_drops={}", self.dropped));
-        let Ok(stats) = self.worker.join() else {
+        let Ok(mut stats) = self.worker.join() else {
             return;
         };
+        if !windows::combat_details_enabled() {
+            for kill in &mut stats.details {
+                kill.name = None;
+                kill.weapon = None;
+                kill.distance = None;
+            }
+        }
         if (!stats.has_numbers() && stats.victims.is_empty() && stats.fatal_hit.is_none())
             || !windows::combat_enabled()
         {

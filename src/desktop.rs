@@ -132,6 +132,20 @@ impl Stats {
     }
 }
 
+fn journal_revision(db: &rusqlite::Connection) -> rusqlite::Result<(u64, i64)> {
+    Ok((
+        db.total_changes(),
+        db.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+    ))
+}
+
+fn map_anchor(previous: &[(String, u32)], top: usize, maps: &[(String, u32)]) -> usize {
+    previous
+        .get(top)
+        .and_then(|(id, _)| maps.iter().position(|m| m.0 == *id))
+        .unwrap_or(top.min(maps.len().saturating_sub(1)))
+}
+
 fn rank_maps(
     stats: &BTreeMap<String, Stats>,
     mode: usize,
@@ -141,8 +155,7 @@ fn rank_maps(
         .iter()
         .map(|(slug, v)| (slug.clone(), v.raids))
         .collect();
-    // Keep the complete PvE catalogue. Short lists retain the remaining maps at the bottom.
-    if mode != ARENA && (mode == 3 || counts.len() < 5) {
+    if mode != ARENA {
         for (slug, _, _) in MAPS {
             counts.entry((*slug).to_owned()).or_default();
         }
@@ -211,6 +224,8 @@ const NOTIFY_SAVED: u16 = 135;
 const QUIETER: u16 = 136;
 const TEST_SOUND: u16 = 137;
 const LOUDER: u16 = 138;
+const DELETE_SHARED: u16 = 139;
+const SHARE_DELETE_COMPLETE: u32 = WM_APP + 93;
 const BACK: u16 = 119;
 const PREV: u16 = 120;
 const NEXT: u16 = 121;
@@ -265,7 +280,10 @@ struct Journal {
     raids: Vec<RaidRow>,
     status: String,
     summary: [Stats; 3],
+    period_label: HWND,
     period: HWND,
+    regular_period: usize,
+    db_revision: Option<(u64, i64)>,
     season_picker: HWND,
     season_start: NaiveDate,
     role: usize,
@@ -290,7 +308,7 @@ struct Journal {
     all_days: HWND,
     profile: HWND,
     calendar: Vec<HWND>,
-    setting_buttons: [HWND; 15],
+    setting_buttons: [HWND; 16],
     english: HWND,
     network: HWND,
     expanded: bool,
@@ -354,6 +372,7 @@ fn label(key: &str) -> &str {
     match key {
         "arena-bay5" => return "Bay 5",
         "arena-bowl" => return "Bowl",
+        "arena-equator" => return "Equator",
         "arena-autoservice" => return text("Автосервис", "Auto Service"),
         _ => {}
     }
@@ -387,6 +406,20 @@ pub fn run(
     keep_running: bool,
     demo: bool,
 ) -> Result<(), &'static str> {
+    if !demo && visible && crate::windows::sharing_prompt_pending() {
+        let reply = show_message(
+            ptr::null_mut(),
+            text(
+                "Передавать статистику новых рейдов (карты, время, режим, исход, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                "Share statistics for new raids (maps, time, mode, outcomes, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+            ),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        );
+        crate::windows::sharing_prompt_done();
+        if reply == IDYES {
+            let _ = crate::sync::enable(&data);
+        }
+    }
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let class_name = if demo { w!("TarkovStatsDemoV3") } else { CLASS };
@@ -560,7 +593,10 @@ unsafe extern "system" fn handle_message(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    if wp == 0 && matches!(message, WM_DRAWITEM | WM_MEASUREITEM) && tray::menu_draw(message, lp) {
+    if wp == 0
+        && matches!(message, WM_DRAWITEM | WM_MEASUREITEM)
+        && (tray::menu_draw(message, lp) || map_menu_draw(message, lp))
+    {
         return 1;
     }
     if tray::handle(window, message, wp, lp) {
@@ -722,6 +758,16 @@ fn set_caption(window: HWND, title: &str) {
     }
 }
 
+fn set_period(control: HWND, index: usize) {
+    unsafe {
+        // Avoid native intermediate painting during the owner-drawn selection change.
+        SendMessageW(control, WM_SETREDRAW, 0, 0);
+        SendMessageW(control, CB_SETCURSEL, index, 0);
+        SendMessageW(control, WM_SETREDRAW, 1, 0);
+        InvalidateRect(control, ptr::null(), 0);
+    }
+}
+
 fn add_option(window: HWND, text: &str) {
     unsafe { SendMessageW(window, CB_ADDSTRING, 0, wide(text).as_ptr() as LPARAM) };
 }
@@ -788,6 +834,10 @@ unsafe extern "system" fn toggle_style(
                     7 => text("Ошибка передачи данных", "Upload failed"),
                     _ => text("Аккаунт не подключён", "No account connected"),
                 },
+                COMBAT if !crate::windows::combat_details_enabled() => text(
+                    "Без имён, оружия и дистанции",
+                    "No names, weapons or distances",
+                ),
                 COMBAT => text(
                     "Имена, оружие и попадания локально",
                     "Names, weapons and hits stored locally",
@@ -1035,6 +1085,23 @@ impl Journal {
         keep_running: bool,
         demo: bool,
     ) -> Result<Self, &'static str> {
+        // Native UI Automation associates a combo with the preceding static label.
+        let period_label = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                wide(text("Период", "Period")).as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                0,
+                0,
+                window,
+                184 as HMENU,
+                instance,
+                ptr::null(),
+            )
+        };
         let period = child(
             window,
             instance,
@@ -1164,6 +1231,10 @@ impl Journal {
             button(QUIETER, ""),
             button(TEST_SOUND, ""),
             button(LOUDER, ""),
+            button(
+                DELETE_SHARED,
+                text("Удалить данные с сайта", "Delete shared data"),
+            ),
         ];
         let retention = child(
             window,
@@ -1282,6 +1353,9 @@ impl Journal {
             status: String::new(),
             summary: Default::default(),
             period,
+            period_label,
+            regular_period: 0,
+            db_revision: None,
             season_picker,
             season_start,
             role: 0,
@@ -1378,10 +1452,21 @@ impl Journal {
                 self.setting_buttons[i],
                 app.left + 8,
                 y,
-                settings_width - 16,
+                if i == 1 {
+                    settings_width - 218
+                } else {
+                    settings_width - 16
+                },
                 40,
             );
         }
+        place(
+            self.setting_buttons[15],
+            app.right - 210,
+            app.top + 49,
+            202,
+            34,
+        );
         place(
             self.setting_buttons[2],
             app.right - 153,
@@ -1664,7 +1749,11 @@ impl Journal {
             for control in self.setting_buttons {
                 ShowWindow(
                     control,
-                    if self.settings_open && !(self.demo && control == self.setting_buttons[4]) {
+                    if self.settings_open
+                        && !(self.demo
+                            && (control == self.setting_buttons[4]
+                                || control == self.setting_buttons[15]))
+                    {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
@@ -1685,7 +1774,7 @@ impl Journal {
     }
 
     fn leaderboard(&self, window: HWND) {
-        crate::ranking::show(window, self.mode)
+        crate::ranking::show(window, self.mode, self.chosen.clone(), self.data.clone())
     }
     fn update_sync_hint(&self) {
         let h = self.setting_buttons[1];
@@ -1774,6 +1863,10 @@ impl Journal {
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
+        set_caption(
+            self.setting_buttons[15],
+            text("Удалить данные с сайта", "Delete shared data"),
+        );
         set_caption(self.setting_buttons[12], text("Тише", "Less"));
         set_caption(
             self.setting_buttons[13],
@@ -1838,6 +1931,7 @@ impl Journal {
             return;
         }
         crate::windows::set_english(english);
+        set_caption(self.period_label, text("Период", "Period"));
 
         self.update_label();
         if !self.demo {
@@ -1908,6 +2002,15 @@ impl Journal {
     }
 
     fn refresh(&mut self, window: HWND) {
+        if !self.demo {
+            let auth_label = crate::app_auth::label();
+            let mut current = [0u16; 64];
+            let n = unsafe { GetWindowTextW(self.site, current.as_mut_ptr(), current.len() as i32) }
+                .max(0) as usize;
+            if String::from_utf16_lossy(&current[..n]) != auth_label {
+                set_caption(self.site, &auth_label);
+            }
+        }
         let snapshot = self.data.try_lock().ok().and_then(|app| {
             let status = if app.state == "preview" {
                 text("Предпросмотр · только чтение", "Read-only preview")
@@ -1946,11 +2049,18 @@ impl Journal {
                     _ => text("Синхронизация включена", "Sync enabled"),
                 }
             };
-            let mut rows = rows(&app.db, false).ok()?;
-            rows.extend_from_slice(&app.arena);
-            Some((status, rows, app.sync))
+            // Arena is loaded once at startup. Track both local and external SQLite writes.
+            let revision = journal_revision(&app.db).ok();
+            let raids = if revision.is_some() && self.db_revision == revision {
+                None
+            } else {
+                let mut raids = rows(&app.db, false).ok()?;
+                raids.extend_from_slice(&app.arena);
+                Some(raids)
+            };
+            Some((status, raids, app.sync, revision))
         });
-        if let Some((status, raids, account)) = snapshot {
+        if let Some((status, raids, account, revision)) = snapshot {
             if self.account != account {
                 self.account = account;
                 self.update_sync_hint();
@@ -1966,8 +2076,11 @@ impl Journal {
                 self.status = status.into();
                 unsafe { InvalidateRect(window, ptr::null(), 0) };
             }
-            if self.raids != raids || self.today != Local::now().date_naive() {
+            self.db_revision = revision;
+            if let Some(raids) = raids.filter(|raids| *raids != self.raids) {
                 self.raids = raids;
+                self.filter(window);
+            } else if self.today != Local::now().date_naive() {
                 self.filter(window);
             }
         }
@@ -2021,6 +2134,7 @@ impl Journal {
                 SendMessageW(control, WM_SETREDRAW, 0, 0);
             }
         }
+        let top = unsafe { SendMessageW(self.maps, LVM_GETTOPINDEX, 0, 0) } as usize;
         self.entries.clear();
         for (raid_index, raid) in self.raids.iter().enumerate() {
             let Ok(start) = DateTime::parse_from_rfc3339(&raid.started_at) else {
@@ -2059,7 +2173,17 @@ impl Journal {
             if day == self.today {
                 self.summary[2].add(raid, length);
             }
-            let mut details = format!("{} · {}", result_label(raid), duration_label(raid));
+            let mut details = if let Some(m) = &raid.arena {
+                format!(
+                    "{}: {} · {}: {}",
+                    text("Смерти", "Deaths"),
+                    m.deaths,
+                    text("Время", "Time"),
+                    duration_label(raid)
+                )
+            } else {
+                format!("{} · {}", result_label(raid), duration_label(raid))
+            };
             if raid.reconnects > 0 {
                 details.push_str(&format!(
                     "  ·  {} {}",
@@ -2074,12 +2198,14 @@ impl Journal {
                     ));
                 }
             }
-            details.push_str(&format!(
-                " · {} · {} {}",
-                role_label(raid),
-                text("Убийства", "Kills"),
-                kill_count(raid)
-            ));
+            if raid.arena.is_none() {
+                details.push_str(&format!(
+                    " · {} · {} {}",
+                    role_label(raid),
+                    text("Убийства", "Kills"),
+                    kill_count(raid)
+                ));
+            }
             self.entries.push(raid_index);
             list_row(
                 self.history,
@@ -2094,19 +2220,10 @@ impl Journal {
             );
         }
         let maps = rank_maps(&self.map_stats, self.mode, self.chosen.as_deref());
-        let reordered = self
-            .ranked_maps
-            .iter()
-            .map(|m| &m.0)
-            .ne(maps.iter().map(|m| &m.0));
+        let anchor = map_anchor(&self.ranked_maps, top, &maps);
         self.ranked_maps = maps;
         for (index, (slug, count)) in self.ranked_maps.iter().enumerate() {
             list_row(self.maps, index, &[label(slug), &count.to_string()]);
-        }
-        if reordered && !self.ranked_maps.is_empty() {
-            unsafe {
-                SendMessageW(self.maps, LVM_ENSUREVISIBLE, 0, 0);
-            }
         }
         self.calendar_start =
             self.month - Days::new(self.month.weekday().num_days_from_monday().into());
@@ -2144,6 +2261,10 @@ impl Journal {
                 for i in (len..old).rev() {
                     SendMessageW(control, LVM_DELETEITEM, i, 0);
                 }
+                // Scroll while redraw is suspended so ListView cannot copy stale tiles.
+                if control == self.maps && anchor != top && len > 0 {
+                    scroll::restore_top(self.maps, self.bars[1], anchor);
+                }
                 SendMessageW(control, WM_SETREDRAW, 1, 0);
                 InvalidateRect(control, ptr::null(), 0);
             }
@@ -2173,6 +2294,22 @@ impl Journal {
                     }
                 }
                 DAY_TIP => self.day_tip(window, wp, lp != 0),
+                SHARE_DELETE_COMPLETE => {
+                    self.sync = crate::windows::sync_enabled();
+                    self.setting_labels();
+                    show_message(
+                        window,
+                        if wp != 0 {
+                            text("Данные на сайте удалены.", "Shared data deleted.")
+                        } else {
+                            text(
+                                "Не удалось подтвердить удаление. Обмен выключен; повторите позже.",
+                                "Deletion not confirmed. Sharing is off; try again later.",
+                            )
+                        },
+                        if wp != 0 { MB_OK } else { MB_OK | MB_ICONERROR },
+                    );
+                }
                 WM_TIMER if wp == 4 => self.tick(window),
                 WM_TIMER if wp == FADE => {
                     if let Some((start, hiding)) = self.fade {
@@ -2256,13 +2393,14 @@ impl Journal {
                     (id, 0) if (MODE..MODE + 5).contains(&id) => {
                         let mode = (id - MODE) as usize;
                         if self.mode != mode || self.base_mode != mode {
-                            self.mode = mode;
-                            self.base_mode = mode;
-                            if mode == 2 {
-                                SendMessageW(self.period, CB_SETCURSEL, 2, 0);
-                            } else if SendMessageW(self.period, CB_GETCURSEL, 0, 0) == 2 {
-                                SendMessageW(self.period, CB_SETCURSEL, 0, 0);
+                            let current = SendMessageW(self.period, CB_GETCURSEL, 0, 0) as usize;
+                            if mode == 2 && self.base_mode != 2 {
+                                self.regular_period = current;
+                                set_period(self.period, 2);
+                            } else if self.base_mode == 2 && mode != 2 {
+                                set_period(self.period, self.regular_period);
                             }
+                            self.base_mode = mode;
                             self.month = self.today.with_day(1).unwrap();
                             self.chosen = None;
                             self.selected_day = None;
@@ -2315,7 +2453,7 @@ impl Journal {
                     (QUIT, 0) => {
                         DestroyWindow(window);
                     }
-                    (SITE, 0) => open_site(window),
+                    (SITE, 0) if !self.demo => crate::app_auth::show(window),
                     (PROFILE, 0) if self.sync && !self.demo => self.leaderboard(window),
                     (HOME | SETTINGS, 0) if self.settings_open || wp as u16 == SETTINGS => {
                         self.settings_page(window, !self.settings_open)
@@ -2375,8 +2513,49 @@ impl Journal {
                             );
                         }
                     }
+                    (DELETE_SHARED, 0) if !self.demo => {
+                        if show_message(
+                            window,
+                            text(
+                                "Удалить ранее переданные данные этой установки и прекратить обмен? Локальный журнал останется.",
+                                "Delete this installation's shared data and stop sharing? Your local journal stays intact.",
+                            ),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                        ) == IDYES
+                        {
+                            if crate::sync::begin_delete(&self.data) {
+                                self.sync = false;
+                                self.setting_labels();
+                                let data = self.data.clone();
+                                let handle = window as usize;
+                                std::thread::spawn(move || {
+                                    let ok = crate::sync::delete(&data);
+                                    PostMessageW(
+                                        handle as HWND,
+                                        SHARE_DELETE_COMPLETE,
+                                        usize::from(ok),
+                                        0,
+                                    );
+                                });
+                            }
+                        }
+                    }
                     (SYNC, 0) => {
-                        if self.demo || crate::windows::save_sync(!self.sync) {
+                        if self.demo
+                            || if self.sync {
+                                crate::sync::disable(&self.data)
+                            } else {
+                                show_message(
+                                    window,
+                                    text(
+                                        "Передавать статистику новых рейдов (карты, время, режим, исход, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
+                                        "Share statistics for new raids (maps, time, mode, outcomes, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
+                                    ),
+                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                                ) == IDYES
+                                    && crate::sync::enable(&self.data)
+                            }
+                        {
                             self.sync = !self.sync;
                             self.setting_labels();
                         } else {
@@ -2622,6 +2801,30 @@ impl Journal {
                 },
                 WM_NOTIFY => {
                     let notification = &*(lp as *const NMHDR);
+                    if notification.idFrom == SEASON as usize && notification.code == DTN_DROPDOWN {
+                        let calendar =
+                            SendMessageW(self.season_picker, DTM_GETMONTHCAL, 0, 0) as HWND;
+                        if !calendar.is_null() {
+                            // The themed calendar ignores MCM_SETCOLOR.
+                            SetWindowTheme(calendar, w!(""), w!(""));
+                            for (part, color) in [
+                                (MCSC_BACKGROUND, PANEL),
+                                (MCSC_MONTHBK, PANEL),
+                                (MCSC_TEXT, TEXT),
+                                (MCSC_TITLEBK, 0x9e958a),
+                                (MCSC_TITLETEXT, BACKGROUND),
+                                (MCSC_TRAILINGTEXT, MUTED),
+                            ] {
+                                SendMessageW(
+                                    calendar,
+                                    MCM_SETCOLOR,
+                                    part as usize,
+                                    color as LPARAM,
+                                );
+                            }
+                        }
+                        return Some(0);
+                    }
                     if notification.idFrom == SEASON as usize
                         && notification.code == DTN_DATETIMECHANGE
                     {
@@ -3164,26 +3367,6 @@ fn saved_retention_index() -> usize {
         .unwrap_or(1)
 }
 
-fn open_site(window: HWND) {
-    let opened = std::env::var_os("SystemRoot").is_some_and(|root| {
-        std::process::Command::new(std::path::PathBuf::from(root).join("explorer.exe"))
-            .arg("https://tarkovstats.ru/")
-            .env_remove(TOKEN_ENV)
-            .spawn()
-            .is_ok()
-    });
-    if !opened {
-        show_message(
-            window,
-            text(
-                "Не удалось открыть tarkovstats.ru.",
-                "Could not open tarkovstats.ru.",
-            ),
-            MB_ICONERROR,
-        );
-    }
-}
-
 fn draw_text(dc: &Canvas, value: &str, x: i32, y: i32, font: HFONT, c: u32, width: i32) {
     dc.text(
         value,
@@ -3518,6 +3701,61 @@ impl Journal {
 mod dashboard_tests {
     use super::*;
     #[test]
+    fn journal_revision_tracks_new_rows_and_updates() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE raids (id TEXT, map TEXT)")
+            .unwrap();
+        let initial = journal_revision(&db).unwrap();
+        assert_eq!(initial, journal_revision(&db).unwrap());
+        db.execute_batch("INSERT INTO raids VALUES ('1','woods')")
+            .unwrap();
+        let added = journal_revision(&db).unwrap();
+        assert_ne!(initial, added);
+        db.execute_batch("UPDATE raids SET map='customs'").unwrap();
+        assert_ne!(added, journal_revision(&db).unwrap());
+    }
+
+    #[test]
+    fn catalogue_includes_zero_counts_only_for_eft() {
+        for n in [0, 1, 4, 5, 6] {
+            let stats = MAPS
+                .iter()
+                .take(n)
+                .map(|(slug, _, _)| {
+                    (
+                        slug.to_string(),
+                        Stats {
+                            raids: 1,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            for mode in 0..ARENA {
+                let maps = rank_maps(&stats, mode, None);
+                assert_eq!(maps.len(), MAPS.len());
+                assert_eq!(maps.iter().filter(|m| m.1 == 1).count(), n);
+                assert!(maps[n..].iter().all(|m| m.1 == 0));
+            }
+            assert_eq!(rank_maps(&stats, ARENA, None).len(), n);
+        }
+    }
+
+    #[test]
+    fn map_scroll_tracks_identity_and_clamps_missing_rows() {
+        let previous = [
+            ("woods".into(), 10),
+            ("labs".into(), 8),
+            ("factory".into(), 1),
+        ];
+        let next = [("labs".into(), 5), ("woods".into(), 3)];
+        assert_eq!(map_anchor(&previous, 0, &next), 1);
+        assert_eq!(map_anchor(&previous, 1, &next), 0);
+        assert_eq!(map_anchor(&previous, 2, &next), 1);
+        assert_eq!(map_anchor(&previous, 2, &[]), 0);
+    }
+
+    #[test]
     fn map_order_uses_filtered_totals() {
         let stats = [
             ("customs", 17),
@@ -3539,7 +3777,7 @@ mod dashboard_tests {
         .collect();
         let pvp = rank_maps(&stats, 2, None);
         assert_eq!(pvp[0].0, "customs");
-        assert_eq!(pvp.len(), 5);
+        assert_eq!(pvp.len(), MAPS.len());
         let pve = rank_maps(&BTreeMap::new(), 3, None);
         assert_eq!(pve.len(), MAPS.len());
         assert!(pve.iter().all(|m| m.1 == 0));
