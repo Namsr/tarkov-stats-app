@@ -311,7 +311,7 @@ impl Session {
         {
             self.bottom = Some(id);
         }
-        let keep = cfg!(test) || trace::enabled();
+        let keep = cfg!(test) || trace::enabled() || windows::save_raid_screens();
         if keep && self.heading.is_empty() {
             self.heading = p.region(76, 190, 1340, 59, 1).gray;
         }
@@ -1283,4 +1283,33 @@ fn replay_local_fields() {
             .count(),
         3
     );
+}
+
+#[test]
+#[ignore = "uses the local screenshot setting and saved example pages with an isolated LOCALAPPDATA"]
+fn local_page_storage_replay() {
+    let out = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(out.ends_with("raid-capture-qa"));
+    let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
+    let end = Utc::now();
+    let mut collector = Collector::start(end, Instant::now());
+    for name in ["outcome", "kills", "stats", "end"] {
+        let page = load_frame(&root, &format!("{name}-1798494355812.png"));
+        assert!(
+            collector
+                .tx
+                .as_ref()
+                .unwrap()
+                .send((Instant::now(), page))
+                .is_ok()
+        );
+    }
+    drop(collector.tx.take());
+    let stats = collector.worker.join().unwrap();
+    assert_eq!(stats.kills, Some(5));
+    for name in ["outcome", "kills", "stats", "end", "list"] {
+        let file = format!("{name}-{}.png", end.timestamp_millis());
+        let img = load_frame(&out.join("TarkovStatsApp/Autoscreen"), &file);
+        assert!(img.w > 0 && img.h > 0);
+    }
 }

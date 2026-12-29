@@ -381,6 +381,12 @@ pub fn show_error(message: &str) {
 pub fn combat_enabled() -> bool {
     setting_flag(w!("CombatOCR")).unwrap_or(false)
 }
+// Per-user test switch. Never enabled by the installer or telemetry consent.
+pub fn save_raid_screens() -> bool {
+    setting_flag(w!("SaveRaidScreens")).unwrap_or(false)
+        && combat_details_enabled()
+        && combat_enabled()
+}
 pub fn combat_details_enabled() -> bool {
     // Older versions saved details whenever combat recognition was on.
     setting_flag(w!("CombatDetails")).unwrap_or(true)

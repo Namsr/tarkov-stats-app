@@ -248,6 +248,37 @@ impl Stats {
             || !self.xp_parts.is_empty()
             || self.progress.is_some()
     }
+    // A kill list is not the game's XP counter. Only use complete, ordered records for display.
+    pub fn head_kills(&self) -> Option<u32> {
+        let n = self.kills? as usize;
+        if n == 0 || n != self.details.len() || n != self.victims.len() {
+            return None;
+        }
+        let mut heads = 0;
+        for (i, d) in self.details.iter().enumerate() {
+            if d.index != i as u32 + 1 {
+                return None;
+            }
+            let hit = d.hit.as_deref()?;
+            if matches!(
+                hit,
+                "head"
+                    | "head_neck"
+                    | "head_throat"
+                    | "eyes"
+                    | "top"
+                    | "jaw"
+                    | "ears"
+                    | "nape"
+                    | "face"
+            ) {
+                heads += 1;
+            } else if body_label(Some(hit)) == "—" {
+                return None;
+            }
+        }
+        Some(heads)
+    }
     pub fn faction_lines(&self) -> Vec<String> {
         let mut lines = vec![];
         if !self.victims.is_empty() {
@@ -608,4 +639,32 @@ fn hit_zones() {
         assert_eq!(body_part(raw), Some(expected));
     }
     assert_eq!(body_part("Убит (AK, 4 м)"), None);
+}
+
+#[test]
+fn head_kills_require_every_row() {
+    let mut s = Stats {
+        kills: Some(2),
+        victims: vec!["SCAV".into(); 2],
+        details: vec![
+            Kill {
+                index: 1,
+                hit: Some("head".into()),
+                ..Default::default()
+            },
+            Kill {
+                index: 2,
+                hit: Some("thorax".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(s.head_kills(), Some(1));
+    assert_eq!(s.headshots, None);
+    s.details[1].index = 3;
+    assert_eq!(s.head_kills(), None);
+    s.details[1].index = 2;
+    s.details[0].hit = None;
+    assert_eq!(s.head_kills(), None);
 }

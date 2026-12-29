@@ -223,14 +223,19 @@ fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
     let mut rows = Vec::new();
     let mut xp = Vec::new();
     let c = r.combat.as_ref();
+    let inferred = c.is_some_and(|s| s.headshots.is_none() && s.head_kills().is_some());
     for (name, n) in [
         (
             text("Уничтожено противников", "Enemies killed"),
             c.and_then(|c| c.kills),
         ),
         (
-            text("Попадания в голову", "Headshots"),
-            c.and_then(|c| c.headshots),
+            if inferred {
+                text("Убийства в голову по списку", "Head kills from list")
+            } else {
+                text("Попадания в голову", "Headshots")
+            },
+            c.and_then(|c| c.headshots.or_else(|| c.head_kills())),
         ),
         (
             text("Урон по телу", "Body damage"),
@@ -401,7 +406,7 @@ impl Journal {
         place(self.settings, w - 54, 7, 40, 36);
         place(self.site, w - 154, 8, 94, 34);
         place(self.update_button, w - 193, 7, 38, 36);
-        place(self.switch_design, w - 313, 8, 112, 34);
+        place(self.switch_design, w - 454, 8, 112, 34);
         place(self.period, w - 173, 63, 157, 170);
         for i in 0..3 {
             place(self.extra[i], left + i as i32 * 82, 64, 80, 32);
@@ -471,7 +476,7 @@ impl Journal {
         place(self.history, left, 428, w - left - 16, h - 441);
         place(self.kills_tab, edge, 245, 102, 38);
         place(self.stats_tab, edge + 105, 245, 166, 38);
-        place(self.nav[0], edge, 64, 155, 32);
+        place(self.nav[0], w - 335, 7, 136, 36);
         for i in 0..2 {
             let x = w - edge - 79 + i as i32 * 41;
             place(self.nav[i + 1], x, 64, 38, 32);
@@ -786,8 +791,14 @@ impl Journal {
         } else {
             TEXT
         };
-        if id == SETTINGS && !self.settings_open {
-            render::gear(dc, 20., 18., c, if hot { BORDER } else { base });
+        if id == SETTINGS {
+            render::gear(
+                dc,
+                20.,
+                18.,
+                if self.settings_open { MINT } else { c },
+                if hot { BORDER } else { base },
+            );
         } else {
             let (site_title, site_icon) = if id == SITE {
                 let mut value = [0u16; 64];
@@ -799,7 +810,7 @@ impl Journal {
             };
             let title = match id {
                 SITE => site_title,
-                SETTINGS => "←".into(),
+
                 ABOUT => "?".into(),
                 EARLIER | KPREV => "‹".into(),
                 LATER | KNEXT => "›".into(),
@@ -1331,6 +1342,24 @@ impl Journal {
         let pages = self.detail_pages(w, h);
         let page = self.kill_page.min(pages.saturating_sub(1));
         if pages > 1 {
+            if !self.show_stats && a > 570 {
+                let n = per_page(w, h);
+                let len = c.map_or(0, |v| v.victims.len());
+                draw(
+                    &format!(
+                        "{}–{} {} {}",
+                        page * n + 1,
+                        ((page + 1) * n).min(len),
+                        text("из", "of"),
+                        len
+                    ),
+                    a - 260,
+                    254,
+                    self.small,
+                    TEXT,
+                    115,
+                );
+            }
             draw(
                 &format!("{} / {}", page + 1, pages),
                 a - 134,
@@ -1404,7 +1433,7 @@ impl Journal {
                 (text("Убийства", "Kills"), kill_count(r)),
                 (
                     text("В голову", "Headshots"),
-                    num(c.and_then(|v| v.headshots)),
+                    num(c.and_then(|v| v.headshots.or_else(|| v.head_kills()))),
                 ),
                 (text("Урон", "Damage"), num(c.and_then(|v| v.damage))),
                 (
