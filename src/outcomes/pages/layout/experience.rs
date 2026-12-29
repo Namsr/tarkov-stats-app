@@ -1,4 +1,10 @@
 use super::*;
+struct Restore<'a>(&'a std::cell::Cell<[i32; 3]>);
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        self.0.set([0; 3]);
+    }
+}
 use crate::combat::Progress;
 
 fn votes(mut read: impl FnMut(u8) -> Option<u32>) -> Option<u32> {
@@ -104,7 +110,7 @@ impl Page {
         })
     }
     fn base_xp(&self) -> Option<u32> {
-        let mut formula = self.region(665, 799, 380, 34, 1);
+        let mut formula = self.region(665, 799 + (self.h - 1080).max(0), 380, 34, 1);
         for v in &mut formula.gray {
             *v = 255 - *v;
         }
@@ -136,21 +142,62 @@ impl Page {
         })
     }
     fn gained(&self) -> Option<u32> {
-        let bottom = self.region(630, 853, 260, 47, 1);
+        let bottom = self.region(630, 853 + (self.h - 1080).max(0), 260, 47, 1);
         votes(|t| bottom.right_number(t, 23, 29)).filter(|n| *n <= 999999)
     }
-    fn progress(&self, gain: u32) -> Option<Progress> {
+    pub(super) fn numeric_retry(
+        &self,
+        readers: &[OcrEngine],
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Option<u32> {
+        let mut votes = std::collections::BTreeMap::new();
+        for k in [2, 3] {
+            let mut crop = self.region(x, y, w, h, k);
+            for v in &mut crop.gray {
+                *v = v.saturating_sub(132).saturating_mul(2);
+            }
+            for reader in readers {
+                let mut words = crop.words(reader).ok()?;
+                words.sort_by_key(|v| v.1);
+                let text = words
+                    .into_iter()
+                    .map(|v| v.2)
+                    .collect::<String>()
+                    .replace(['Ø', 'ø', 'О', 'O'], "0")
+                    .replace(' ', "");
+                if let Ok(n) = text.parse::<u32>() {
+                    let hits = votes.entry(n).or_insert(0);
+                    *hits += 1;
+                    if *hits >= 2 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        None
+    }
+    fn progress(&self, gain: u32, readers: &[OcrEngine]) -> Option<Progress> {
         let level = self
             .number_range(33, 183, 94, 77, 40, 52)
+            .or_else(|| self.numeric_retry(readers, 33, 183, 94, 77))
             .filter(|n| (1..=99).contains(n))?;
-        let total = self.number_range(201, 226, 250, 29, 16, 20)?;
-        let remaining = self.number_range(1090, 226, 245, 29, 16, 20)?;
+        let total = self
+            .number_range(201, 226, 250, 29, 16, 20)
+            .or_else(|| self.numeric_retry(readers, 201, 226, 250, 29))?;
+        let remaining = self
+            .number_range(1090, 226, 245, 29, 16, 20)
+            .or_else(|| self.numeric_retry(readers, 1090, 226, 245, 29))?;
         let top = self.region(60, 149, 1340, 31, 1);
         let tag = runs(top.w, |x| (0..top.h).any(|y| top.at(x, y) < 150))
             .into_iter()
             .find(|(l, r)| (30..=41).contains(&(r - l)))?
             .0;
-        let shown = self.number_range(60 + tag - 118, 149, 116, 31, 16, 20)?;
+        let shown = self
+            .number_range(60 + tag - 118, 149, 116, 31, 16, 20)
+            .or_else(|| self.numeric_retry(readers, 60 + tag - 118, 149, 116, 31))?;
         let arrows = self.region(134, 181, 1204, 16, 1);
         let (l, r) = runs(arrows.w, |x| (0..arrows.h).any(|y| arrows.at(x, y) < 150))
             .into_iter()
@@ -158,18 +205,34 @@ impl Page {
         let x = (l + r) / 2 + 134;
         progress(level, total, remaining, gain, shown, x)
     }
-    pub(super) fn read_experience(&self, readers: &[OcrEngine], s: &mut Stats) {
-        if let Some(xp) = self.gained() {
+    pub(super) fn read_experience(&self, readers: &[OcrEngine], s: &mut Stats, geometry: [i32; 3]) {
+        if let Some(xp) = self
+            .gained()
+            .or_else(|| self.numeric_retry(readers, 730, 852 + (self.h - 1080).max(0), 158, 50))
+        {
             s.xp = Some(xp);
         }
-        if let Some(progress) = s.xp.and_then(|xp| self.progress(xp)) {
+        if let Some(progress) = s.xp.and_then(|xp| self.progress(xp, readers)) {
             s.progress = Some(progress);
         }
         // The base award precedes the first multiplication sign in the footer.
         if let Some(base) = self.base_xp() {
             s.xp_parts.insert("base".into(), base);
         }
-        let mut area = self.region(415, 307, 565, 478, 2);
+        let _restore = Restore(&self.offsets);
+        self.offsets.set(geometry);
+        let mut combat_rows = std::collections::BTreeMap::new();
+        let mut area = self.region(
+            415,
+            307,
+            565,
+            478 + if self.w == 1512 {
+                (self.h - 1080).max(0)
+            } else {
+                0
+            },
+            2,
+        );
         for v in &mut area.gray {
             *v = v.saturating_sub(125).saturating_mul(2);
         }
@@ -214,11 +277,63 @@ impl Page {
                         slot.get_or_insert(count);
                     }
                 }
+                combat_rows.insert(key, y);
                 if let Some(value) = self
                     .number_range(944, y - 13, 110, 27, 11, 16)
                     .filter(|v| *v <= 999999)
                 {
                     s.xp_parts.entry(key.to_string()).or_insert(value);
+                }
+            }
+        }
+        // A truncated suffix is only recoverable if all four labels are visible,
+        // the subtotal reconciles, and the actual ink spans the missing leading digits.
+        let keys = ["eliminations", "headshots", "streak", "heavy_damage"];
+        if let Some(&total) = s.xp_parts.get("combat")
+            && keys
+                .iter()
+                .all(|k| combat_rows.contains_key(k) && s.xp_parts.contains_key(*k))
+        {
+            let sum = keys.iter().map(|k| s.xp_parts[*k]).sum::<u32>();
+            if sum != total {
+                let mut corrections = vec![];
+                for key in keys {
+                    let old = s.xp_parts[key];
+                    let Some(expected) = total.checked_sub(sum - old) else {
+                        continue;
+                    };
+                    let y = combat_rows[key];
+                    if self.numeric_retry(readers, 944, y - 13, 110, 27) == Some(expected) {
+                        corrections.push((key, expected));
+                        continue;
+                    }
+                    if expected < 1000
+                        || expected > 9999
+                        || old >= 1000
+                        || !expected.to_string().ends_with(&old.to_string())
+                    {
+                        continue;
+                    }
+                    let a = self.region(944, y - 13, 110, 27, 1);
+                    let t = a
+                        .gray
+                        .iter()
+                        .min()
+                        .copied()
+                        .unwrap_or(255)
+                        .saturating_add(12);
+                    let ink = runs(a.w, |x| (0..a.h).any(|j| a.at(x, j) < t));
+                    if ink.len() == 4
+                        && ink[0].0 < 70
+                        && ink[3].1 > 102
+                        && ink[1].0 - ink[0].1 >= 5
+                        && ink.iter().all(|(l, r)| (4..=11).contains(&(r - l)))
+                    {
+                        corrections.push((key, expected));
+                    }
+                }
+                if let [(key, n)] = corrections.as_slice() {
+                    s.xp_parts.insert((*key).into(), *n);
                 }
             }
         }
@@ -311,16 +426,26 @@ fn xp_field(label: &str) -> Option<&'static str> {
         ("food", &["употребление еды", "eating", "food consumption"]),
         (
             "drink",
-            &["употребление воды", "drinking", "drink consumption"],
+            &[
+                "употребление напитков",
+                "употребление воды",
+                "drinking",
+                "drink consumption",
+            ],
         ),
         (
             "looting",
             &[
+                "опыт за нахождение предметов",
                 "опыт за добычу",
                 "опыт за лут",
                 "looting experience",
                 "looting exp",
             ],
+        ),
+        (
+            "discovery",
+            &["бонус за исследование локации", "location discovery bonus"],
         ),
         ("search", &["обыск", "searching"]),
         (
@@ -362,7 +487,7 @@ fn xp_frames() {
             continue;
         }
         let mut s = Stats::default();
-        p.read_experience(&readers, &mut s);
+        p.read_experience(&readers, &mut s, [0; 3]);
         let counts = experience_total(&p, &readers);
         println!(
             "XP {name} {:?} {:?} {:?} {:?}",

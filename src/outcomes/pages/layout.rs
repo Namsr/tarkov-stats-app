@@ -1,9 +1,20 @@
 use super::*;
 impl Page {
+    // Older saved pages end at 84% of the screen.
+    fn scale_height(&self) -> i32 {
+        if self.h >= 1080 && self.w == 1512 {
+            907
+        } else {
+            self.h
+        }
+    }
     fn region(&self, x: i32, y: i32, w: i32, h: i32, k: i32) -> Self {
+        let [dx, dy, nick] = self.offsets.get();
+        let x = x + if x == 513 { nick } else { dx };
+        let y = y + dy;
         let mut gray = Vec::with_capacity((w * h * k * k) as usize);
         for j in 0..h * k {
-            let sy = ((y * k + j) * self.h / (907 * k)).clamp(0, self.h - 1);
+            let sy = ((y * k + j) * self.scale_height() / (907 * k)).clamp(0, self.h - 1);
             for i in 0..w * k {
                 let sx = ((x * k + i) * self.w / (1512 * k)).clamp(0, self.w - 1);
                 gray.push(self.gray[(sy * self.w + sx) as usize]);
@@ -13,6 +24,8 @@ impl Page {
             gray,
             w: w * k,
             h: h * k,
+            source: (0, 0),
+            offsets: Default::default(),
             badge: false,
         }
     }
@@ -249,6 +262,7 @@ fn experience_total(p: &Page, readers: &[OcrEngine]) -> [Option<u32>; 2] {
 use crate::combat::faction;
 #[derive(Default)]
 pub(super) struct Session {
+    calibration: calibration::Calibration,
     pub omit_details: bool,
     pub confirmed: Confirm,
     details: std::collections::BTreeMap<u32, crate::combat::Kill>,
@@ -290,7 +304,8 @@ fn ambiguous_pmc_names_need_agreement() {
 }
 impl Session {
     fn table(&mut self, p: &Page, readers: &[OcrEngine]) {
-        let nums = p.region(85, 246, 64, 600, 1);
+        let extent = 600 + if p.w == 1512 { (p.h - 1080).max(0) } else { 0 };
+        let nums = p.region(85, 246, 64, extent, 1);
         let threshold = nums
             .gray
             .iter()
@@ -302,7 +317,7 @@ impl Session {
         let mut ids = vec![];
         // The scroll thumb is beside the status column. Its position indicates
         // unseen rows, never an exact number of kills.
-        let rail = p.region(1420, 246, 20, 600, 1);
+        let rail = p.region(1420, 246, 20, extent, 1);
         let thumb = runs(rail.h, |y| {
             (0..rail.w).filter(|x| rail.at(*x, y) < 128).count() >= 3
         })
@@ -324,6 +339,28 @@ impl Session {
                 ids.push((i, (top + bottom) / 2));
             }
         }
+        if thumb.is_none()
+            && !self.scroll
+            && ids
+                .first()
+                .is_some_and(|(i, y)| *i == 2 && (85..=98).contains(y))
+            && (18..45).any(|j| (0..nums.w).any(|x| nums.at(x, j) < threshold))
+        {
+            ids.insert(0, (1, ids[0].1 - 60));
+        }
+        // Infer only a missing index between two confirmed neighbours on the same grid.
+        let mut gaps = vec![];
+        for pair in ids.windows(2) {
+            let [(a, y), (b, z)] = [pair[0], pair[1]];
+            if b == a + 2
+                && (z - y - 120).abs() <= 4
+                && (y + 48..y + 73).any(|j| (0..nums.w).any(|x| nums.at(x, j) < threshold))
+            {
+                gaps.push((a + 1, (y + z) / 2));
+            }
+        }
+        ids.extend(gaps);
+        ids.sort_by_key(|r| r.1);
         if ids.is_empty()
             || ids.windows(2).any(|w| {
                 w[1].0 <= w[0].0 || ((w[1].1 - w[0].1) - (w[1].0 - w[0].0) as i32 * 60).abs() > 6
@@ -333,8 +370,8 @@ impl Session {
         }
         if let Some((id, y)) = ids.last().copied()
             && y == lowest
-            && y >= 560
-            && thumb.is_some_and(|(_, b)| b >= 590)
+            && y >= extent - 40
+            && thumb.is_some_and(|(_, b)| b >= extent - 10)
         {
             self.bottom = Some(id);
         }
@@ -342,7 +379,7 @@ impl Session {
         if keep && self.heading.is_empty() {
             self.heading = p.region(76, 190, 1340, 59, 1).gray;
         }
-        let column = p.region(894, 246, 185, 603, 2);
+        let column = p.region(894, 246, 185, extent + 3, 2);
         let mut words = vec![];
         for reader in readers {
             let mut ws = column.words(reader).unwrap_or_default();
@@ -350,7 +387,7 @@ impl Session {
             words.push(ws);
         }
         let columns = |x, w, contrast| {
-            let mut strip = p.region(x, 246, w, 603, 3);
+            let mut strip = p.region(x, 246, w, extent + 3, 3);
             if contrast {
                 for v in &mut strip.gray {
                     *v = v.saturating_sub(126).saturating_mul(2);
@@ -382,6 +419,26 @@ impl Session {
                         .map(|w| w.2.as_str())
                         .collect::<String>();
                     faction(&name)
+                })
+                .or_else(|| {
+                    for (k, contrast, dy) in [(3, 110, 0), (2, 150, -2), (4, 160, 1)] {
+                        let mut crop = p.region(894, 246 + y - 20 + dy, 185, 40, k);
+                        for v in &mut crop.gray {
+                            *v = v.saturating_sub(contrast).saturating_mul(2);
+                        }
+                        for r in readers {
+                            let raw = crop
+                                .words(r)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|w| w.2)
+                                .collect::<String>();
+                            if let Some(f) = faction(&raw) {
+                                return Some(f);
+                            }
+                        }
+                    }
+                    None
                 })
                 .unwrap_or("UNKNOWN");
             let row = |ws: &Vec<(i32, i32, String)>| {
@@ -420,8 +477,115 @@ impl Session {
                     }
                 }
             }
+            if d.elapsed.is_none() {
+                let timer = p.region(380, 246 + y - 18, 127, 36, 2);
+                for r in readers {
+                    let raw = timer
+                        .words(r)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|w| w.2)
+                        .collect::<String>()
+                        .replace(['Ø', 'ø', 'О', 'O'], "0");
+                    let digits = raw.chars().filter(char::is_ascii_digit).collect::<String>();
+                    if digits.len() == 6
+                        && raw.contains([':', '.', '•'])
+                        && let Ok(n) = digits.parse::<u32>()
+                        && n < 40000
+                        && n % 100 < 60
+                        && n / 100 % 100 < 60
+                    {
+                        d.elapsed = Some(n / 10000 * 3600 + n / 100 % 100 * 60 + n % 100);
+                        break;
+                    }
+                }
+            }
+            // Read wrapped status rows in line order. The unit can sit on a second line.
+            if !self.omit_details
+                && d.distance.is_none()
+                && statuses
+                    .iter()
+                    .any(|ws| ws.iter().any(|w| (w.0 - 3 * y).abs() < 67 && w.1 > 820))
+            {
+                let crop = p.region(1084, 246 + y - 27, 344, 54, 2);
+                for r in readers {
+                    let mut ws = crop.words(r).unwrap_or_default();
+                    ws.sort_by_key(|w| (w.0 > 54, w.1));
+                    let line = ws.into_iter().map(|w| w.2).collect::<Vec<_>>().join(" ");
+                    let line = line.replace("Снайперская.", "Снайперская,");
+                    d.status(&line, true);
+                    if d.distance
+                        .as_ref()
+                        .is_some_and(|v| v.len() >= 2 && !v.contains('.'))
+                    {
+                        // Check the baseline for a decimal point before the final digit.
+                        let tail = p.region(1365, 246 + y - 24, 49, 26, 1);
+                        let min = *tail.gray.iter().min().unwrap_or(&255);
+                        for t in min..=min.saturating_add(55).min(222) {
+                            let ink = runs(tail.w, |x| (0..tail.h).any(|j| tail.at(x, j) < t));
+                            if ink.len() < 3 {
+                                continue;
+                            }
+                            let (l, r) = ink[ink.len() - 2];
+                            if r - l <= 3
+                                && ink.last().is_some_and(|(a, b)| b - a >= 6)
+                                && (0..tail.h)
+                                    .filter(|j| (l..r).any(|x| tail.at(x, *j) < t))
+                                    .count()
+                                    <= 3
+                                && (14..24).any(|j| (l..r).any(|x| tail.at(x, j) < t))
+                            {
+                                if let Some(v) = &mut d.distance {
+                                    v.insert(v.len() - 1, '.');
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if d.distance.is_some() {
+                        break;
+                    }
+                }
+            }
             for line in statuses.iter().chain(&strong).map(row) {
                 d.status(&line, !self.omit_details);
+            }
+            if !self.omit_details
+                && d.weapon
+                    .as_deref()
+                    .is_some_and(|v| v.contains(' ') && v.contains("Moc"))
+                && let Some(reader) = readers.first()
+            {
+                let crop = p.region(1084, 246 + y - 23, 344, 46, 2);
+                let mut ws = crop.words(reader).unwrap_or_default();
+                ws.sort_by_key(|w| w.1);
+                let line = ws
+                    .into_iter()
+                    .map(|w| w.2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace("Снайперская.", "Снайперская,");
+                let mut retry = crate::combat::Kill::default();
+                retry.status(&line, true);
+                if retry
+                    .weapon
+                    .as_ref()
+                    .is_some_and(|w| w.starts_with("Мосина"))
+                {
+                    d.weapon = retry.weapon;
+                }
+            }
+            if !self.omit_details
+                && d.weapon
+                    .as_ref()
+                    .is_some_and(|s| s.starts_with("Moc") && s.contains(" "))
+                && let Some(reader) = readers.first()
+            {
+                let a = p.region(1084, 246 + y - 23, 344, 46, 3);
+                let text = a.lines(reader).unwrap_or_default().join(" ");
+                if text.contains("Мосина Снайперская") {
+                    d.weapon = Some("Мосина Снайперская".into());
+                }
             }
             // A small decimal point is often dropped by Windows OCR.
             if let Some(distance) = &mut d.distance
@@ -491,6 +655,24 @@ impl Session {
                     .map(row)
                     .map(|s| s.replace(['—', '–'], "_"))
                     .collect::<Vec<_>>();
+                if matches!(kind, "UNTAR" | "SCAV")
+                    && let Some(reader) = if kind == "UNTAR" {
+                        readers.last()
+                    } else {
+                        readers.first()
+                    }
+                {
+                    let mut crop = p.region(513, 246 + y - 18, 275, 36, 3);
+                    for v in &mut crop.gray {
+                        *v = v.saturating_sub(110).saturating_mul(2);
+                    }
+                    let mut ws = crop.words(reader).unwrap_or_default();
+                    ws.sort_by_key(|w| w.1);
+                    let name = ws.into_iter().map(|w| w.2).collect::<Vec<_>>().join(" ");
+                    if name.contains(' ') && name.chars().all(|c| c.is_alphabetic() || c == ' ') {
+                        options.insert(0, name);
+                    }
+                }
                 if pmc {
                     options.reverse();
                     let strip = p.region(513, 246 + y - 14, 275, 28, 1);
@@ -584,6 +766,8 @@ impl Session {
             w: 1340,
             h: (gray.len() / 1340) as i32,
             gray,
+            source: (0, 0),
+            offsets: Default::default(),
             badge: false,
         })
     }
@@ -597,7 +781,7 @@ impl Session {
             s.victims = self.rows.values().cloned().collect();
             if s.kills.is_none()
                 && self.rows.keys().copied().eq(1..=self.rows.len() as u32)
-                && ((!self.scroll && self.rows.len() <= 10)
+                && ((!self.scroll && self.rows.len() <= 99)
                     || self.bottom == Some(self.rows.len() as u32))
             {
                 s.kills = Some(self.rows.len() as u32);
@@ -636,13 +820,16 @@ impl Session {
                 }
             }
         }
+        self.calibration.select(p.source);
+        p.offsets.set([0; 3]);
         let mut best = Stats::default();
         let mut kind = "";
         let mut menu = false;
         for reader in readers {
-            let Ok(mut lines) = p.lines(reader) else {
+            let Ok(markers) = p.words(reader) else {
                 continue;
             };
+            let mut lines = p.group_lines(markers.clone());
             let title = lines.join(" ").to_lowercase().replace('ё', "е");
             let has = |words: &[&str]| words.iter().any(|w| title.contains(w));
             let ended = has(&[
@@ -659,7 +846,7 @@ impl Session {
                 "damage dealt to body",
                 "урон нанесенный по телу",
                 "ammo used",
-                "боеприпасов израсходовано",
+                "боеприпасов израсходован",
                 "израсходовано патронов",
                 "попаданий",
                 "hit count",
@@ -677,7 +864,45 @@ impl Session {
             ]) && (ended || has(&["боевой опыт", "combat experience", "combat exp"]))
             {
                 self.seen = true;
-                p.read_experience(readers, &mut self.confirmed.result);
+                let mut frame = Stats::default();
+                frame.xp = self.confirmed.result.xp;
+                let geometry = self.calibration.resolve(2, &markers);
+                p.read_experience(readers, &mut frame, geometry.unwrap_or_default());
+                if frame.xp_parts.len() >= 2 {
+                    self.calibration.remember(2, geometry);
+                }
+                let out = &mut self.confirmed.result;
+                out.xp = out.xp.or(frame.xp);
+                if frame.progress.is_some()
+                    && out.xp == frame.xp
+                    && out.progress.as_ref().is_none_or(|old| {
+                        frame.progress.as_ref().is_some_and(|new| {
+                            old.level == new.level
+                                && old.total == new.total
+                                && old.remaining == new.remaining
+                        })
+                    })
+                {
+                    out.progress = frame.progress.take();
+                }
+                out.kills = out.kills.or(frame.kills);
+                out.headshots = out.headshots.or(frame.headshots);
+                let quality = |s: &Stats| {
+                    let parts = &s.xp_parts;
+                    let sum = ["eliminations", "headshots", "streak", "heavy_damage"]
+                        .iter()
+                        .filter_map(|k| parts.get(*k))
+                        .sum::<u32>();
+                    (parts.get("combat") == Some(&sum), parts.len())
+                };
+                let better = quality(&frame) > quality(out);
+                for (key, n) in frame.xp_parts {
+                    if better {
+                        out.xp_parts.insert(key, n);
+                    } else {
+                        out.xp_parts.entry(key).or_insert(n);
+                    }
+                }
                 if self.xp_kills.is_none() || self.confirmed.result.headshots.is_none() {
                     let [kills, headshots] = experience_total(p, readers);
                     self.xp_kills = kills.or(self.xp_kills);
@@ -720,7 +945,13 @@ impl Session {
                 "location",
                 "локация",
             ]) {
+                let geometry = self.calibration.resolve(0, &markers);
+                p.offsets.set(geometry.unwrap_or_default());
                 self.table(p, readers);
+                p.offsets.set([0; 3]);
+                if self.rows.values().any(|k| k != "UNKNOWN") {
+                    self.calibration.remember(0, geometry);
+                }
                 // Keep the original bilingual text fallback on non-standard layouts.
                 if self.rows.is_empty() {
                     best = Stats::parse(&lines);
@@ -734,7 +965,14 @@ impl Session {
                 let mut parsed = Stats::parse(&lines);
                 // Repeated Windows OCR can misread a slashed zero as 2 on every frame.
                 parsed.damage = None;
-                p.read_stats(reader, &mut self.confirmed.result);
+                let geometry = self.calibration.resolve(1, &markers);
+                p.offsets.set(geometry.unwrap_or_default());
+                p.read_stats(&mut self.confirmed.result, markers, readers);
+                p.offsets.set([0; 3]);
+                if self.confirmed.result.damage.is_some() || self.confirmed.result.meters.is_some()
+                {
+                    self.calibration.remember(1, geometry);
+                }
                 if self.confirmed.result.meters.is_none() && title.contains("км пройдено")
                 {
                     let values = p.region(1120, 160, 135, 745, 2);
@@ -800,6 +1038,8 @@ fn load_frame(dir: &Path, file: &str) -> Page {
         w: info.width as i32,
         h: info.height as i32,
         gray,
+        source: (0, 0),
+        offsets: Default::default(),
         badge: file.starts_with("outcome"),
     }
 }
@@ -1021,12 +1261,18 @@ impl Page {
         }
         (end >= 94 && !out.ends_with('.')).then_some(out)
     }
-    fn read_stats(&self, reader: &OcrEngine, s: &mut Stats) {
+    fn read_stats(&self, s: &mut Stats, mut words: Vec<(i32, i32, String)>, readers: &[OcrEngine]) {
         let mut rows: Vec<(i32, Vec<(i32, String)>)> = vec![];
-        let mut words = self.words(reader).unwrap_or_default();
+        let singles: Vec<_> = words
+            .iter()
+            .filter(|(_, x, w)| {
+                *x > 1210 && *x < 1245 && w.len() == 1 && w.as_bytes()[0].is_ascii_digit()
+            })
+            .map(|(y, _, w)| (*y, w.clone()))
+            .collect();
         words.sort();
         for (y, x, word) in words {
-            let y = y * 907 / self.h;
+            let y = y * 907 / self.scale_height();
             if x * 1512 / self.w >= 1100 || y < 165 {
                 continue;
             }
@@ -1071,7 +1317,22 @@ impl Page {
                 if decimal {
                     return None;
                 }
+                if label.contains("боеприпасов израсходован")
+                    && let Some((_, one)) = singles.iter().find(|(j, _)| (j - y).abs() < 9)
+                {
+                    return Some(one.clone());
+                }
                 self.number_range(1140, y - 15, 105, 30, 11, 16)
+                    .or_else(|| {
+                        if label.contains("боеприпас")
+                            || label.contains("ammo used")
+                            || label.contains("патронов")
+                        {
+                            self.numeric_retry(readers, 1140, y - 15, 105, 30)
+                        } else {
+                            None
+                        }
+                    })
                     .map(|v| v.to_string())
             }) else {
                 continue;
@@ -1098,7 +1359,15 @@ impl Page {
                 continue;
             }
             let has = |words: &[&str]| words.iter().any(|w| label.contains(w));
-            let slot = if has(&[
+            if let Some((key, _, _)) = crate::combat::EXTRA_STATS.iter().find(|(_, ru, en)| {
+                has(&[&ru.to_lowercase().replace('ё', "е"), &en.to_lowercase()])
+            }) {
+                s.extra_stats.entry((*key).into()).or_insert(n);
+                continue;
+            }
+            let slot = if has(&["убийств в голову", "headshot kills"]) && n <= 99 {
+                &mut s.headshots
+            } else if has(&[
                 "урон нанесенный по телу",
                 "урон по телу",
                 "damage dealt to body",
@@ -1142,7 +1411,7 @@ impl Page {
             {
                 &mut s.gear
             } else if has(&[
-                "боеприпасов израсходовано",
+                "боеприпасов израсходован",
                 "израсходовано патронов",
                 "ammo used",
                 "shots fired",
@@ -1259,6 +1528,8 @@ fn raw(root: &Path, ms: u32) -> Page {
         gray,
         w: 1512,
         h: 907,
+        source: (0, 0),
+        offsets: Default::default(),
         badge: ms == 5963,
     }
 }
@@ -1456,7 +1727,7 @@ fn rapid_menu_replay() {
     let out = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
     assert!(out.ends_with("raid-capture-qa"));
     let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
-    let end = Utc::now();
+    let end = Utc::now() - chrono::Duration::days(1);
     let mut collector = Collector::start(end, Instant::now());
     for name in ["outcome", "kills", "stats", "end"] {
         let page = load_frame(&root, &format!("{name}-1798564550900.png"));
@@ -1503,4 +1774,178 @@ fn rapid_menu_replay() {
         let file = e.file_name().to_string_lossy().into_owned();
         file.starts_with("unknown-") && file.ends_with(&format!("-{}.png", end.timestamp_millis()))
     }));
+}
+
+#[test]
+#[ignore = "local post-raid pages"]
+fn replay_lighthouse_reserve_factory() {
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+    }
+    let readers = engines();
+    let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
+    for id in ["1798569812852", "1798570493600", "1798567286822"] {
+        let mut session = Session::default();
+        for name in ["outcome", "kills", "stats", "end", "end-repeat"] {
+            let file = format!("{name}-{id}.png");
+            if !root.join(&file).exists() {
+                continue;
+            }
+            let p = load_frame(&root, &file);
+            session.observe(&p, &readers);
+        }
+        let s = session.finish();
+        match id {
+            "1798569812852" => {
+                assert_eq!(s.details.len(), 9);
+                assert_eq!(s.details[0].elapsed, Some(415));
+                assert_eq!(s.details[3].distance.as_deref(), Some("52.6"));
+                assert_eq!(s.details[4].distance.as_deref(), Some("45.4"));
+                for k in &s.details[3..6] {
+                    assert_eq!(k.weapon.as_deref(), Some("Мосина Снайперская"));
+                }
+                assert_eq!(
+                    (s.xp_parts["headshots"], s.headshots, s.damage),
+                    (1446, Some(7), Some(1060))
+                );
+                assert_eq!(s.progress.unwrap().total, 1125662);
+            }
+            "1798570493600" => {
+                assert_eq!(s.victims, ["SCAV", "GUARD"]);
+                let p = s.progress.unwrap();
+                assert_eq!((p.level, p.total, p.remaining), (28, 1248083, 95660));
+            }
+            _ => assert_eq!(s.xp_parts["looting"], 1015),
+        }
+    }
+}
+
+#[test]
+#[ignore = "uses the local Factory and Reserve pages with a simulated tall window"]
+fn replay_tall() {
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+    }
+    let readers = engines();
+    let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
+    let mut session = Session::default();
+    let p = load_frame(&root, "end-repeat-1798567286822.png");
+    // Make space for a longer table between the top bar and the footer.
+    let mut tall = p.region(0, 0, 1512, 1080, 1);
+    tall.gray[907 * 1512..].fill(255);
+    tall.gray
+        .splice(600 * 1512..600 * 1512, std::iter::repeat_n(255, 360 * 1512));
+    tall.h = 1440;
+    tall.source = (1440, 1440);
+    session.observe(&tall, &readers);
+    let s = session.finish();
+    assert_eq!(s.xp_parts["looting"], 1015);
+    assert_eq!(s.xp, Some(12677));
+}
+
+#[cfg(test)]
+fn simulate_frame(p: &Page, width: i32, height: i32) -> Page {
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(
+            dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert!(!bits.is_null());
+        let old = SelectObject(dc, bmp);
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
+        let scale = 1080. / height as f64;
+        for y in 0..height {
+            let sy = ((y as f64 + 0.5) * scale - 0.5).max(0.);
+            let iy = sy as i32;
+            for x in 0..width {
+                let sx = ((x - width / 2) as f64 + 0.5) * scale + 755.5;
+                let ix = sx as i32;
+                let v = if sx >= 0. && ix + 1 < p.w && iy + 1 < p.h {
+                    let lerp = |j| {
+                        p.at(ix, j) as f64 * (1. - sx.fract()) + p.at(ix + 1, j) as f64 * sx.fract()
+                    };
+                    (lerp(iy) * (1. - sy.fract()) + lerp(iy + 1) * sy.fract()).round() as u32
+                } else {
+                    255
+                };
+                pixels[(y * width + x) as usize] = (255 - v) * 0x010101;
+            }
+        }
+        let result = Page::copy(
+            dc,
+            RECT {
+                right: width,
+                bottom: height,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        result
+    }
+}
+#[test]
+#[ignore = "local Reserve fixture using memory DC"]
+fn replay_sizes() {
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+    }
+    let readers = engines();
+    let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
+    let mut failures = vec![];
+    for (width, height) in [
+        (1920, 1080),
+        (1440, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (3440, 1440),
+        (1280, 720),
+    ] {
+        let mut session = Session::default();
+        for name in ["kills", "stats", "end"] {
+            let p = simulate_frame(
+                &load_frame(&root, &format!("{name}-1798570493600.png")),
+                width,
+                height,
+            );
+            session.observe(&p, &readers);
+        }
+        let s = session.finish();
+        if s.victims != ["SCAV", "GUARD"]
+            || s.kills != Some(2)
+            || s.shots != Some(7)
+            || s.hits != Some(2)
+            || s.damage != Some(70)
+            || s.xp != Some(387)
+            || s.progress.as_ref().map(|p| (p.level, p.total, p.remaining))
+                != Some((28, 1248083, 95660))
+        {
+            failures.push((width, height));
+        }
+        println!(
+            "SIZE {width} {height} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            s.victims, s.kills, s.shots, s.hits, s.damage, s.xp, s.progress
+        );
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }

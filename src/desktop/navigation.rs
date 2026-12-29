@@ -105,7 +105,10 @@ impl Journal {
         self.settings_open = v.settings;
         self.show_stats = v.stats;
         self.kill_page = v.page;
-        self.slide = None;
+        self.xp_animation = None;
+        unsafe {
+            KillTimer(window, 4);
+        }
         self.filter(window);
         let (w, h) = size(window);
         self.kill_page = self
@@ -134,10 +137,8 @@ impl Journal {
             } else if self.entries.is_empty() {
                 self.period
             } else {
-                if let Some(i) = leaving.filter(|i| *i < self.entries.len()) {
-                    SendMessageW(self.history, LVM_ENSUREVISIBLE, i, 0);
-                }
-                self.history
+                self.restore_history(window, leaving);
+                return;
             };
             focus_control(target);
             InvalidateRect(window, ptr::null(), 0);

@@ -28,6 +28,8 @@ pub struct Stats {
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub xp_parts: std::collections::BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra_stats: std::collections::BTreeMap<String, u32>,
     pub headshots: Option<u32>,
     pub health_centi: Option<u32>,
     pub fractures: Option<u32>,
@@ -45,6 +47,27 @@ pub struct Progress {
     pub before_bp: u32,
     pub after_bp: u32,
 }
+pub const EXTRA_STATS: &[(&str, &str, &str)] = &[
+    (
+        "throwables",
+        "Метательного оружия найдено",
+        "Throwables found",
+    ),
+    ("lost_parts", "Частей тела потеряно", "Body parts lost"),
+    ("exhaustion", "Истощений", "Exhaustion"),
+    ("drinks", "Выпито напитков", "Drinks consumed"),
+    ("food", "Принято пищи", "Food eaten"),
+    ("meds", "Медикаментов использовано", "Meds used"),
+    ("provisions", "Провианта найдено", "Provisions found"),
+    ("barter", "Товаров на обмен найдено", "Barter items found"),
+    ("scavs", "Убито Диких", "Scavs killed"),
+    ("streak", "Лучшая серия убийств", "Best kill streak"),
+    (
+        "rifles",
+        "Убийств из штурмовых винтовок",
+        "Assault rifle kills",
+    ),
+];
 pub const XP_FIELDS: &[(&str, &str, &str)] = &[
     ("combat", "Боевой опыт", "Combat XP"),
     ("eliminations", "Уничтожение противников", "Eliminations"),
@@ -57,7 +80,7 @@ pub const XP_FIELDS: &[(&str, &str, &str)] = &[
     ("treatment", "Лечение", "Healing"),
     ("food", "Употребление еды", "Eating"),
     ("drink", "Употребление воды", "Drinking"),
-    ("looting", "Опыт за добычу", "Looting"),
+    ("looting", "Опыт за нахождение предметов", "Looting"),
     ("search", "Обыск", "Searching"),
     ("items", "Подбор предметов", "Items collected"),
     ("base", "Базовый опыт", "Base XP"),
@@ -324,7 +347,7 @@ impl Stats {
                 ("BOSS", text("Боссы", "Bosses")),
                 ("SNIPER", text("Снайперы", "Snipers")),
                 ("RAIDER", text("Рейдеры", "Raiders")),
-                ("GUARD", text("Охрана", "Guards")),
+                ("GUARD", text("Свита", "Guards")),
                 ("ROGUE", text("Отступники", "Rogues")),
                 ("CULTIST", text("Сектанты", "Cultists")),
             ] {
@@ -416,6 +439,7 @@ fn bilingual_factions() {
         ("Рейдер", "Raider", "RAIDER"),
         ("Чёрная дивизия", "Black Division", "BLACK_DIVISION"),
         ("Охрана", "Boss Guard", "GUARD"),
+        ("Свита", "Follower", "GUARD"),
         ("Снайпер", "Sniper", "SNIPER"),
         ("Отступник", "Rogue", "ROGUE"),
         ("Заражённый", "Infected", "INFECTED"),

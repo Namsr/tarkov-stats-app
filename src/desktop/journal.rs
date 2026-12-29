@@ -287,7 +287,16 @@ fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
                 crate::combat::body_label(c.fatal_hit.as_deref()).into(),
             ));
         }
-        for &(key, ru, en) in crate::combat::XP_FIELDS {
+        for &(key, ru, en) in crate::combat::EXTRA_STATS {
+            if let Some(n) = c.extra_stats.get(key) {
+                rows.push((text(ru, en).into(), grouped(*n)));
+            }
+        }
+        for &(key, ru, en) in crate::combat::XP_FIELDS.iter().chain(&[(
+            "discovery",
+            "Бонус за исследование локации",
+            "Location discovery bonus",
+        )]) {
             if let Some(v) = c.xp_parts.get(key) {
                 let sub = matches!(
                     key,
@@ -663,9 +672,9 @@ impl Journal {
     }
     pub(super) fn tick(&mut self, window: HWND) {
         unsafe {
-            if let Some((t, _)) = self.slide {
-                if t.elapsed().as_millis() >= 180 {
-                    self.slide = None;
+            if let Some(t) = self.xp_animation {
+                if t.elapsed().as_millis() >= 420 {
+                    self.xp_animation = None;
                     KillTimer(window, 4);
                 }
                 InvalidateRect(window, ptr::null(), 0);
@@ -1225,11 +1234,8 @@ impl Journal {
 
     pub(super) fn paint_details(&self, dc: &Canvas, w: i32, h: i32, i: usize) {
         let r = &self.raids[self.entries[i]];
-        let dx = self.slide.map_or(0, |(t, dir)| {
-            ((1. - t.elapsed().as_secs_f32() / 0.18).max(0.).powi(3) * 90.) as i32 * dir
-        });
         let edge = ((w - 880) / 2).max(16);
-        let x = edge + dx;
+        let x = edge;
         let a = w - 2 * edge;
         let draw = |v: &str, l, y, f, c, width| draw_text(dc, v, x + l, y, f, c, width);
         draw(
@@ -1309,6 +1315,10 @@ impl Journal {
         fill(dc, &rect(x + from, y, x + to, y + 12), BORDER);
         if let Some(p) = progress {
             let start = at(p.before_bp).min(end);
+            let end = self.xp_animation.map_or(end, |t| {
+                let elapsed = (t.elapsed().as_secs_f32() / 0.42).min(1.);
+                start + ((end - start) as f32 * (1. - (1. - elapsed).powi(3))).round() as i32
+            });
             if start > from {
                 fill(dc, &rect(x + from, y, x + start, y + 12), 0xa4aaa7);
             }
@@ -1522,6 +1532,8 @@ impl Journal {
                     let faction = match f.as_str() {
                         "SCAV" => text("Дикий", "Scav"),
                         "PMC" => text("ЧВК", "PMC"),
+                        "GUARD" => text("Свита", "Guard"),
+                        "BOSS" => text("Босс", "Boss"),
                         "UNKNOWN" => "—",
                         v => v,
                     };
