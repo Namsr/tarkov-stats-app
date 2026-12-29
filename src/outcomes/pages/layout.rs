@@ -261,6 +261,33 @@ pub(super) struct Session {
     strips: std::collections::BTreeMap<u32, Vec<u8>>,
     heading: Vec<u8>,
 }
+// Keep the original reading unless both independent resamplings agree.
+// Substituting look-alike characters globally would corrupt legitimate names.
+fn pmc_consensus(primary: &str, second: &str, third: &str) -> String {
+    if second == third
+        && second.len() == primary.len()
+        && second
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        && primary.bytes().zip(second.bytes()).all(|(a, b)| {
+            a == b
+                || [b"1Il".as_slice(), b"8Be", b"O0", b"S5", b"Z2"]
+                    .iter()
+                    .any(|set| set.contains(&a) && set.contains(&b))
+        })
+    {
+        second.to_string()
+    } else {
+        primary.to_string()
+    }
+}
+
+#[test]
+fn ambiguous_pmc_names_need_agreement() {
+    assert_eq!(pmc_consensus("A1e92", "Al892", "Al892"), "Al892");
+    assert_eq!(pmc_consensus("A1e92", "Al892", "A1e92"), "A1e92");
+    assert_eq!(pmc_consensus("A1e92", "Al894", "Al894"), "A1e92");
+}
 impl Session {
     fn table(&mut self, p: &Page, readers: &[OcrEngine]) {
         let nums = p.region(85, 246, 64, 600, 1);
@@ -466,6 +493,31 @@ impl Session {
                         && v.chars().all(|c| c.is_alphanumeric() || " _-.".contains(c))
                         && (!pmc || v.is_ascii())
                 });
+                if pmc
+                    && let Some(primary) = d.name.as_deref()
+                    && primary.bytes().any(|b| b"1Il8BeO0S5Z2".contains(&b))
+                    && let Some(reader) = readers.last()
+                {
+                    let retry = |scale, offset| {
+                        let mut crop = p.region(513, 246 + y - 17, 275, 34, scale);
+                        if offset > 0 {
+                            for pixel in &mut crop.gray {
+                                *pixel = pixel.saturating_sub(offset).saturating_mul(2);
+                            }
+                        }
+                        let mut words = crop.words(reader).unwrap_or_default();
+                        words.sort_by_key(|w| w.1);
+                        words
+                            .into_iter()
+                            .map(|w| w.2)
+                            .collect::<String>()
+                            .replace(['—', '–'], "_")
+                    };
+                    let second = retry(3, 0);
+                    if second.len() == primary.len() && second != primary {
+                        d.name = Some(pmc_consensus(primary, &second, &retry(4, 110)));
+                    }
+                }
             }
             if keep && !self.strips.contains_key(&id) {
                 self.strips
