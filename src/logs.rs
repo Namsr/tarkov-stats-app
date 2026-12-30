@@ -392,6 +392,20 @@ pub fn scan(root: &Path) -> io::Result<Vec<Raid>> {
 
 pub fn scan_files(
     root: &Path,
+    processed: impl FnMut(&fs::DirEntry, &fs::Metadata),
+) -> io::Result<Vec<Raid>> {
+    scan_since(root, crate::IMPORT_START.get().copied(), processed)
+}
+pub(crate) fn old_file(path: &Path, since: Option<DateTime<Utc>>) -> bool {
+    since.is_some_and(|start| {
+        path.metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| DateTime::<Utc>::from(t) < start)
+    })
+}
+fn scan_since(
+    root: &Path,
+    since: Option<DateTime<Utc>>,
     mut processed: impl FnMut(&fs::DirEntry, &fs::Metadata),
 ) -> io::Result<Vec<Raid>> {
     let mut records = Vec::new();
@@ -413,7 +427,7 @@ pub fn scan_files(
             let name = file.file_name();
             let name = name.to_string_lossy();
             let family = name.rsplit(' ').next().unwrap_or(&name);
-            if !family.ends_with(".log") {
+            if !family.ends_with(".log") || old_file(&file.path(), since) {
                 continue;
             }
             if family.starts_with("application_") {
@@ -466,7 +480,13 @@ pub fn scan_files(
         application_with_queue(&apps, &local, &queue, &mut records);
         network_estimates(&network, &mut records[first..]);
     }
-    Ok(assemble(records))
+    // A session started before installation may still contain later raids.
+    // Assemble first to avoid turning the reconnect of an older raid into a new one.
+    let mut raids = assemble(records);
+    if let Some(start) = since {
+        raids.retain(|r| r.started_at >= start);
+    }
+    Ok(raids)
 }
 
 fn assemble(mut records: Vec<Record>) -> Vec<Raid> {
@@ -711,4 +731,38 @@ fn party_sample() {
                 .count()
         );
     }
+}
+
+#[test]
+fn fresh_scan_skips_old_files_and_filters_an_active_session() {
+    let path = std::env::temp_dir().join(format!(
+        "tarkov-since-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_micros()
+    ));
+    let folder = path.join("log_test");
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("application_000.log");
+    let session = |id: &str, hour: u32| {
+        format!(
+            "2025-01-03 {hour}:00:00.000|1|Info|application|MatchingCompleted:1\n2025-01-03 {hour}:00:01.000|1|Info|application|TRACE-NetworkGameCreate profileStatus : Location: TarkovStreets, shortId: '{id}'\n2025-01-03 {hour}:01:00.000|1|Info|application|GameStarted:1\n"
+        )
+    };
+    fs::write(&file, session("DEMO01", 10) + &session("DEMO02", 12)).unwrap();
+    let start = timestamp("2025-01-03 11:00:00.000|").unwrap();
+    let all = scan_since(&path, None, |_, _| {}).unwrap();
+    let recent = scan_since(&path, Some(start), |_, _| {}).unwrap();
+    let skipped = scan_since(
+        &path,
+        Some(Utc::now() + chrono::Duration::days(1)),
+        |_, _| panic!("old log marked for cleanup"),
+    )
+    .unwrap();
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(folder).unwrap();
+    fs::remove_dir(path).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(recent.len(), 1);
+    assert!(recent[0].started_at >= start);
+    assert!(skipped.is_empty());
 }

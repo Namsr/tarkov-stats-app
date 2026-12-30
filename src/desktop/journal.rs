@@ -1,4 +1,5 @@
 use super::*;
+pub(super) const KILL_TIMER: usize = 6;
 pub(super) const FILTER_TIMER: usize = 5;
 #[derive(Default)]
 pub(super) struct FilterMotion {
@@ -56,6 +57,9 @@ pub(super) unsafe extern "system" fn day_events(
     };
     const LEAVE: u32 = 0x02a3;
     unsafe {
+        if handle_day_pointer(hwnd, msg, lp, index) {
+            return 0;
+        }
         let result = DefSubclassProc(hwnd, msg, wp, lp);
         match msg {
             WM_MOUSEMOVE => {
@@ -417,6 +421,49 @@ impl Journal {
             len.saturating_sub(kill_rows(w, h, len))
         }
     }
+    pub(super) fn stop_kills(&mut self, window: HWND) {
+        self.kill_wheel = 0;
+        if self.kill_motion.take().is_some() {
+            unsafe {
+                KillTimer(window, KILL_TIMER);
+            }
+        }
+    }
+    pub(super) fn tick_kills(&mut self, window: HWND) {
+        if let Some(m) = self.kill_motion {
+            if m.finished() || self.detail.is_none() || self.settings_open || self.show_stats {
+                self.kill_motion = None;
+                unsafe {
+                    KillTimer(window, KILL_TIMER);
+                }
+            }
+            unsafe {
+                InvalidateRect(window, ptr::null(), 0);
+            }
+        }
+    }
+    fn move_kills(&mut self, window: HWND, next: usize) {
+        if next == self.detail_offset {
+            return;
+        }
+        if !self.show_stats
+            && motion_allowed()
+            && (self.kill_motion.is_some()
+                || unsafe { SetTimer(window, KILL_TIMER, 10, None) } != 0)
+        {
+            self.kill_motion = Some(scroll::Motion::toward(
+                self.kill_motion,
+                self.detail_offset as i32,
+                next as i32,
+            ));
+        } else {
+            self.stop_kills(window);
+        }
+        self.detail_offset = next;
+        unsafe {
+            InvalidateRect(window, ptr::null(), 0);
+        }
+    }
     pub(super) fn scroll_kills(&mut self, window: HWND, w: i32, h: i32, delta: i32) {
         let max = self.last_offset(w, h);
         if max == 0 {
@@ -430,18 +477,14 @@ impl Journal {
             .detail_offset
             .saturating_add_signed(-steps as isize)
             .min(max);
-        if next != self.detail_offset {
-            self.detail_offset = next;
-            unsafe {
-                InvalidateRect(window, ptr::null(), 0);
-            }
-        }
+        self.move_kills(window, next);
     }
     pub(super) fn cutoff(&self, period: isize) -> NaiveDate {
         match period {
             1 => self.today - Days::new(89),
             2 => self.season_start,
             3 => self.today - Days::new(6),
+            4 => self.today,
             _ => self.today - Days::new(29),
         }
     }
@@ -449,30 +492,6 @@ impl Journal {
         self.mode == ARENA
             || self.role == 0
             || r.role.as_deref() == Some(["", "pmc", "scav"][self.role])
-    }
-    pub(super) fn mode_for_day(&self, day: NaiveDate) -> usize {
-        if self.base_mode != 0 {
-            return self.base_mode;
-        }
-        let mut mode = 0;
-        for r in &self.raids {
-            if r.arena.is_some()
-                || !self.role_matches(r)
-                || self.chosen.as_ref().is_some_and(|m| *m != r.map)
-                || !DateTime::parse_from_rfc3339(&r.started_at)
-                    .is_ok_and(|t| t.with_timezone(&Local).date_naive() == day)
-            {
-                continue;
-            }
-            let Some(i) = MODES.iter().position(|m| Some(*m) == r.mode.as_deref()) else {
-                return 0;
-            };
-            if mode != 0 && i != mode {
-                return 0;
-            }
-            mode = i;
-        }
-        mode
     }
     pub(super) fn account_layout(&self, w: i32, caption: &str) {
         let width = if account_button_presentation(caption).1 {
@@ -585,7 +604,11 @@ impl Journal {
             let paged = !self.settings_open && self.last_offset(w, h) > 0;
             for (i, &hwnd) in self.extra.iter().enumerate() {
                 let visible = match i {
-                    0..=2 => overview && self.mode != ARENA,
+                    0..=2 => {
+                        overview
+                            && self.mode != ARENA
+                            && !(self.range.editing && w - Self::content_left(w) < 625)
+                    }
                     3 | 4 | 6 => overview,
                     5 => self.settings_open,
                     7 => false,
@@ -610,7 +633,7 @@ impl Journal {
             for (i, &m) in self.modes.iter().enumerate() {
                 set_caption(m, mode_name(i));
             }
-            let cutoff = self.cutoff(SendMessageW(self.period, CB_GETCURSEL, 0, 0));
+            let cutoff = self.calendar_floor();
             for (i, on) in [
                 (3, self.month > cutoff),
                 (
@@ -637,9 +660,6 @@ impl Journal {
                     if !self.demo {
                         crate::windows::save_journal_filters(self.role, self.base_mode);
                     }
-                    if let Some(d) = self.selected_day {
-                        self.mode = self.mode_for_day(d);
-                    }
                 }
                 EARLIER | LATER => {
                     self.month = if id == EARLIER {
@@ -647,8 +667,6 @@ impl Journal {
                     } else {
                         self.month + chrono::Months::new(1)
                     };
-                    self.selected_day = None;
-                    self.mode = self.base_mode;
                 }
                 ABOUT => {
                     show_message(
@@ -714,9 +732,6 @@ impl Journal {
                             return;
                         }
                         self.chosen = self.ranked_maps.get((v - 2) as usize).map(|v| v.0.clone());
-                        if let Some(d) = self.selected_day {
-                            self.mode = self.mode_for_day(d);
-                        }
                     }
                 }
                 KPREV | KNEXT => {
@@ -728,12 +743,12 @@ impl Journal {
                         per_page(w, h - 12)
                     };
                     self.kill_wheel = 0;
-                    self.detail_offset = if id == KPREV {
+                    let next = if id == KPREV {
                         self.detail_offset.saturating_sub(step)
                     } else {
                         (self.detail_offset + step).min(pages.saturating_sub(1))
                     };
-                    InvalidateRect(window, ptr::null(), 0);
+                    self.move_kills(window, next);
                     return;
                 }
                 _ => return,
@@ -806,6 +821,9 @@ impl Journal {
             return;
         };
         if (prev, day) == now {
+            if !self.range.animate {
+                self.filters.day_changed = false;
+            }
             return;
         }
         let f = &mut self.filters;
@@ -828,7 +846,7 @@ impl Journal {
         }
         f.started = Some(std::time::Instant::now());
         f.progress = 0.;
-        f.day_changed = day != self.selected_day;
+        f.day_changed = self.range.animate && day != self.selected_day;
         f.old_day = day;
     }
     pub(super) fn tick_filters(&mut self, window: HWND) {
@@ -945,17 +963,41 @@ impl Journal {
     pub(super) fn draw_date(&self, dc: &Canvas, r: RECT, day: NaiveDate, focus: bool) {
         fill(dc, &r, PANEL);
         let stat = self.calendar_counts.get(&day).copied().unwrap_or_default();
-        let bg = if stat.raids == 0 { PANEL } else { stat.color() };
-        let active = self.selected_day == Some(day);
-        let progress = if self.filters.day_changed && active {
+        let span = self
+            .range
+            .drag
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .or_else(|| self.custom_span());
+        let active = span.is_some_and(|(a, b)| day == a || day == b);
+        let inside = span.is_some_and(|(a, b)| a < day && day < b);
+        let bg = if stat.raids > 0 {
+            let c = stat.color();
+            if c == MISSING { 0x9a8bef } else { c }
+        } else if active || inside {
+            0xb4dec0
+        } else {
+            PANEL
+        };
+        let animated = self.filters.day_changed && self.range.drag.is_none();
+        let progress = if animated && active {
             self.filters.progress
-        } else if self.filters.day_changed && self.filters.old_day == Some(day) {
+        } else if animated && self.filters.old_day == Some(day) {
             1. - self.filters.progress
         } else {
             f32::from(active)
         };
         let margin = ((r.right - r.bottom).max(0) as f32 * progress / 2.).round() as i32;
-        let cell = rect(margin, 0, r.right - margin, r.bottom);
+        let cell = rect(
+            margin,
+            0,
+            if progress == 1. {
+                margin + r.bottom.min(r.right)
+            } else {
+                r.right - margin
+            },
+            r.bottom,
+        );
         rounded(
             dc,
             cell,
@@ -963,25 +1005,18 @@ impl Journal {
             bg,
             7 + ((r.bottom - 7) as f32 * progress).round() as i32,
         );
-        if focus && !active {
+        if inside || focus {
             fill(
                 dc,
-                &rect(r.right / 2 - 6, r.bottom - 3, r.right / 2 + 6, r.bottom - 1),
-                BACKGROUND,
+                &rect(cell.left + 4, r.bottom - 3, cell.right - 4, r.bottom - 1),
+                if bg == PANEL { MINT } else { BACKGROUND },
             );
         }
-        dc.text(
+        dc.day_number(
             &day.day().to_string(),
-            r,
+            cell,
             self.small,
-            if stat.raids == 0 {
-                0x838383
-            } else if bg & 255 < 180 && (bg >> 8) & 255 < 115 {
-                TEXT
-            } else {
-                BACKGROUND
-            },
-            true,
+            if bg == PANEL { 0x939393 } else { BACKGROUND },
         );
     }
     pub(super) fn draw_extra(
@@ -1205,10 +1240,11 @@ impl Journal {
         }
         let area = right - split;
         let compact = area < 350;
-        let heading = self
-            .selected_day
-            .map(|d| d.format("%d.%m.%Y").to_string())
-            .unwrap_or_else(|| text("За период", "Period totals").into());
+        let heading = match self.custom_span() {
+            Some((a, b)) if a != b => format!("{}–{}", a.format("%d.%m"), b.format("%d.%m")),
+            Some((a, _)) => a.format("%d.%m.%Y").to_string(),
+            _ => text("За период", "Period totals").into(),
+        };
         draw(&heading, split + 12, 153, self.heading, TEXT, area - 101);
         let approx = if s.approx { "≈ " } else { "" };
         let kills = if s.known_kills == 0 {
@@ -1231,11 +1267,10 @@ impl Journal {
         } else {
             format!("{approx}{}", precise(s.seconds))
         };
-        let avg = if s.timed == 0 {
-            "—".into()
-        } else {
-            format!("{approx}{}", precise(s.seconds / s.timed as i64))
-        };
+        let avg = self.median_seconds.map_or_else(
+            || "—".into(),
+            |seconds| format!("{approx}{}", precise(seconds)),
+        );
         let arena = self.mode == ARENA;
         let metrics = [
             (self.games(), s.raids.to_string()),
@@ -1263,9 +1298,9 @@ impl Journal {
             let step = (area - 16) / cols;
             let x = split + 12 + (i as i32 % cols) * step;
             let y = if compact {
-                184 + i as i32 / cols * 54
+                181 + i as i32 / cols * 46
             } else {
-                192 + i as i32 / cols * 77
+                186 + i as i32 / cols * 62
             };
             draw(k, x, y, self.small, MUTED, step);
             draw(
@@ -1290,6 +1325,63 @@ impl Journal {
                 },
                 step,
             );
+        }
+        if !arena {
+            let x = split + 12;
+            let col = (area - 16) / 2;
+            let y = if compact { 326 } else { 310 };
+            for (i, (caption, count)) in [
+                (text("K/D ЧВК", "PMC K/D"), s.kd_pmc),
+                (text("K/D не ЧВК", "Other K/D"), s.kd_other),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let v = if s.kd_deaths == 0 || s.kd_pmc + s.kd_other == 0 && s.kd_kills != 0 {
+                    "—".to_string()
+                } else {
+                    format!("{:.2}", count as f64 / s.kd_deaths as f64)
+                };
+                let left = x + i as i32 * col;
+                if col < 149 {
+                    draw(caption, left, 314, self.small, MUTED, col);
+                    draw(
+                        &v,
+                        left,
+                        332,
+                        self.heading,
+                        if i == 0 { MINT } else { ORANGE },
+                        col,
+                    );
+                } else {
+                    draw(caption, left, y, self.small, MUTED, 91);
+                    draw(
+                        &v,
+                        left + 89,
+                        y - 1,
+                        self.heading,
+                        if i == 0 { MINT } else { ORANGE },
+                        col - 89,
+                    );
+                }
+            }
+            if !compact && s.kd_raids > 0 {
+                let unknown = s.kd_kills.saturating_sub(s.kd_pmc + s.kd_other);
+                draw(
+                    &format!(
+                        "{} {}   ·   {} {}",
+                        text("Смертей", "Deaths"),
+                        s.kd_deaths,
+                        text("Без фракции", "Unclassified"),
+                        unknown
+                    ),
+                    x,
+                    334,
+                    self.small,
+                    MUTED,
+                    area - 18,
+                );
+            }
         }
         draw(text("История", "History"), l, 373, self.heading, TEXT, 105);
         if self.mode != ARENA && self.selected_day.is_none() && right - l > 570 {
@@ -1434,7 +1526,7 @@ impl Journal {
         };
         let draw = |v: &str, x, y, c, width| draw_text(dc, v, x, y, self.small, c, width);
         let time = start
-            .format(if self.selected_day.is_some() {
+            .format(if self.single_day().is_some() {
                 "%H:%M"
             } else {
                 "%d.%m  %H:%M"
@@ -1789,12 +1881,21 @@ impl Journal {
                 }
                 let step = if narrow { 56 } else { 40 };
                 let top = if pages > 1 { 382 } else { 373 };
-                let start = page.saturating_sub(1);
-                for (j, f) in c.victims.iter().enumerate().take(page + n + 1).skip(start) {
+                let pos = self
+                    .kill_motion
+                    .map_or(page as f64, scroll::Motion::position)
+                    .clamp(0., (pages - 1) as f64);
+                let first = pos.floor() as usize;
+                let start = first.saturating_sub(1);
+                let bottom = top + n as i32 * step;
+                let offset = (pos * step as f64).round() as i32;
+                for (j, f) in c.victims.iter().enumerate().take(first + n + 2).skip(start) {
                     let k = c.details.get(j);
-                    let y = top + (j as i32 - page as i32) * step;
-                    let edge = j < page || j >= page + n;
-                    if !edge {
+                    let y = top + j as i32 * step - offset;
+                    if y >= h - 3 || y + step <= 366 {
+                        continue;
+                    }
+                    if y >= top && y < bottom {
                         fill(dc, &rect(x, y, x + a, y + 1), BORDER);
                     }
                     let number = k
@@ -1860,10 +1961,15 @@ impl Journal {
                             );
                         }
                     };
-                    if edge {
-                        dc.edge_row(rect(x, y.max(366), x + a, (y + step).min(h - 3)), paint);
-                    } else {
-                        paint(0, 0);
+                    // The blur stays at the viewport boundary as the same row slides through.
+                    if y < top {
+                        dc.edge_row(rect(x, y.max(366), x + a, top.min(y + step)), &paint);
+                    }
+                    if y < bottom && y + step > top {
+                        dc.clipped(rect(x, top, x + a, bottom), || paint(0, 0));
+                    }
+                    if y + step > bottom {
+                        dc.edge_row(rect(x, y.max(bottom), x + a, (y + step).min(h - 3)), &paint);
                     }
                 }
             } else {

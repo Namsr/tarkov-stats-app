@@ -12,6 +12,7 @@ pub(super) struct View {
     map: Option<String>,
     month: NaiveDate,
     day: Option<NaiveDate>,
+    anchor: Option<NaiveDate>,
     period: usize,
     regular_period: usize,
 }
@@ -71,6 +72,7 @@ impl Journal {
             map: self.chosen.clone(),
             month: self.month,
             day: self.selected_day,
+            anchor: self.range.anchor,
             period: self.navigation.period,
             regular_period: self.regular_period,
         }
@@ -145,12 +147,15 @@ impl Journal {
         self.regular_period = v.regular_period;
         self.month = v.month;
         self.selected_day = v.day;
+        self.range.anchor = v.anchor;
+        self.range.editing = false;
+        self.range.animate = false;
         self.chosen = v.map;
         self.detail = v.raid;
         self.settings_open = v.settings;
         self.show_stats = v.stats;
         self.detail_offset = v.page;
-        self.kill_wheel = 0;
+        self.stop_kills(window);
         self.xp_animation = None;
         unsafe {
             KillTimer(window, 4);
@@ -211,6 +216,7 @@ mod tests {
             map: None,
             month: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             day: None,
+            anchor: None,
             period: 2,
             regular_period: 0,
         };

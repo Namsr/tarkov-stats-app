@@ -1,3 +1,5 @@
+mod calendar;
+use calendar::*;
 mod journal;
 mod navigation;
 mod scroll;
@@ -69,6 +71,8 @@ struct Stats {
     kd_raids: u32,
     kd_kills: u32,
     kd_deaths: u32,
+    kd_pmc: u32,
+    kd_other: u32,
     approx: bool,
     raids: u32,
     deaths: u32,
@@ -89,6 +93,20 @@ impl Stats {
             if outcome_index(r).is_some() && r.arena.is_none() {
                 self.kd_raids += 1;
                 self.kd_kills += k;
+                if let Some(stats) = &r.combat
+                    && stats.victims.len() <= k as usize
+                {
+                    for side in &stats.victims {
+                        match side.as_str() {
+                            "PMC" | "BEAR" | "USEC" => self.kd_pmc += 1,
+                            "SCAV" | "BOSS" | "SNIPER" | "RAIDER" | "ROGUE" | "GUARD"
+                            | "CULTIST" | "UNTAR" | "BLACK_DIVISION" | "INFECTED" | "GOON" => {
+                                self.kd_other += 1
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 self.kd_deaths += u32::from(r.outcome.as_deref() == Some("killed"));
             }
         }
@@ -163,14 +181,23 @@ fn map_anchor(previous: &[(String, u32)], top: usize, maps: &[(String, u32)]) ->
         .unwrap_or(top.min(maps.len().saturating_sub(1)))
 }
 
-fn rank_maps(stats: &BTreeMap<String, Stats>, mode: usize) -> Vec<(String, u32)> {
+fn enough_maps(raids: &[RaidRow], role: usize) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    raids
+        .iter()
+        .filter(|r| {
+            r.arena.is_none() && (role == 0 || r.role.as_deref() == Some(["", "pmc", "scav"][role]))
+        })
+        .any(|r| seen.insert(r.map.as_str()) && seen.len() >= 5)
+}
+fn rank_maps(stats: &BTreeMap<String, Stats>, mode: usize, mature: bool) -> Vec<(String, u32)> {
     // Count only maps in the active period, mode, role and day, before the map filter.
     let mut counts: BTreeMap<_, _> = stats
         .iter()
         .filter(|(_, v)| v.raids > 0)
         .map(|(slug, v)| (slug.clone(), v.raids))
         .collect();
-    if mode != ARENA && counts.len() < 5 {
+    if mode != ARENA && !mature && counts.len() < 5 {
         for (slug, _, _) in MAPS {
             counts.entry((*slug).to_owned()).or_default();
         }
@@ -318,6 +345,8 @@ struct Journal {
     raids: Vec<RaidRow>,
     status: String,
     summary: [Stats; 3],
+    median_seconds: Option<i64>,
+    kill_motion: Option<scroll::Motion>,
     period_label: HWND,
     period: HWND,
     regular_period: usize,
@@ -368,6 +397,8 @@ struct Journal {
     volume: u32,
     settings_open: bool,
     selected_day: Option<NaiveDate>,
+    range: RangeControls,
+    map_mature: [bool; 3],
     calendar_start: NaiveDate,
     today: NaiveDate,
     calendar_counts: BTreeMap<NaiveDate, Stats>,
@@ -1012,7 +1043,7 @@ unsafe extern "system" fn filter_style(
     _: usize,
 ) -> LRESULT {
     unsafe {
-        let picker = GetDlgCtrlID(window) == SEASON as i32;
+        let picker = matches!(GetDlgCtrlID(window) as u16, SEASON | DATE_START | DATE_END);
         // The native editor exposes the active day/month/year to keyboard users.
         if picker && GetFocus() == window && matches!(message, WM_PAINT | WM_PRINTCLIENT) {
             return DefSubclassProc(window, message, wp, lp);
@@ -1061,7 +1092,17 @@ unsafe extern "system" fn filter_style(
                 len
             };
             if (0..value.len() as isize).contains(&length) {
-                let caption = String::from_utf16_lossy(&value[..length as usize]);
+                let mut caption = String::from_utf16_lossy(&value[..length as usize]);
+                if GetDlgCtrlID(window) == PERIOD as i32
+                    && let Some((a, b)) =
+                        UI.with(|slot| slot.try_borrow().ok()?.as_ref()?.custom_span())
+                {
+                    caption = if a == b {
+                        a.format("%d.%m.%Y").to_string()
+                    } else {
+                        format!("{} – {}", a.format("%d.%m"), b.format("%d.%m"))
+                    };
+                }
                 draw_text(
                     dc,
                     &caption,
@@ -1209,6 +1250,7 @@ impl Journal {
             button(PREV, text("←  Новее", "←  Newer")),
             button(NEXT, text("Старее  →", "Older  →")),
         ];
+        let range = RangeControls::new(window, instance, &button);
         let density = button(DENSITY, list_label(2));
         let modes = std::array::from_fn(|i| button(MODE + i as u16, mode_name(i)));
         let english = button(ENGLISH, "EN");
@@ -1361,6 +1403,9 @@ impl Journal {
             switch_design,
         ]
         .into_iter()
+        .chain(range.quick)
+        .chain(range.editors)
+        .chain([range.apply])
         .chain(calendar.iter().copied())
         .chain(setting_buttons)
         .chain(nav)
@@ -1394,6 +1439,8 @@ impl Journal {
             text("90 дней", "90 days"),
             text("С начала сезона", "Since season start"),
             text("7 дней", "7 days"),
+            text("Сегодня", "Today"),
+            text("Свой период…", "Custom range…"),
         ] {
             add_option(period, item);
         }
@@ -1441,6 +1488,8 @@ impl Journal {
             raids: vec![],
             status: String::new(),
             summary: Default::default(),
+            median_seconds: None,
+            kill_motion: None,
             period,
             period_label,
             regular_period: 0,
@@ -1482,6 +1531,8 @@ impl Journal {
             volume: crate::windows::notify_volume(),
             settings_open: false,
             selected_day: None,
+            range,
+            map_mature: [false; 3],
             calendar_start: today,
             today,
             calendar_counts: BTreeMap::new(),
@@ -1776,6 +1827,7 @@ impl Journal {
             })
             .unwrap_or(self.today);
         self.extra_visibility();
+        self.range_visibility();
         set_caption(self.home, text("Журнал", "Journal"));
         set_caption(self.nav[0], text("Рейд", "Raid"));
         unsafe {
@@ -1822,6 +1874,7 @@ impl Journal {
                     control,
                     if self.settings_open
                         || showing
+                        || (control == self.period && self.range.editing)
                         || (control == self.maps && size(self.maps).0 < 50)
                         || (control == self.profile && (!self.sync || self.demo))
                         || (control == self.history && self.entries.is_empty())
@@ -2003,12 +2056,12 @@ impl Journal {
         }
 
         let day = self.day_at(index as usize);
-        if !self.calendar_counts.contains_key(&day) || self.selected_day == Some(day) {
-            return;
-        }
-        self.selected_day = Some(day);
-        self.mode = self.mode_for_day(day);
-        self.filter(window);
+        let anchor = if shift_down() {
+            self.range.anchor.or(self.selected_day).unwrap_or(day)
+        } else {
+            day
+        };
+        self.choose_dates(window, anchor, day);
         unsafe { focus_control(control) };
     }
 
@@ -2066,6 +2119,8 @@ impl Journal {
                 text("90 дней", "90 days"),
                 text("С начала сезона", "Since season start"),
                 text("7 дней", "7 days"),
+                text("Сегодня", "Today"),
+                text("Свой период…", "Custom range…"),
             ],
         )] {
             unsafe {
@@ -2150,6 +2205,9 @@ impl Journal {
                 None
             } else {
                 let mut raids = rows(&app.db, false).ok()?;
+                for role in 0..3 {
+                    self.map_mature[role] |= enough_maps(&raids, role);
+                }
                 raids.extend_from_slice(&app.arena);
                 Some(raids)
             };
@@ -2213,19 +2271,19 @@ impl Journal {
         self.navigation.period = selected_period.max(0) as usize;
         self.today = Local::now().date_naive();
         let cutoff = self.cutoff(selected_period);
+        let earliest = self.calendar_floor();
+        let (first_day, end) = self.custom_span().unwrap_or((cutoff, self.today));
         self.month = self.month.clamp(
-            cutoff.min(self.today).with_day(1).unwrap(),
+            earliest.with_day(1).unwrap(),
             self.today.with_day(1).unwrap(),
         );
         self.hover = None;
 
-        self.selected_day = self
-            .selected_day
-            .filter(|day| (cutoff..=self.today).contains(day));
         self.calendar_counts.clear();
         self.map_stats.clear();
         let mut pmc = BTreeMap::new();
         self.summary = Default::default();
+        let mut lengths = Vec::new();
         scroll::cancel_history(self.history);
         let top = unsafe { SendMessageW(self.maps, LVM_GETTOPINDEX, 0, 0) } as usize;
         self.entries.clear();
@@ -2235,7 +2293,8 @@ impl Journal {
             };
             let local = start.with_timezone(&Local);
             let day = local.date_naive();
-            if !(cutoff..=self.today).contains(&day)
+            let selected = (first_day..=end).contains(&day);
+            if !(earliest..=self.today).contains(&day)
                 || (self.mode == ARENA) != raid.arena.is_some()
                 || (self.mode != 0 && raid.mode.as_deref() != Some(MODES[self.mode]))
             {
@@ -2244,14 +2303,14 @@ impl Journal {
             if self.role == 2
                 && self.mode != ARENA
                 && raid.role.as_deref() == Some("pmc")
-                && self.selected_day.is_none_or(|d| d == day)
+                && selected
             {
                 *pmc.entry(raid.map.clone()).or_insert(0u32) += 1;
             }
             if !self.role_matches(raid) {
                 continue;
             }
-            if self.selected_day.is_none_or(|d| d == day) {
+            if selected {
                 self.map_stats
                     .entry(raid.map.clone())
                     .or_default()
@@ -2265,10 +2324,11 @@ impl Journal {
                 .entry(day)
                 .or_default()
                 .add(raid, length);
-            if self.selected_day.is_some_and(|selected| selected != day) {
+            if !selected {
                 continue;
             }
             self.summary[0].add(raid, length);
+            lengths.extend(length);
             if day >= self.today - Days::new(6) {
                 self.summary[1].add(raid, length);
             }
@@ -2277,6 +2337,7 @@ impl Journal {
             }
             self.entries.push(raid_index);
         }
+        self.median_seconds = median_duration(&mut lengths);
         // Keep the native control visible. Supply text on demand, even to
         // accessibility clients, instead of replacing every row on each filter.
         unsafe {
@@ -2287,8 +2348,9 @@ impl Journal {
                 LVSICF_NOINVALIDATEALL as LPARAM,
             );
             InvalidateRect(self.history, ptr::null(), 0);
+            InvalidateRect(self.period, ptr::null(), 0);
         }
-        let mut maps = rank_maps(&self.map_stats, self.mode);
+        let mut maps = rank_maps(&self.map_stats, self.mode, self.map_mature[self.role]);
         if self.role == 2 && self.mode != ARENA {
             scav_order(&mut maps, &pmc);
         }
@@ -2341,6 +2403,9 @@ impl Journal {
             }
             self.highlighted_map.clone_from(&self.chosen);
         }
+        if self.selected_day.is_none() {
+            self.range.anchor = None;
+        }
         self.update_filter_motion(window);
         self.calendar_start =
             self.month - Days::new(self.month.weekday().num_days_from_monday().into());
@@ -2361,7 +2426,7 @@ impl Journal {
             unsafe {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                     control,
-                    i32::from(stat.raids > 0),
+                    i32::from(day <= self.today && day >= earliest),
                 );
                 InvalidateRect(control, ptr::null(), 0);
             }
@@ -2466,6 +2531,7 @@ impl Journal {
             }
         }
         if message == WM_COMMAND
+            || message == DAY_COMMIT
             || (message == WM_NOTIFY
                 && lp != 0
                 && matches!(
@@ -2491,6 +2557,7 @@ impl Journal {
                 WM_SIZE => {
                     if wp as u32 != SIZE_MINIMIZED {
                         let (w, h) = size(window);
+                        self.stop_kills(window);
                         self.detail_offset = self.detail_offset.min(self.last_offset(w, h));
                         self.layout(window);
                     }
@@ -2512,6 +2579,11 @@ impl Journal {
                     return Some(0);
                 }
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.detail.is_some() => return Some(0),
+                DAY_BEGIN | DAY_MOVE | DAY_COMMIT | DAY_ABORT => {
+                    self.pointer_day(window, message, wp);
+                    return Some(0);
+                }
+                DAY_TIP if self.range.drag.is_some() => return Some(0),
                 DAY_TIP => self.day_tip(window, wp, lp != 0),
                 SHARE_DELETE_COMPLETE => {
                     self.sync = crate::windows::sync_enabled();
@@ -2529,6 +2601,7 @@ impl Journal {
                         if wp != 0 { MB_OK } else { MB_OK | MB_ICONERROR },
                     );
                 }
+                WM_TIMER if wp == KILL_TIMER => self.tick_kills(window),
                 WM_TIMER if wp == FILTER_TIMER => self.tick_filters(window),
                 WM_TIMER if wp == 4 => self.tick(window),
                 WM_TIMER if wp == FADE => {
@@ -2627,6 +2700,8 @@ impl Journal {
                             self.month = self.today.with_day(1).unwrap();
                             self.chosen = None;
                             self.selected_day = None;
+                            self.range.anchor = None;
+                            self.range.editing = false;
                             self.mode = self.base_mode;
                             self.filter(window);
                             for h in self.modes {
@@ -2666,9 +2741,26 @@ impl Journal {
                         set_caption(self.density, list_label(self.style));
                         self.layout(window);
                     }
+                    (APPLY_RANGE, 0) => self.apply_range(window),
+                    (id, 0) if (QUICK..QUICK + 4).contains(&id) => {
+                        self.range.editing = false;
+                        set_period(self.period, [4, 3, 0, 2][(id - QUICK) as usize]);
+                        self.selected_day = None;
+                        self.range.anchor = None;
+                        self.mode = self.base_mode;
+                        self.month = self.today.with_day(1).unwrap();
+                        self.filter(window);
+                    }
                     (PERIOD, code) if code == CBN_SELCHANGE as u16 => {
+                        if SendMessageW(self.period, CB_GETCURSEL, 0, 0) == 5 {
+                            set_period(self.period, self.navigation.period);
+                            self.edit_range();
+                            return Some(0);
+                        }
                         self.month = self.today.with_day(1).unwrap();
                         self.selected_day = None;
+                        self.range.anchor = None;
+                        self.range.editing = false;
                         self.mode = self.base_mode;
                         self.chosen = None;
                         self.filter(window);
@@ -2701,6 +2793,8 @@ impl Journal {
                         self.detail = None;
                         self.chosen = None;
                         self.selected_day = None;
+                        self.range.anchor = None;
+                        self.range.editing = false;
                         self.mode = self.base_mode;
                         self.settings_open = false;
                         self.filter(window);
@@ -2708,6 +2802,8 @@ impl Journal {
                     }
                     (ALL_DAYS, 0) => {
                         self.selected_day = None;
+                        self.range.anchor = None;
+                        self.range.editing = false;
                         self.mode = self.base_mode;
                         self.filter(window);
                     }
@@ -2790,7 +2886,7 @@ impl Journal {
                     (KILLS_TAB | STATS_TAB, 0) if self.detail.is_some() => {
                         self.show_stats = wp as u16 == STATS_TAB;
                         self.detail_offset = 0;
-                        self.kill_wheel = 0;
+                        self.stop_kills(window);
                         self.show_page();
                         InvalidateRect(window, ptr::null(), 0);
                     }
@@ -3136,9 +3232,6 @@ impl Journal {
                     );
                     if let Some((slug, _)) = self.ranked_maps.get(index as usize) {
                         self.chosen = (self.chosen.as_ref() != Some(slug)).then(|| slug.clone());
-                        if let Some(d) = self.selected_day {
-                            self.mode = self.mode_for_day(d);
-                        }
                         self.filter(window);
                     }
                 }
@@ -3209,6 +3302,10 @@ impl Journal {
                     }
                     if id == UPDATE {
                         self.update_icon(canvas, bounds, focused, selected);
+                        return Some(1);
+                    }
+                    if (QUICK..QUICK + 4).contains(&id) || id == APPLY_RANGE {
+                        self.draw_quick(canvas, bounds, id, focused, selected);
                         return Some(1);
                     }
                     if (MODE..MODE + 5).contains(&id) || (ROLE..=172).contains(&id) {
@@ -3633,6 +3730,27 @@ fn motion_allowed() -> bool {
 }
 
 // Draw one small antialiased circle in memory, then transfer the cell in one GDI call.
+// Input contains only known durations from the selected rows. Round half-seconds up.
+fn median_duration(values: &mut [i64]) -> Option<i64> {
+    let len = values.len();
+    if len == 0 {
+        return None;
+    }
+    let (left, &mut upper, _) = values.select_nth_unstable(len / 2);
+    if len % 2 == 1 {
+        Some(upper)
+    } else {
+        let lower = *left.iter().max()?;
+        Some(upper - (upper - lower) / 2)
+    }
+}
+#[test]
+fn median_ignores_outliers_and_rounds_to_seconds() {
+    assert_eq!(median_duration(&mut []), None);
+    assert_eq!(median_duration(&mut [0]), Some(0));
+    assert_eq!(median_duration(&mut [8000, 200, 210]), Some(210));
+    assert_eq!(median_duration(&mut [200, 8000, 210, 215]), Some(213));
+}
 fn precise(seconds: i64) -> String {
     if seconds >= 3600 {
         format!(
@@ -3673,18 +3791,18 @@ impl Journal {
     }
 
     fn open_raid(&mut self, window: HWND, i: usize) {
-        let Some(index) = self.entries.get(i) else {
+        let Some(&index) = self.entries.get(i) else {
             return;
         };
         self.show_stats = false;
         self.detail_offset = 0;
-        self.kill_wheel = 0;
+        self.stop_kills(window);
         self.xp_animation = None;
         unsafe {
             KillTimer(window, 4);
         }
         if motion_allowed()
-            && self.raids[*index]
+            && self.raids[index]
                 .combat
                 .as_ref()
                 .is_some_and(|s| s.progress.is_some())
@@ -3694,7 +3812,7 @@ impl Journal {
                 SetTimer(window, 4, 16, None);
             }
         }
-        self.detail = Some(self.raids[*index].id.clone());
+        self.detail = Some(self.raids[index].id.clone());
 
         self.layout(window);
         unsafe {
@@ -3981,17 +4099,30 @@ mod dashboard_tests {
                 .collect();
 
             for mode in 0..ARENA {
-                let maps = rank_maps(&stats, mode);
+                let maps = rank_maps(&stats, mode, false);
                 assert_eq!(maps.len(), if n < 5 { MAPS.len() } else { n });
                 assert_eq!(maps.iter().any(|m| m.0 == "end-of-the-line"), n < 5);
-                assert_eq!(rank_maps(&BTreeMap::new(), mode).len(), MAPS.len());
+                assert_eq!(rank_maps(&BTreeMap::new(), mode, false).len(), MAPS.len());
                 assert_eq!(maps.iter().filter(|m| m.1 == 1).count(), n);
                 assert!(maps[n..].iter().all(|m| m.1 == 0));
             }
-            assert_eq!(rank_maps(&stats, ARENA).len(), n);
+            assert_eq!(rank_maps(&stats, ARENA, false).len(), n);
         }
     }
 
+    #[test]
+    fn one_map_day_after_five_maps_shows_only_that_map() {
+        let stats = BTreeMap::from([(
+            "customs".to_owned(),
+            Stats {
+                raids: 2,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(rank_maps(&stats, 2, true), vec![("customs".to_owned(), 2)]);
+        assert!(rank_maps(&BTreeMap::new(), 0, true).is_empty());
+        assert_eq!(rank_maps(&stats, 2, false).len(), MAPS.len());
+    }
     #[test]
     fn scav_uses_pmc_order_and_independent_visibility() {
         let pmc = BTreeMap::from([("woods".to_string(), 6), ("factory".to_string(), 12)]);
@@ -4009,7 +4140,7 @@ mod dashboard_tests {
                     )
                 })
                 .collect();
-            let mut list = rank_maps(&current, 2);
+            let mut list = rank_maps(&current, 2, false);
             scav_order(&mut list, &pmc);
             assert_eq!(list.len(), if n < 5 { MAPS.len() } else { 5 });
             assert_eq!(list.iter().map(|m| m.1).sum::<u32>(), n as u32);
@@ -4056,11 +4187,11 @@ mod dashboard_tests {
             )
         })
         .collect();
-        let pvp = rank_maps(&stats, 2);
+        let pvp = rank_maps(&stats, 2, false);
         assert_eq!(pvp[0].0, "customs");
         assert_eq!(pvp.len(), 6);
         assert!(!pvp.iter().any(|(slug, n)| slug == "labs" || *n == 0));
-        let pve = rank_maps(&BTreeMap::new(), 3);
+        let pve = rank_maps(&BTreeMap::new(), 3, false);
         assert_eq!(pve.len(), MAPS.len());
         assert!(pve.iter().all(|m| m.1 == 0));
     }
@@ -4090,6 +4221,9 @@ mod dashboard_tests {
         let mut sample = Stats::default();
         row.combat = Some(crate::combat::Stats {
             kills: Some(5),
+            victims: ["USEC", "PMC", "SCAV", "GUARD", "UNKNOWN"]
+                .map(String::from)
+                .to_vec(),
             ..Default::default()
         });
         sample.add(&row, None);
@@ -4100,6 +4234,10 @@ mod dashboard_tests {
         sample.add(&row, None);
         row.combat = None;
         sample.add(&row, None);
+        assert_eq!(
+            (sample.kd_pmc, sample.kd_other, sample.kd_deaths),
+            (4, 4, 1)
+        );
         assert_eq!(
             (sample.kd(), sample.kd_raids, sample.raids),
             ("10.00".into(), 2, 4)

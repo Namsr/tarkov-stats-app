@@ -253,7 +253,21 @@ impl Canvas {
         }
         &self.surface.brush
     }
+    pub fn day_number(&self, value: &str, r: RECT, font: HFONT, c: u32) {
+        self.draw_layout(value, r, font, c, true, true);
+    }
     pub fn text(&self, value: &str, r: RECT, font: HFONT, c: u32, center: bool) {
+        self.draw_layout(value, r, font, c, center, false);
+    }
+    fn draw_layout(
+        &self,
+        value: &str,
+        r: RECT,
+        font: HFONT,
+        c: u32,
+        center: bool,
+        ink_center: bool,
+    ) {
         if r.right <= r.left || value.is_empty() {
             return;
         }
@@ -288,6 +302,11 @@ impl Canvas {
             origin.X = (r.left - self.left) as f32;
             origin.Y = (r.top - self.top) as f32;
             unsafe {
+                if ink_center && let Ok(bounds) = layout.GetOverhangMetrics() {
+                    // Align the actual digit outlines, excluding side bearings and line leading.
+                    origin.X += (bounds.left - bounds.right) * 0.5;
+                    origin.Y += (bounds.top - bounds.bottom) * 0.5;
+                }
                 self.surface.target.DrawTextLayout(
                     origin,
                     &layout,
@@ -297,9 +316,7 @@ impl Canvas {
             }
         }
     }
-    // Blur the clipped row as a whole, keeping the same baseline and columns as
-    // its sharp counterpart. DirectWrite layouts are cached across the taps.
-    pub fn edge_row(&self, clip: RECT, paint: impl Fn(i32, i32)) {
+    pub fn clipped(&self, clip: RECT, paint: impl FnOnce()) {
         if clip.bottom <= clip.top {
             return;
         }
@@ -308,24 +325,31 @@ impl Canvas {
                 .target
                 .PushAxisAlignedClip(&self.bounds(clip, 0.), D2D1_ANTIALIAS_MODE_ALIASED);
         }
-        for (dx, dy, alpha) in [
-            (0, 0, 0.12),
-            (-1, 0, 0.075),
-            (1, 0, 0.075),
-            (0, 1, 0.065),
-            (0, -1, 0.065),
-            (-2, 0, 0.04),
-            (2, 0, 0.04),
-        ] {
-            unsafe {
-                self.surface.brush.SetOpacity(alpha);
-            }
-            paint(dx, dy);
-        }
+        paint();
         unsafe {
-            self.surface.brush.SetOpacity(1.);
             self.surface.target.PopAxisAlignedClip();
         }
+    }
+    pub fn edge_row(&self, clip: RECT, paint: impl Fn(i32, i32)) {
+        self.clipped(clip, || {
+            for (dx, dy, alpha) in [
+                (0, 0, 0.12),
+                (-1, 0, 0.075),
+                (1, 0, 0.075),
+                (0, 1, 0.065),
+                (0, -1, 0.065),
+                (-2, 0, 0.04),
+                (2, 0, 0.04),
+            ] {
+                unsafe {
+                    self.surface.brush.SetOpacity(alpha);
+                }
+                paint(dx, dy);
+            }
+            unsafe {
+                self.surface.brush.SetOpacity(1.);
+            }
+        });
     }
     pub fn map(&self, i: usize, x: i32, y: i32, width: i32) {
         let mut maps = self.surface.maps.borrow_mut();
