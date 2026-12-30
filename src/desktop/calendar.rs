@@ -161,7 +161,7 @@ impl Journal {
             }
         }
     }
-    pub(super) fn range_visibility(&self) {
+    pub(super) fn range_visibility(&self, force: bool) {
         unsafe {
             let (w, _) = size(GetParent(self.history));
             let overview = !self.settings_open && self.detail.is_none();
@@ -172,7 +172,7 @@ impl Journal {
                 let width = [77, 58, 66, 121][i];
                 place(h, x, 104, width, 29);
                 x += width + 1;
-                set_caption(h, title(i));
+                layout_caption(h, title(i), force);
                 ShowWindow(
                     h,
                     if overview && can_fit {
@@ -200,7 +200,7 @@ impl Journal {
                     },
                 );
             }
-            set_caption(self.range.apply, title(4));
+            layout_caption(self.range.apply, title(4), force);
         }
     }
     pub(super) fn edit_range(&mut self) {
