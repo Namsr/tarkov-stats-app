@@ -249,8 +249,6 @@ const SYNC: u16 = 112;
 const LANGUAGE: u16 = 113;
 const UNINSTALL: u16 = 114;
 const QUIT: u16 = 115;
-const CLEANUP: u16 = 116;
-const RETENTION: u16 = 117;
 const OCR: u16 = 118;
 const SUPPORT: u16 = 991;
 const RESET_LAYOUT: u16 = 990;
@@ -381,16 +379,14 @@ struct Journal {
     all_days: HWND,
     profile: HWND,
     calendar: Vec<HWND>,
-    setting_buttons: [HWND; 16],
+    setting_buttons: [HWND; 15],
     english: HWND,
     kills_tab: HWND,
     stats_tab: HWND,
     show_stats: bool,
 
     account: &'static str,
-    retention: HWND,
     sync: bool,
-    cleanup: bool,
     ocr: bool,
     combat: bool,
     background: bool,
@@ -748,10 +744,8 @@ unsafe extern "system" fn handle_message(
                         }
                     }
                     ui.rowsize = row_lists();
-                    for h in [ui.retention, ui.period] {
-                        SendMessageW(h, CB_SETITEMHEIGHT, usize::MAX, px(31) as LPARAM);
-                        SendMessageW(h, CB_SETITEMHEIGHT, 0, px(24) as LPARAM);
-                    }
+                    SendMessageW(ui.period, CB_SETITEMHEIGHT, usize::MAX, px(31) as LPARAM);
+                    SendMessageW(ui.period, CB_SETITEMHEIGHT, 0, px(24) as LPARAM);
                 }
             }
         });
@@ -776,7 +770,7 @@ unsafe extern "system" fn handle_message(
         };
         return 0;
     }
-    if message == WM_MEASUREITEM && matches!(wp as u16, PERIOD | RETENTION) {
+    if message == WM_MEASUREITEM && wp as u16 == PERIOD {
         let measure = unsafe { &mut *(lp as *mut MEASUREITEMSTRUCT) };
         measure.itemHeight = px(24) as u32;
         return 1;
@@ -945,8 +939,7 @@ unsafe extern "system" fn toggle_style(
             let Some(pass) = Canvas::begin(
                 dc,
                 rect,
-                if GetDlgCtrlID(window) == PERIOD as i32 || GetDlgCtrlID(window) == RETENTION as i32
-                {
+                if GetDlgCtrlID(window) == PERIOD as i32 {
                     Layer::Combo
                 } else {
                     Layer::Switch
@@ -1074,8 +1067,7 @@ unsafe extern "system" fn filter_style(
             let Some(pass) = Canvas::begin(
                 dc,
                 rect,
-                if GetDlgCtrlID(window) == PERIOD as i32 || GetDlgCtrlID(window) == RETENTION as i32
-                {
+                if GetDlgCtrlID(window) == PERIOD as i32 {
                     Layer::Combo
                 } else {
                     Layer::Switch
@@ -1243,7 +1235,6 @@ impl Journal {
                     AUTOSTART
                         | SYNC
                         | OCR
-                        | CLEANUP
                         | COMBAT
                         | BG_CAPTURE
                         | BORDERLESS
@@ -1341,7 +1332,6 @@ impl Journal {
             button(AUTOSTART, ""),
             button(SYNC, ""),
             button(LANGUAGE, ""),
-            button(CLEANUP, ""),
             button(UNINSTALL, text("Удалить приложение…", "Uninstall app…")),
             button(QUIT, text("Закрыть приложение", "Quit application")),
             button(OCR, ""),
@@ -1355,14 +1345,6 @@ impl Journal {
             button(RESET_LAYOUT, ""),
             button(SUPPORT, ""),
         ];
-        let retention = child(
-            window,
-            instance,
-            w!("COMBOBOX"),
-            text("Хранить логи", "Keep logs for"),
-            RETENTION,
-            (CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32,
-        );
         let history = child(
             window,
             instance,
@@ -1401,7 +1383,6 @@ impl Journal {
             maps,
             all_days,
             history,
-            retention,
             switch_design,
         ]
         .into_iter()
@@ -1427,15 +1408,13 @@ impl Journal {
             set_font(control, font);
         }
         unsafe {
-            SendMessageW(setting_buttons[12], EM_SETLIMITTEXT, 3, 0);
-            for i in [0, 1, 3, 6, 7, 8, 9, 10, 11] {
+            SendMessageW(setting_buttons[11], EM_SETLIMITTEXT, 3, 0);
+            for i in [0, 1, 5, 6, 7, 8, 9, 10] {
                 SetWindowSubclass(setting_buttons[i], Some(toggle_style), 1, 0);
             }
-            for control in [period, retention] {
-                SetWindowTheme(control, w!("DarkMode_Explorer"), ptr::null());
-                SetWindowSubclass(control, Some(filter_style), 1, 0);
-                SendMessageW(control, CB_SETITEMHEIGHT, usize::MAX, px(31) as LPARAM);
-            }
+            SetWindowTheme(period, w!("DarkMode_Explorer"), ptr::null());
+            SetWindowSubclass(period, Some(filter_style), 1, 0);
+            SendMessageW(period, CB_SETITEMHEIGHT, usize::MAX, px(31) as LPARAM);
         }
         for item in [
             text("30 дней", "30 days"),
@@ -1522,13 +1501,11 @@ impl Journal {
             profile,
             calendar,
             setting_buttons,
-            retention,
             sync: crate::windows::sync_enabled(),
             ocr: crate::windows::ocr_enabled(),
             combat: crate::windows::combat_enabled(),
             background: crate::windows::background_enabled(),
             borderless: crate::windows::borderless(),
-            cleanup: crate::windows::cleanup_enabled(),
             close_to_tray: crate::windows::close_to_tray(),
             notify: crate::windows::notify_enabled(),
             volume: crate::windows::notify_volume(),
@@ -1559,7 +1536,6 @@ impl Journal {
         };
         ui.reset_volume();
         ui.setting_labels();
-        ui.update_retention(if demo { 1 } else { saved_retention_index() });
         Ok(ui)
     }
 
@@ -1779,21 +1755,13 @@ impl Journal {
             for control in self.setting_buttons {
                 ShowWindow(
                     control,
-                    if self.settings_open && !(self.demo && control == self.setting_buttons[4]) {
+                    if self.settings_open && !(self.demo && control == self.setting_buttons[3]) {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
                     },
                 );
             }
-            ShowWindow(
-                self.retention,
-                if self.settings_open {
-                    SW_SHOWNA
-                } else {
-                    SW_HIDE
-                },
-            );
         }
         scroll::sync(self.history, self.bars[0]);
         scroll::sync(self.maps, self.bars[1]);
@@ -1834,11 +1802,11 @@ impl Journal {
         self.update_sync_hint();
         for (i, title, on) in [
             (
-                10,
+                9,
                 text("Скрывать в трей", "Hide to tray"),
                 self.close_to_tray,
             ),
-            (11, text("Звук автоскрина", "Capture sound"), self.notify),
+            (10, text("Звук автоскрина", "Capture sound"), self.notify),
             (
                 0,
                 text("Автозапуск", "Automatic startup"),
@@ -1850,27 +1818,22 @@ impl Journal {
                 self.sync,
             ),
             (
-                7,
+                6,
                 text("Убийства и статистика рейда", "Kills and raid statistics"),
                 self.combat,
             ),
             (
-                8,
+                7,
                 text("Захват после Alt+Tab", "Capture after Alt+Tab"),
                 self.background,
             ),
             (
-                9,
+                8,
                 text("Скрыть жёлтую рамку", "Hide yellow border"),
                 self.borderless,
             ),
             (
-                3,
-                text("Автоочистка логов", "Automatic log cleanup"),
-                self.cleanup,
-            ),
-            (
-                6,
+                5,
                 text("Распознавание исхода рейда", "Raid result recognition"),
                 self.ocr,
             ),
@@ -1882,14 +1845,14 @@ impl Journal {
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
-        set_caption(self.setting_buttons[13], text("Тест", "Test"));
+        set_caption(self.setting_buttons[12], text("Тест", "Test"));
         set_caption(
-            self.setting_buttons[14],
+            self.setting_buttons[13],
             text("Сброс калибровки", "Reset calibration"),
         );
-        set_caption(self.setting_buttons[15], text("Диагностика", "Diagnostics"));
+        set_caption(self.setting_buttons[14], text("Диагностика", "Diagnostics"));
         unsafe {
-            let label = GetDlgItem(GetParent(self.setting_buttons[12]), VOLUME_LABEL as i32);
+            let label = GetDlgItem(GetParent(self.setting_buttons[11]), VOLUME_LABEL as i32);
             set_caption(
                 label,
                 text("Громкость автоскрина, 5–100%", "Capture volume, 5–100%"),
@@ -1897,28 +1860,6 @@ impl Journal {
         }
         set_caption(self.setting_buttons[2], "RU");
         set_caption(self.english, "EN");
-        unsafe {
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
-                self.retention,
-                i32::from(self.cleanup),
-            );
-        }
-    }
-
-    fn update_retention(&self, selected: usize) {
-        unsafe {
-            SendMessageW(self.retention, CB_RESETCONTENT, 0, 0);
-            set_caption(self.retention, text("Хранить логи", "Keep logs for"));
-            for days in crate::windows::RETENTION_DAYS {
-                let unit = if days == 3 {
-                    text("дня", "days")
-                } else {
-                    text("дней", "days")
-                };
-                add_option(self.retention, &format!("{days} {unit}"));
-            }
-            SendMessageW(self.retention, CB_SETCURSEL, selected, 0);
-        }
     }
 
     fn select_day(&mut self, window: HWND, index: i32) {
@@ -1975,18 +1916,16 @@ impl Journal {
             (self.nav[2], text("Старее  →", "Older  →")),
             (self.all_days, text("Все дни", "All days")),
             (
-                self.setting_buttons[4],
+                self.setting_buttons[3],
                 text("Удалить приложение…", "Uninstall app…"),
             ),
             (
-                self.setting_buttons[5],
+                self.setting_buttons[4],
                 text("Закрыть приложение", "Quit application"),
             ),
         ] {
             set_caption(control, title);
         }
-        let retention = unsafe { SendMessageW(self.retention, CB_GETCURSEL, 0, 0) };
-        self.update_retention(usize::try_from(retention).unwrap_or(1));
         for (control, default, options) in [(
             self.period,
             1,
@@ -2048,10 +1987,6 @@ impl Journal {
                     ("error", _) => text(
                         "Ошибка чтения логов. Сохранённый журнал доступен.",
                         "Could not read logs. The saved journal is still available.",
-                    ),
-                    ("cleanup", _) => text(
-                        "Часть старых логов не удалось удалить.",
-                        "Could not delete some old logs.",
                     ),
                     ("path", _) => text(
                         "Папка Logs не найдена. Укажите её в установщике.",
@@ -2508,7 +2443,7 @@ impl Journal {
                         self.period
                     });
                 }
-                WM_LBUTTONDOWN if GetFocus() == self.setting_buttons[12] => {
+                WM_LBUTTONDOWN if GetFocus() == self.setting_buttons[11] => {
                     self.commit_volume(window);
                     native_focus(window);
                     InvalidateRect(window, ptr::null(), 0);
@@ -2725,7 +2660,7 @@ impl Journal {
                     }
                     (VOLUME, code) => {
                         if code == EN_SETFOCUS as u16 {
-                            PostMessageW(self.setting_buttons[12], EM_SETSEL, 0, -1);
+                            PostMessageW(self.setting_buttons[11], EM_SETSEL, 0, -1);
                         } else if code == EN_KILLFOCUS as u16 {
                             self.commit_volume(window);
                         } else {
@@ -2834,7 +2769,8 @@ impl Journal {
                                 "Reset recognition calibration?\n\nOnly reset if OCR makes frequent or significant errors. The next raid will recalibrate the layout. Your journal will be kept.",
                             ),
                             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-                        ) != IDYES {
+                        ) != IDYES
+                        {
                             return Some(0);
                         }
                         if self.demo || crate::outcomes::reset_calibration() {
@@ -2890,51 +2826,6 @@ impl Journal {
                             show_message(
                                 window,
                                 text("Не удалось сохранить настройку.", "Could not save setting."),
-                                MB_ICONERROR,
-                            );
-                        }
-                    }
-                    (CLEANUP, 0) => {
-                        if !self.cleanup
-                            && !self.demo
-                            && show_message(
-                                window,
-                                text(
-                                    "Автоматически удалять обработанные старые логи игры? Журнал рейдов сохранится.",
-                                    "Automatically delete old game logs after processing? Your raid journal will be kept.",
-                                ),
-                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-                            ) != IDYES
-                        {
-                            return Some(0);
-                        }
-                        if self.demo || crate::windows::save_cleanup(!self.cleanup) {
-                            self.cleanup = !self.cleanup;
-                            self.setting_labels();
-                        } else {
-                            show_message(
-                                window,
-                                text(
-                                    "Не удалось сохранить настройку очистки.",
-                                    "Could not save the cleanup setting.",
-                                ),
-                                MB_ICONERROR,
-                            );
-                        }
-                    }
-                    (RETENTION, code) if code == CBN_SELCHANGE as u16 => {
-                        let index = SendMessageW(self.retention, CB_GETCURSEL, 0, 0);
-                        if !self.demo
-                            && let Some(&days) = crate::windows::RETENTION_DAYS.get(index as usize)
-                            && !crate::windows::save_retention(days)
-                        {
-                            self.update_retention(saved_retention_index());
-                            show_message(
-                                window,
-                                text(
-                                    "Не удалось сохранить срок хранения.",
-                                    "Could not save the log retention period.",
-                                ),
                                 MB_ICONERROR,
                             );
                         }
@@ -3451,14 +3342,6 @@ fn size(window: HWND) -> (i32, i32) {
 
 fn show_message(window: HWND, message: &str, flags: MESSAGEBOX_STYLE) -> i32 {
     unsafe { MessageBoxW(window, wide(message).as_ptr(), w!("Tarkov Stats"), flags) }
-}
-
-fn saved_retention_index() -> usize {
-    let days = crate::windows::retention_days();
-    crate::windows::RETENTION_DAYS
-        .iter()
-        .position(|&value| value == days)
-        .unwrap_or(1)
 }
 
 fn draw_text(dc: &Canvas, value: &str, x: i32, y: i32, font: HFONT, c: u32, width: i32) {
