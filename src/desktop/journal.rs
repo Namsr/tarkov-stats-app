@@ -1542,12 +1542,12 @@ impl Journal {
         r: &RaidRow,
         start: DateTime<Local>,
         idx: usize,
+        hover: bool,
     ) {
         let focused = unsafe {
             GetFocus() == self.history
                 && SendMessageW(self.history, LVM_GETITEMSTATE, idx, LVIS_FOCUSED as isize) != 0
         };
-        let hover = scroll::hovered(self.history, idx);
         let shade = match outcome_index(r) {
             Some(3) => MISSING,
             Some(n) => INK[n],
