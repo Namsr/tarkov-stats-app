@@ -259,7 +259,6 @@ fn report(raids: &[RaidRow], mut events: Events, now: i64, state: &str) -> Strin
         "ready" => "ready",
         "path" => "no_logs_path",
         "error" => "scan_error",
-        "cleanup" => "cleanup",
         _ => "unknown",
     };
     let _ = writeln!(
