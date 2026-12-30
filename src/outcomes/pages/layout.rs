@@ -1998,6 +1998,7 @@ fn replay_transition_binding() {
     let raids =
         crate::logs::scan(std::path::Path::new(&std::env::var_os("EFT_LOGS").unwrap())).unwrap();
     let raid = crate::outcomes::matching_raid(&raids, end).expect("one matching raid");
+    assert_eq!(raid.map, "labyrinth");
     unsafe {
         RoInitialize(RO_INIT_MULTITHREADED).unwrap();
     }
