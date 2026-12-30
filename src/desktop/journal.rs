@@ -725,8 +725,8 @@ impl Journal {
                     show_message(
                         window,
                         text(
-                            "Tarkov Stats\nNamsr · tarkovstats.ru\n\nРейды и время — локальные логи игры и экраны итогов. ≈ означает оценку по логам, включая возможное наблюдение. Имена и попадания распознаются локально и могут содержать ошибки.\n\nМиниатюры карт — Tarkov.dev / The Hideout · CC BY-NC-SA 4.0.",
-                            "Tarkov Stats\nNamsr · tarkovstats.ru\n\nLocal game logs and results screens. ≈ marks log estimates that may include spectating. Names and hits are read locally and can contain errors.\n\nMap thumbnails — Tarkov.dev / The Hideout · CC BY-NC-SA 4.0.",
+                            "Tarkov Stats\nNamsr · tarkovstats.ru\n\nРейды и время — локальные логи игры и экраны итогов. ≈ означает оценку по логам, включая возможное наблюдение. Имена и попадания распознаются локально и могут содержать ошибки.\n\nКод проекта — MIT. Сторонние материалы — отдельно.\n\n11 миниатюр из SVG-карт The Hideout (Tarkov.dev): уменьшены, цвета приглушены. CC BY-NC-SA 4.0.\nhttps://github.com/the-hideout/tarkov-dev-svg-maps\nhttps://creativecommons.org/licenses/by-nc-sa/4.0/\n\nЛедокол и Лабиринт — отдельные растровые тайлы Tarkov.dev, лицензия SVG-атласа не подтверждает права на них. Подробные источники и лицензия: Map-Thumbnails-License.md.",
+                            "Tarkov Stats\nNamsr · tarkovstats.ru\n\nLocal game logs and results screens. ≈ marks log estimates that may include spectating. Names and hits are read locally and can contain errors.\n\nProject code — MIT. Third-party materials have separate terms.\n\n11 thumbnails adapted from The Hideout SVG maps (Tarkov.dev): reduced and desaturated. CC BY-NC-SA 4.0.\nhttps://github.com/the-hideout/tarkov-dev-svg-maps\nhttps://creativecommons.org/licenses/by-nc-sa/4.0/\n\nIcebreaker and Labyrinth are separate Tarkov.dev raster tiles, the SVG atlas license does not establish their rights. Detailed sources and license: Map-Thumbnails-License.md.",
                         ),
                         MB_ICONINFORMATION,
                     );
