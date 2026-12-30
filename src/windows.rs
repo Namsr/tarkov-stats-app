@@ -156,21 +156,21 @@ pub fn watch_preference() -> Option<bool> {
 }
 
 pub fn sync_enabled() -> bool {
-    setting_flag(w!("SyncConsentV2")).unwrap_or(false)
+    setting_flag(w!("SyncConsentV3")).unwrap_or(false)
 }
 
 pub fn sharing_prompt_pending() -> bool {
     setting_flag(w!("SyncEnabled")).unwrap_or(false)
-        && !setting_flag(w!("SyncPromptedV2")).unwrap_or(false)
+        && !setting_flag(w!("SyncPromptedV3")).unwrap_or(false)
         && !sync_enabled()
 }
 
 pub fn sharing_prompt_done() {
-    write_flag(w!("SyncPromptedV2"), true);
+    write_flag(w!("SyncPromptedV3"), true);
 }
 
 pub fn save_sync(enabled: bool) -> bool {
-    write_flag(w!("SyncConsentV2"), enabled)
+    write_flag(w!("SyncConsentV3"), enabled)
 }
 
 pub const RETENTION_DAYS: [u32; 4] = [3, 7, 14, 30];
@@ -316,7 +316,7 @@ pub fn start_uninstaller(path: PathBuf) -> bool {
     };
     Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-            "Wait-Process -Id ([int]$env:TARKOV_STATS_EXIT_PID) -ErrorAction SilentlyContinue; Start-Process -FilePath $env:TARKOV_STATS_UNINSTALLER -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART'"])
+            "Wait-Process -Id ([int]$env:TARKOV_STATS_EXIT_PID) -ErrorAction SilentlyContinue; Start-Process -FilePath $env:TARKOV_STATS_UNINSTALLER -ArgumentList '/SILENT','/ASKDATA=1','/NORESTART'"])
         .env("TARKOV_STATS_EXIT_PID", std::process::id().to_string())
         .env("TARKOV_STATS_UNINSTALLER", path)
         .env_remove(crate::TOKEN_ENV)

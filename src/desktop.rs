@@ -3,6 +3,8 @@ use calendar::*;
 mod journal;
 mod navigation;
 mod scroll;
+mod settings;
+use settings::SettingsLayout;
 mod support;
 mod update;
 use journal::*;
@@ -100,9 +102,8 @@ impl Stats {
                         match side.as_str() {
                             "PMC" | "BEAR" | "USEC" => self.kd_pmc += 1,
                             "SCAV" | "BOSS" | "SNIPER" | "RAIDER" | "ROGUE" | "GUARD"
-                            | "CULTIST" | "UNTAR" | "BLACK_DIVISION" | "INFECTED" | "GOON" => {
-                                self.kd_other += 1
-                            }
+                            | "CULTIST" | "UNTAR" | "BLACK_DIVISION" | "INFECTED" | "GOON"
+                            | "SMUGGLER" | "RUAF" => self.kd_other += 1,
                             _ => {}
                         }
                     }
@@ -259,11 +260,9 @@ const BORDERLESS: u16 = 133;
 
 const TO_TRAY: u16 = 134;
 const NOTIFY_SAVED: u16 = 135;
-const QUIETER: u16 = 136;
+const VOLUME: u16 = 136;
 const TEST_SOUND: u16 = 137;
-const LOUDER: u16 = 138;
-const DELETE_SHARED: u16 = 139;
-const SHARE_DELETE_COMPLETE: u32 = WM_APP + 93;
+const VOLUME_LABEL: u16 = 138;
 const BACK: u16 = 119;
 const RAID_TAB: u16 = 995;
 const PREV: u16 = 120;
@@ -382,7 +381,7 @@ struct Journal {
     all_days: HWND,
     profile: HWND,
     calendar: Vec<HWND>,
-    setting_buttons: [HWND; 18],
+    setting_buttons: [HWND; 16],
     english: HWND,
     kills_tab: HWND,
     stats_tab: HWND,
@@ -486,10 +485,7 @@ pub fn run(
     if !demo && visible && crate::windows::sharing_prompt_pending() {
         let reply = show_message(
             ptr::null_mut(),
-            text(
-                "Передавать статистику новых рейдов (карты, время, режим, соло или группа, исход, опыт по категориям, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
-                "Share statistics for new raids (maps, time, mode, solo or party, outcomes, XP breakdown, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
-            ),
+            sharing_terms(),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         );
         crate::windows::sharing_prompt_done();
@@ -617,6 +613,18 @@ pub fn run(
                 continue;
             }
             if message.message == WM_KEYDOWN {
+                if GetDlgCtrlID(message.hwnd) == VOLUME as i32 && matches!(message.wParam, 13 | 27)
+                {
+                    if message.wParam == 27 {
+                        UI.with(|ui| {
+                            if let Some(j) = ui.borrow().as_ref() {
+                                j.reset_volume();
+                            }
+                        });
+                    }
+                    native_focus(GetDlgItem(window, TEST_SOUND as i32));
+                    continue;
+                }
                 if message.wParam == 27
                     && UI.with(|ui| {
                         ui.borrow()
@@ -780,7 +788,7 @@ unsafe extern "system" fn handle_message(
     }
     if matches!(
         message,
-        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX
+        WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX
     ) {
         unsafe {
             let dc = wp as HDC;
@@ -956,8 +964,8 @@ unsafe extern "system" fn toggle_style(
             let title = String::from_utf16_lossy(&buffer[..n]);
             let hint = match GetDlgCtrlID(window) as u16 {
                 TO_TRAY => text("По крестику", "On window close"),
-                NOTIFY_SAVED => text("После сохранения", "After saving"),
-                AUTOSTART => text("Вместе с Windows", "At sign-in"),
+                NOTIFY_SAVED => text("Громкость · 5–100%", "Volume · 5–100%"),
+                AUTOSTART => text("При входе", "At sign-in"),
                 SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
                     1 => text("Предпросмотр без отправки данных", "Preview • no uploads"),
                     2 => text("Передача данных отключена", "Uploads disabled"),
@@ -1005,8 +1013,9 @@ unsafe extern "system" fn toggle_style(
             let focus = GetFocus() == window;
             fill(dc, &rect, PANEL);
             let font = SendMessageW(window, WM_GETFONT, 0, 0) as HFONT;
-            draw_text(dc, &title, 10, 1, font, TEXT, rect.right - 80);
-            draw_text(dc, hint, 10, 20, font, MUTED, rect.right - 80);
+            let top = (rect.bottom - 38) / 2;
+            draw_text(dc, &title, 10, top, font, TEXT, rect.right - 80);
+            draw_text(dc, hint, 10, top + 19, font, MUTED, rect.right - 80);
             let x = rect.right - 56;
             let y = (rect.bottom - 24) / 2;
             draw_switch(dc, x, y, on);
@@ -1341,18 +1350,10 @@ impl Journal {
             button(BORDERLESS, ""),
             button(TO_TRAY, ""),
             button(NOTIFY_SAVED, ""),
-            button(QUIETER, ""),
+            settings::volume_edit(window, instance),
             button(TEST_SOUND, ""),
-            button(LOUDER, ""),
-            button(
-                DELETE_SHARED,
-                text("Удалить данные с сайта", "Delete shared data"),
-            ),
-            button(
-                RESET_LAYOUT,
-                text("Сбросить калибровку", "Reset calibration"),
-            ),
-            button(SUPPORT, text("Диагностика…", "Diagnostics…")),
+            button(RESET_LAYOUT, ""),
+            button(SUPPORT, ""),
         ];
         let retention = child(
             window,
@@ -1426,6 +1427,7 @@ impl Journal {
             set_font(control, font);
         }
         unsafe {
+            SendMessageW(setting_buttons[12], EM_SETLIMITTEXT, 3, 0);
             for i in [0, 1, 3, 6, 7, 8, 9, 10, 11] {
                 SetWindowSubclass(setting_buttons[i], Some(toggle_style), 1, 0);
             }
@@ -1555,6 +1557,7 @@ impl Journal {
             bold: face(31, 600, 2),
             title: face(34, 600, 2),
         };
+        ui.reset_volume();
         ui.setting_labels();
         ui.update_retention(if demo { 1 } else { saved_retention_index() });
         Ok(ui)
@@ -1566,127 +1569,11 @@ impl Journal {
     fn content_left(width: i32) -> i32 {
         Self::sidebar(width) + 16
     }
-    fn settings_panels(width: i32) -> [RECT; 3] {
-        let left = ((width - 720) / 2).max(16);
-        let right = width - left;
-        [(125, 259), (289, 578), (582, 650)].map(|(top, bottom)| RECT {
-            left,
-            top,
-            right,
-            bottom,
-        })
-    }
-
     fn layout(&self, window: HWND) {
         let (width, height) = size(window);
 
         self.layout_journal(width, height);
-        let [app, storage, actions] = Self::settings_panels(width);
-        place(self.season_picker, app.right - 128, 68, 128, 30);
-        let settings_width = app.right - app.left;
-        place(
-            self.setting_buttons[17],
-            storage.right - 317,
-            storage.top - 29,
-            120,
-            28,
-        );
-        place(
-            self.setting_buttons[16],
-            storage.right - 192,
-            storage.top - 29,
-            192,
-            28,
-        );
-        for (i, y) in [
-            (1, app.top + 46),
-            (6, storage.top + 2),
-            (7, storage.top + 43),
-            (8, storage.top + 84),
-            (9, storage.top + 125),
-            (3, storage.top + 166),
-        ] {
-            place(
-                self.setting_buttons[i],
-                app.left + 8,
-                y,
-                if i == 1 {
-                    settings_width - 218
-                } else {
-                    settings_width - 16
-                },
-                40,
-            );
-        }
-        place(
-            self.setting_buttons[15],
-            app.right - 210,
-            app.top + 49,
-            202,
-            34,
-        );
-        place(
-            self.setting_buttons[2],
-            app.right - 153,
-            app.top + 94,
-            65,
-            32,
-        );
-        let half = settings_width / 2;
-        place(
-            self.setting_buttons[0],
-            app.left + 8,
-            app.top + 3,
-            half - 12,
-            40,
-        );
-        place(
-            self.setting_buttons[10],
-            app.left + half + 4,
-            app.top + 3,
-            half - 12,
-            40,
-        );
-        place(
-            self.setting_buttons[11],
-            app.left + 8,
-            storage.top + 248,
-            settings_width - 212,
-            40,
-        );
-        for (i, x, w) in [(12, 202, 50), (13, 148, 74), (14, 70, 62)] {
-            place(
-                self.setting_buttons[i],
-                storage.right - x,
-                storage.top + 252,
-                w,
-                32,
-            );
-        }
-        place(self.english, app.right - 83, app.top + 94, 65, 32);
-
-        place(self.extra[5], (width - 54) / 2, actions.top + 27, 54, 34);
-        place(
-            self.retention,
-            storage.right - 153,
-            storage.top + 210,
-            135,
-            130,
-        );
-        place(
-            self.setting_buttons[4],
-            actions.left,
-            actions.top + 27,
-            183,
-            34,
-        );
-        place(
-            self.setting_buttons[5],
-            actions.right - 182,
-            actions.top + 27,
-            182,
-            34,
-        );
+        self.layout_settings(SettingsLayout::new(width, height));
         unsafe {
             let detail_width = dip(list_width_px(self.history));
             let compact = detail_width < 665;
@@ -1892,11 +1779,7 @@ impl Journal {
             for control in self.setting_buttons {
                 ShowWindow(
                     control,
-                    if self.settings_open
-                        && !(self.demo
-                            && (control == self.setting_buttons[4]
-                                || control == self.setting_buttons[15]))
-                    {
+                    if self.settings_open && !(self.demo && control == self.setting_buttons[4]) {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
@@ -1999,16 +1882,19 @@ impl Journal {
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
+        set_caption(self.setting_buttons[13], text("Тест", "Test"));
         set_caption(
-            self.setting_buttons[15],
-            text("Удалить данные с сайта", "Delete shared data"),
+            self.setting_buttons[14],
+            text("Сброс калибровки", "Reset calibration"),
         );
-        set_caption(self.setting_buttons[12], text("Тише", "Less"));
-        set_caption(
-            self.setting_buttons[13],
-            &format!("{} {}%", text("Тест", "Test"), self.volume),
-        );
-        set_caption(self.setting_buttons[14], text("Громче", "More"));
+        set_caption(self.setting_buttons[15], text("Диагностика", "Diagnostics"));
+        unsafe {
+            let label = GetDlgItem(GetParent(self.setting_buttons[12]), VOLUME_LABEL as i32);
+            set_caption(
+                label,
+                text("Громкость автоскрина, 5–100%", "Capture volume, 5–100%"),
+            );
+        }
         set_caption(self.setting_buttons[2], "RU");
         set_caption(self.english, "EN");
         unsafe {
@@ -2575,22 +2461,6 @@ impl Journal {
                 }
                 DAY_TIP if self.range.drag.is_some() => return Some(0),
                 DAY_TIP => self.day_tip(window, wp, lp != 0),
-                SHARE_DELETE_COMPLETE => {
-                    self.sync = crate::windows::sync_enabled();
-                    self.setting_labels();
-                    show_message(
-                        window,
-                        if wp != 0 {
-                            text("Данные на сайте удалены.", "Shared data deleted.")
-                        } else {
-                            text(
-                                "Не удалось подтвердить удаление. Обмен выключен; повторите позже.",
-                                "Deletion not confirmed. Sharing is off; try again later.",
-                            )
-                        },
-                        if wp != 0 { MB_OK } else { MB_OK | MB_ICONERROR },
-                    );
-                }
                 WM_TIMER if wp == KILL_TIMER => self.tick_kills(window),
                 WM_TIMER if wp == FILTER_TIMER => self.tick_filters(window),
                 WM_TIMER if wp == 4 => self.tick(window),
@@ -2638,7 +2508,15 @@ impl Journal {
                         self.period
                     });
                 }
+                WM_LBUTTONDOWN if GetFocus() == self.setting_buttons[12] => {
+                    self.commit_volume(window);
+                    native_focus(window);
+                    InvalidateRect(window, ptr::null(), 0);
+                }
                 WM_CLOSE => {
+                    if self.settings_open {
+                        self.commit_volume(window);
+                    }
                     if IsWindowVisible(window) != 0
                         && IsIconic(window) == 0
                         && self.fade_window(window, true)
@@ -2807,33 +2685,6 @@ impl Journal {
                             );
                         }
                     }
-                    (DELETE_SHARED, 0) if !self.demo => {
-                        if show_message(
-                            window,
-                            text(
-                                "Удалить ранее переданные данные этой установки и прекратить обмен? Локальный журнал останется.",
-                                "Delete this installation's shared data and stop sharing? Your local journal stays intact.",
-                            ),
-                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                        ) == IDYES
-                        {
-                            if crate::sync::begin_delete(&self.data) {
-                                self.sync = false;
-                                self.setting_labels();
-                                let data = self.data.clone();
-                                let handle = window as usize;
-                                std::thread::spawn(move || {
-                                    let ok = crate::sync::delete(&data);
-                                    PostMessageW(
-                                        handle as HWND,
-                                        SHARE_DELETE_COMPLETE,
-                                        usize::from(ok),
-                                        0,
-                                    );
-                                });
-                            }
-                        }
-                    }
                     (SYNC, 0) => {
                         if self.demo
                             || if self.sync {
@@ -2841,10 +2692,7 @@ impl Journal {
                             } else {
                                 show_message(
                                     window,
-                                    text(
-                                        "Передавать статистику новых рейдов (карты, время, режим, соло или группа, исход, опыт по категориям, уровень ЧВК, счётчики и боевые показатели без имён)? Случайный ID установки нужен для личного рейтинга. Переданные записи хранятся бессрочно. Рейды без согласия останутся на ПК; ранее согласованная очередь может возобновиться. В настройках можно отключить обмен или отдельно удалить данные с сайта.",
-                                        "Share statistics for new raids (maps, time, mode, solo or party, outcomes, XP breakdown, PMC level, counters and combat metrics without names)? A random installation identity enables your private ranking. Shared records are retained indefinitely. Previously unshared raids stay local; pending previously approved records may resume. You can stop sharing or separately delete shared data in Settings.",
-                                    ),
+                                    sharing_terms(),
                                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                                 ) == IDYES
                                     && crate::sync::enable(&self.data)
@@ -2875,8 +2723,21 @@ impl Journal {
                         self.show_page();
                         InvalidateRect(window, ptr::null(), 0);
                     }
-                    (TEST_SOUND, 0) => crate::chime::play(self.volume),
-                    (TO_TRAY | NOTIFY_SAVED | QUIETER | LOUDER, 0) => {
+                    (VOLUME, code) => {
+                        if code == EN_SETFOCUS as u16 {
+                            PostMessageW(self.setting_buttons[12], EM_SETSEL, 0, -1);
+                        } else if code == EN_KILLFOCUS as u16 {
+                            self.commit_volume(window);
+                        } else {
+                            return Some(0);
+                        }
+                        InvalidateRect(window, ptr::null(), 0);
+                    }
+                    (TEST_SOUND, 0) => {
+                        self.commit_volume(window);
+                        crate::chime::play(self.volume);
+                    }
+                    (TO_TRAY | NOTIFY_SAVED, 0) => {
                         let ok = match wp as u16 {
                             TO_TRAY => {
                                 let ok = self.demo
@@ -2886,22 +2747,10 @@ impl Journal {
                                 }
                                 ok
                             }
-                            NOTIFY_SAVED => {
+                            _ => {
                                 let ok = self.demo || crate::windows::save_notify(!self.notify);
                                 if ok {
                                     self.notify = !self.notify;
-                                }
-                                ok
-                            }
-                            _ => {
-                                let v = if wp as u16 == QUIETER {
-                                    self.volume.saturating_sub(5).max(5)
-                                } else {
-                                    (self.volume + 5).min(100)
-                                };
-                                let ok = self.demo || crate::windows::save_volume(v);
-                                if ok {
-                                    self.volume = v;
                                 }
                                 ok
                             }
@@ -2978,6 +2827,16 @@ impl Journal {
                     }
                     (SUPPORT, 0) => support::show(self, window),
                     (RESET_LAYOUT, 0) => {
+                        if show_message(
+                            window,
+                            text(
+                                "Сбросить калибровку распознавания?\n\nДелайте это, только если OCR часто или сильно ошибается. После следующего рейда приложение заново определит расположение полей. История сохранится.",
+                                "Reset recognition calibration?\n\nOnly reset if OCR makes frequent or significant errors. The next raid will recalibrate the layout. Your journal will be kept.",
+                            ),
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                        ) != IDYES {
+                            return Some(0);
+                        }
                         if self.demo || crate::outcomes::reset_calibration() {
                             show_message(
                                 window,
@@ -3087,8 +2946,8 @@ impl Journal {
                             let answer = show_message(
                                 window,
                                 text(
-                                    "Удалить Tarkov Stats и его ярлыки? Локальный журнал рейдов останется на этом ПК.",
-                                    "Uninstall Tarkov Stats and its shortcuts? Your local raid journal will stay on this PC.",
+                                    "Удалить Tarkov Stats и его ярлыки? Далее можно будет выбрать, сохранить ли журнал и данные на этом ПК.",
+                                    "Uninstall Tarkov Stats and its shortcuts? You can choose whether to keep local data in the next step.",
                                 ),
                                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
                             );
@@ -3379,26 +3238,31 @@ impl Journal {
                         .position(|&value| value == 0)
                         .unwrap_or(buffer.len());
                     let value = String::from_utf16_lossy(&buffer[..end]);
-                    let rect = bounds;
-                    draw_text(
-                        canvas,
-                        &value,
-                        rect.left + 8,
-                        rect.top + (rect.bottom - rect.top - 18).max(0) / 2,
-                        match item.CtlID as u16 {
-                            SITE => self.heading,
-                            HOME | PROFILE | QUIETER | LOUDER | TEST_SOUND => self.small,
-                            _ => self.font,
-                        },
-                        if item.CtlID == u32::from(UNINSTALL) {
-                            0xaeb4f3
-                        } else if item.itemState & ODS_DISABLED == 0 {
-                            TEXT
-                        } else {
-                            MUTED
-                        },
-                        rect.right - rect.left - if item.CtlID == u32::from(SITE) { 9 } else { 14 },
-                    );
+                    let color = if id == UNINSTALL {
+                        0xaeb4f3
+                    } else if item.itemState & ODS_DISABLED == 0 {
+                        TEXT
+                    } else {
+                        MUTED
+                    };
+                    let font = match id {
+                        SITE => self.heading,
+                        HOME | PROFILE | TEST_SOUND | SUPPORT | RESET_LAYOUT => self.small,
+                        _ => self.font,
+                    };
+                    if matches!(id, TEST_SOUND | SUPPORT | RESET_LAYOUT | QUIT | UNINSTALL) {
+                        canvas.text(&value, bounds, font, color, true);
+                    } else {
+                        draw_text(
+                            canvas,
+                            &value,
+                            bounds.left + 8,
+                            bounds.top + (bounds.bottom - bounds.top - 18).max(0) / 2,
+                            font,
+                            color,
+                            bounds.right - bounds.left - if id == SITE { 9 } else { 14 },
+                        );
+                    }
                     return Some(1);
                 }
                 _ => return None,
@@ -3535,20 +3399,6 @@ impl Journal {
             let draw = |value: &str, x, y, font, color, max_width| {
                 draw_text(dc, value, x, y, font, color, max_width)
             };
-            let box_at = |left, top, right, bottom| {
-                rounded(
-                    dc,
-                    RECT {
-                        left,
-                        top,
-                        right,
-                        bottom,
-                    },
-                    PANEL,
-                    BORDER,
-                    12,
-                );
-            };
             let rule = |left, top, right, bottom| {
                 fill(
                     dc,
@@ -3577,82 +3427,7 @@ impl Journal {
             }
 
             if self.settings_open {
-                let [app, storage, actions] = Self::settings_panels(width);
-                let full = app.right - app.left;
-                draw(
-                    text("Настройки", "Settings"),
-                    app.left,
-                    64,
-                    self.title,
-                    TEXT,
-                    full - 85,
-                );
-                if width >= 630 {
-                    draw(
-                        &format!("v{}", env!("CARGO_PKG_VERSION")),
-                        272,
-                        16,
-                        self.small,
-                        MUTED,
-                        64,
-                    );
-                }
-                draw(
-                    text("Начало сезона", "Season start"),
-                    app.right - 243,
-                    74,
-                    self.small,
-                    MUTED,
-                    111,
-                );
-                for (rect, name) in [
-                    (app, text("ПРИЛОЖЕНИЕ", "APPLICATION")),
-                    (storage, text("РЕЙДЫ И ДАННЫЕ", "RAIDS AND DATA")),
-                ] {
-                    draw(name, rect.left, rect.top - 22, self.small, MUTED, full);
-                    box_at(rect.left, rect.top, rect.right, rect.bottom);
-                    for y in if rect.top == app.top {
-                        vec![rect.top + 44, rect.top + 88]
-                    } else {
-                        (1..=6).map(|i| rect.top + 41 * i + 1).collect()
-                    } {
-                        rule(rect.left + 18, y, rect.right - 18, y + 1);
-                    }
-                }
-                draw(
-                    text("Язык интерфейса", "Interface language"),
-                    app.left + 18,
-                    app.top + 100,
-                    self.font,
-                    TEXT,
-                    full - 185,
-                );
-                draw(
-                    text("Срок хранения логов", "Keep log files for"),
-                    storage.left + 18,
-                    storage.top + 216,
-                    self.font,
-                    if self.cleanup { TEXT } else { MUTED },
-                    full - 185,
-                );
-                draw(
-                    if self.demo {
-                        text(
-                            "В предпросмотре настройки не сохраняются.",
-                            "Preview changes apply only to this window.",
-                        )
-                    } else {
-                        text(
-                            "После удаления приложения журнал останется на компьютере.",
-                            "Uninstalling keeps the journal on this computer.",
-                        )
-                    },
-                    actions.left,
-                    actions.top + 4,
-                    self.small,
-                    MUTED,
-                    full,
-                );
+                self.paint_settings(dc, SettingsLayout::new(width, height));
             } else if let Some(i) = self.position() {
                 if self.raids[self.entries[i]].arena.is_some() {
                     self.paint_arena(dc, width, i);
@@ -4271,4 +4046,11 @@ mod dashboard_tests {
         });
         assert_eq!(duration_label(&row), "01:25");
     }
+}
+
+fn sharing_terms() -> &'static str {
+    text(
+        "Включить обмен для новых рейдов?\n\nСайт хранит отправленные записи бессрочно. Удалить их через приложение или API нельзя. Отключение обмена остановит дальнейшую отправку. При повторном включении ранее согласованная очередь может отправиться. Рейды за время паузы останутся на ПК.\n\nПередаются карта, время, режим, роль, соло или группа, исход, общий и боевой опыт, уровень ЧВК, боевые показатели без имён, версии приложения и OCR, полнота распознавания. Для личного рейтинга используется случайный ID установки.",
+        "Share new raids?\n\nThe website keeps submitted records indefinitely. You cannot delete them through the app or API. Turning off sharing stops further uploads. If you turn it back on, previously approved queued raids may be sent. Raids played while sharing was off stay on this PC.\n\nShared data includes map, time, mode, role, solo or party, outcome, total and combat XP, PMC level, combat metrics without names, app and OCR versions and recognition coverage. A random installation ID enables your private ranking.",
+    )
 }

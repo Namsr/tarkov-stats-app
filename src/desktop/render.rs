@@ -118,6 +118,12 @@ struct Surface {
     brush: ID2D1SolidColorBrush,
     maps: RefCell<HashMap<usize, ID2D1Bitmap>>,
 }
+enum TextAnchor {
+    Default,
+    InkCenter,
+    Baseline(i32),
+}
+
 pub struct Canvas {
     destination: HDC,
     rect: RECT,
@@ -254,10 +260,13 @@ impl Canvas {
         &self.surface.brush
     }
     pub fn day_number(&self, value: &str, r: RECT, font: HFONT, c: u32) {
-        self.draw_layout(value, r, font, c, true, true);
+        self.draw_layout(value, r, font, c, true, TextAnchor::InkCenter);
     }
     pub fn text(&self, value: &str, r: RECT, font: HFONT, c: u32, center: bool) {
-        self.draw_layout(value, r, font, c, center, false);
+        self.draw_layout(value, r, font, c, center, TextAnchor::Default);
+    }
+    pub fn baseline_text(&self, value: &str, r: RECT, font: HFONT, c: u32, baseline: i32) {
+        self.draw_layout(value, r, font, c, false, TextAnchor::Baseline(baseline));
     }
     fn draw_layout(
         &self,
@@ -266,7 +275,7 @@ impl Canvas {
         font: HFONT,
         c: u32,
         center: bool,
-        ink_center: bool,
+        anchor: TextAnchor,
     ) {
         if r.right <= r.left || value.is_empty() {
             return;
@@ -302,7 +311,17 @@ impl Canvas {
             origin.X = (r.left - self.left) as f32;
             origin.Y = (r.top - self.top) as f32;
             unsafe {
-                if ink_center && let Ok(bounds) = layout.GetOverhangMetrics() {
+                // Fallback glyphs such as ≥ and ≈ can change a line's ascent.
+                if let TextAnchor::Baseline(y) = anchor {
+                    let mut line = [DWRITE_LINE_METRICS::default()];
+                    let mut count = 0;
+                    if layout.GetLineMetrics(Some(&mut line), &mut count).is_ok() && count == 1 {
+                        origin.Y = (y - self.top) as f32 - line[0].baseline;
+                    }
+                }
+                if matches!(anchor, TextAnchor::InkCenter)
+                    && let Ok(bounds) = layout.GetOverhangMetrics()
+                {
                     // Align the actual digit outlines, excluding side bearings and line leading.
                     origin.X += (bounds.left - bounds.right) * 0.5;
                     origin.Y += (bounds.top - bounds.bottom) * 0.5;

@@ -3,7 +3,7 @@
 #else
 #define AppName "Tarkov Stats"
 #endif
-#define AppVersion "0.5.0"
+#define AppVersion "0.6.0"
 #ifdef Preview
 #define SettingsKey "Software\TarkovStatsWizardPreview"
 #else
@@ -75,8 +75,8 @@ russian.CaptionOCR=Распознавать данные рейда (выжив�
 english.CaptionOCR=Read raid data (survival, kills, statistics)
 russian.Combat=Распознавать имена, оружие и дистанцию
 english.Combat=Read names, weapons and kill distances
-russian.Capture=После рейда захват окна игры работает до 90 секунд даже после Alt+Tab. Приложение запросит у Windows разрешение скрыть жёлтую рамку.
-english.Capture=The game window can be captured for up to 90 seconds after a raid, even after Alt+Tab. The app will ask Windows to hide the yellow border.
+russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. Windows может запросить разрешение скрыть рамку.
+english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
 russian.Sharing=Обмен статистикой с сайтом
 english.Sharing=Share raid statistics with the website
 russian.Local=При первом включении приложение запросит согласие. Без него журнал останется на ПК.
@@ -85,6 +85,11 @@ russian.RemoveLogs=Удалять импортированные логи Tarkov
 english.RemoveLogs=Delete imported Tarkov logs after the game exits
 russian.Days=Срок хранения логов в днях
 english.Days=Log retention in days
+
+russian.ClearData=Удалить с этого ПК журнал рейдов, настройки, калибровку, тестовые снимки и логи Tarkov Stats?%n%nОтменить это действие нельзя. Логи игры, отдельные резервные копии и уже отправленные данные сохранятся.%n%nНажмите «Нет», чтобы оставить журнал на ПК.
+english.ClearData=Delete the local journal, preferences, calibration, test captures and Tarkov Stats logs?%n%nThis cannot be undone. Game logs, separate backups and previously shared data will be kept.%n%nChoose No to keep the journal on this PC.
+russian.DataLeft=Не все данные удалось удалить. Проверьте папку TarkovStatsApp в LocalAppData.
+english.DataLeft=Some files could not be removed. Check the TarkovStatsApp folder in LocalAppData.
 
 [Tasks]
 Name: "watchgame"; Description: "{cm:WatchGame}"; GroupDescription: "{cm:StartupGroup}"
@@ -109,8 +114,8 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetail
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "BackgroundOCR"; ValueData: "{code:Choice|2}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless"; ValueData: "{code:Choice|3}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncEnabled"; ValueData: "{code:Choice|4}"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncPromptedV2"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncConsentV2"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings and NoSharing
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncPromptedV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncConsentV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings and NoSharing
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CleanupEnabled"; ValueData: "{code:Choice|5}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RetentionDays"; ValueData: "{code:Choice|6}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
@@ -118,6 +123,7 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "WatchGame"; 
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "Language"; ValueData: "{cm:AppLanguage}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
 
 [Run]
+Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--initialize-journal"; Flags: waituntilterminated runhidden; Check: FreshSettings
 Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--request-borderless"; Check: WantBorder; Flags: waituntilterminated skipifsilent
 Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--watch-game"; Tasks: watchgame; Flags: nowait runhidden skipifsilent
 Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: postinstall nowait skipifsilent
@@ -368,14 +374,15 @@ begin
 
   Prefs := CreateCustomPage(LogsPage.ID, CustomMessage('Privacy'), CustomMessage('Choices'));
   Recognition := OptionBox('CaptionOCR', 0, 0);
-  Recognition.Checked := ReadChoice('RaidOCR') or ReadChoice('CombatOCR');
+  Recognition.Checked := (not RegValueExists(HKCU, '{#SettingsKey}', 'RaidOCR') and
+    not RegValueExists(HKCU, '{#SettingsKey}', 'CombatOCR')) or ReadChoice('RaidOCR') or ReadChoice('CombatOCR');
   Details := OptionBox('Combat', 20, 23);
   if RegQueryDWordValue(HKCU, '{#SettingsKey}', 'CombatDetails', Existing) then
     IncludeDetails := Existing = 1
-  else IncludeDetails := not Recognition.Checked or ReadChoice('CombatOCR');
+  else IncludeDetails := not RegValueExists(HKCU, '{#SettingsKey}', 'CombatOCR') or ReadChoice('CombatOCR');
   Note('Capture', 48, 52);
   Sharing := OptionBox('Sharing', 0, 105);
-  Sharing.Checked := ReadChoice('SyncConsentV2');
+  Sharing.Checked := ReadChoice('SyncConsentV3');
   Note('Local', 129, 32);
   Cleanup := OptionBox('RemoveLogs', 0, 163);
   Cleanup.Checked := ReadChoice('CleanupEnabled');
@@ -463,3 +470,86 @@ function WatchValue(Param: String): String;
 begin
   if WatchDisabled() then Result := '0' else Result := '1';
 end;
+
+#ifndef Preview
+// Uninstall only the known files in our own private directory. Never follow
+// directory junctions, the game's LogsPath, or user-created backup folders.
+function FileAttrs(Path: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall uninstallonly';
+
+function LocalDirectory(const Path: String): Boolean;
+begin
+  Result := DirExists(Path) and ((FileAttrs(Path) and $400) = 0);
+end;
+
+procedure RemoveMatching(const Dir, Mask: String; var Failed: Boolean);
+var
+  Item: TFindRec;
+begin
+  if not LocalDirectory(Dir) then begin
+    if DirExists(Dir) then Failed := True;
+    Exit;
+  end;
+  if FindFirst(Dir + '\' + Mask, Item) then
+  try
+    repeat
+      if (Item.Attributes and $410) = 0 then
+        if not DeleteFile(Dir + '\' + Item.Name) then Failed := True;
+    until not FindNext(Item);
+  finally
+    FindClose(Item);
+  end;
+end;
+
+procedure ClearLocalJournal();
+var
+  Root, Images, Timing: String;
+  Failed: Boolean;
+  Item: TFindRec;
+begin
+  Root := ExpandConstant('{localappdata}\TarkovStatsApp');
+  Failed := False;
+  if LocalDirectory(Root) then begin
+    RemoveMatching(Root, 'journal.db', Failed);
+    if not Failed then begin
+      RemoveMatching(Root, 'journal.db-wal', Failed);
+      RemoveMatching(Root, 'journal.db-shm', Failed);
+      RemoveMatching(Root, 'journal.db-journal', Failed);
+    end;
+    RemoveMatching(Root, 'app-auth-v2.bin', Failed);
+    RemoveMatching(Root, 'ocr-layout-v1.json', Failed);
+    RemoveMatching(Root, 'autoscreen.log', Failed);
+    RemoveMatching(Root, 'autoscreen.previous.log', Failed);
+    Images := Root + '\Autoscreen';
+    RemoveMatching(Images, '*.png', Failed);
+    if LocalDirectory(Images) and FindFirst(Images + '\timing-*', Item) then
+    try
+      repeat
+        Timing := Images + '\' + Item.Name;
+        if LocalDirectory(Timing) then begin
+          RemoveMatching(Timing, 'frame-*.png', Failed);
+          RemoveMatching(Timing, 'frames.csv', Failed);
+          RemoveDir(Timing);
+        end;
+      until not FindNext(Item);
+    finally
+      FindClose(Item);
+    end;
+    if LocalDirectory(Images) then RemoveDir(Images);
+    RemoveMatching(Root + '\Updates', 'Setup-v*.exe', Failed);
+    if LocalDirectory(Root + '\Updates') then RemoveDir(Root + '\Updates');
+    RemoveDir(Root);
+  end else if DirExists(Root) then Failed := True;
+  if RegKeyExists(HKCU, '{#SettingsKey}') then
+    if not RegDeleteKeyIncludingSubkeys(HKCU, '{#SettingsKey}') then Failed := True;
+  if Failed then MsgBox(CustomMessage('DataLeft'), mbError, MB_OK);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep <> usPostUninstall then Exit;
+  if UninstallSilent and (ExpandConstant('{param:ASKDATA|0}') <> '1') then Exit;
+  if MsgBox(CustomMessage('ClearData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    ClearLocalJournal();
+end;
+#endif

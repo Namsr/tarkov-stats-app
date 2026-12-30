@@ -253,10 +253,70 @@ fn grouped(n: u32) -> String {
         format!("{} {:03}", grouped(n / 1000), n % 1000)
     }
 }
+fn faction_label(f: &str) -> &str {
+    match f {
+        "SCAV" => text("Дикий", "Scav"),
+        "PMC" => text("ЧВК", "PMC"),
+        "GUARD" => text("Свита", "Guard"),
+        "BOSS" => text("Босс", "Boss"),
+        "RAIDER" => text("Рейдер", "Raider"),
+        "ROGUE" => text("Отступник", "Rogue"),
+        "CULTIST" => text("Сектант", "Cultist"),
+        "SNIPER" => text("Снайпер", "Sniper"),
+        "GOON" => text("Головорез", "Goon"),
+        "INFECTED" => text("Заражённый", "Infected"),
+        "BLACK_DIVISION" => "Black Division",
+        "RUAF" => text("ВС РФ", "RUAF"),
+        "EVENT" => text("Событие", "Event"),
+        "SMUGGLER" => text("Курьер", "Smuggler"),
+        "UNKNOWN" => "—",
+        v => v,
+    }
+}
+
+fn killer_label(c: &crate::combat::Stats) -> Option<String> {
+    let name = c.killer.as_ref()?;
+    let role = c
+        .killer_type
+        .as_deref()
+        .map(faction_label)
+        .unwrap_or(text("Тип неизвестен", "Unknown type"));
+    let estimate = if c.killer_type.is_some() && !c.killer_matched {
+        "≈ "
+    } else {
+        ""
+    };
+    Some(format!("{name}  ·  {estimate}{role}"))
+}
+
 fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
     let mut rows = Vec::new();
     let mut xp = Vec::new();
     let c = r.combat.as_ref();
+    if let Some(c) = c.filter(|_| r.outcome.as_deref() == Some("killed")) {
+        if let Some(name) = &c.killer {
+            rows.push((text("Убийца", "Killed by").into(), name.clone()));
+            let label = if c.killer_matched {
+                text("Тип по списку", "Type from list")
+            } else {
+                text("Предполагаемый тип", "Estimated type")
+            };
+            rows.push((
+                label.into(),
+                c.killer_type
+                    .as_deref()
+                    .map(faction_label)
+                    .unwrap_or(text("Неизвестен", "Unknown"))
+                    .into(),
+            ));
+        }
+        if c.fatal_hit.is_some() {
+            rows.push((
+                text("Смертельное попадание", "Fatal hit").into(),
+                crate::combat::body_label(c.fatal_hit.as_deref()).into(),
+            ));
+        }
+    }
     let inferred = c.is_some_and(|s| s.headshots.is_none() && s.head_kills().is_some());
     for (name, n) in [
         (
@@ -313,12 +373,6 @@ fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
             rows.push((
                 text("Дистанция", "Distance").into(),
                 format!("{} {}", grouped(v), text("м", "m")),
-            ));
-        }
-        if r.outcome.as_deref() == Some("killed") && c.fatal_hit.is_some() {
-            rows.push((
-                text("Смертельное попадание", "Fatal hit").into(),
-                crate::combat::body_label(c.fatal_hit.as_deref()).into(),
             ));
         }
         for &(key, ru, en) in crate::combat::EXTRA_STATS {
@@ -1277,26 +1331,29 @@ impl Journal {
         } else {
             &[0, 1, 2, 3, 4, 5][..]
         };
+        let cols = if compact || arena { 2 } else { 3 };
+        let step = (area - 16) / cols;
+        // A long duration should not shift one value off the common baseline.
+        let value_font =
+            if compact || step < 143 || visible.iter().any(|&i| metrics[i].1.chars().count() > 7) {
+                self.heading
+            } else {
+                self.bold
+            };
         for (i, &index) in visible.iter().enumerate() {
             let (k, v) = &metrics[index];
-            let cols = if compact || arena { 2 } else { 3 };
-            let step = (area - 16) / cols;
             let x = split + 12 + (i as i32 % cols) * step;
             let y = if compact {
-                181 + i as i32 / cols * 46
+                181 + i as i32 / cols * 44
             } else {
                 186 + i as i32 / cols * 62
             };
             draw(k, x, y, self.small, MUTED, step);
-            draw(
+            let top = y + if compact { 18 } else { 20 };
+            dc.baseline_text(
                 v,
-                x,
-                y + 20,
-                if step < 143 || v.len() > 7 {
-                    self.heading
-                } else {
-                    self.bold
-                },
+                rect(x, top, x + step, top + 44),
+                value_font,
                 if i == 1 && self.mode != ARENA && s.wins + s.losses > 0 {
                     if s.wins > s.losses {
                         MINT
@@ -1308,13 +1365,13 @@ impl Journal {
                 } else {
                     TEXT
                 },
-                step,
+                top + if value_font == self.heading { 17 } else { 31 },
             );
         }
         if !arena {
             let x = split + 12;
             let col = (area - 16) / 2;
-            let y = if compact { 326 } else { 310 };
+            let y = if compact { 313 } else { 310 };
             for (i, (caption, count)) in [
                 (text("K/D ЧВК", "PMC K/D"), s.kd_pmc),
                 (text("K/D не ЧВК", "Other K/D"), s.kd_other),
@@ -1328,25 +1385,31 @@ impl Journal {
                     format!("{:.2}", count as f64 / s.kd_deaths as f64)
                 };
                 let left = x + i as i32 * col;
-                if col < 149 {
-                    draw(caption, left, 314, self.small, MUTED, col);
+                if compact {
+                    draw(caption, left, y, self.small, MUTED, col);
                     draw(
                         &v,
                         left,
-                        332,
+                        y + 18,
                         self.heading,
                         if i == 0 { MINT } else { ORANGE },
                         col,
                     );
                 } else {
-                    draw(caption, left, y, self.small, MUTED, 91);
-                    draw(
+                    let baseline = y + 14;
+                    dc.baseline_text(
+                        caption,
+                        rect(left, y, left + 81, y + 24),
+                        self.small,
+                        MUTED,
+                        baseline,
+                    );
+                    dc.baseline_text(
                         &v,
-                        left + 89,
-                        y - 1,
+                        rect(left + 89, y, left + col, y + 24),
                         self.heading,
                         if i == 0 { MINT } else { ORANGE },
-                        col - 89,
+                        baseline,
                     );
                 }
             }
@@ -1595,6 +1658,25 @@ impl Journal {
             })
             .unwrap_or_default();
         let c = r.combat.as_ref();
+        if r.outcome.as_deref() == Some("killed")
+            && let Some(s) = c
+            && let Some(mut killer) = killer_label(s)
+        {
+            if a >= 680
+                && let Some(part) = s.fatal_hit.as_deref()
+            {
+                killer.push_str("  ·  ");
+                killer.push_str(crate::combat::body_label(Some(part)));
+            }
+            draw(
+                &format!("{}  {killer}", text("Убийца", "Killed by")),
+                0,
+                70,
+                self.font,
+                RED,
+                a - 182,
+            );
+        }
         let party = match r.in_party {
             Some(true) => text("В группе", "Party"),
             Some(false) => text("Соло", "Solo"),
@@ -1761,6 +1843,13 @@ impl Journal {
                     let y = 331 + i as i32 * 30;
                     let vv = if value.is_empty() {
                         0
+                    } else if j == 0
+                        && offset == 0
+                        && i < 3
+                        && r.outcome.as_deref() == Some("killed")
+                        && c.is_some_and(|s| s.killer.is_some())
+                    {
+                        (width - 171).clamp(125, 196)
                     } else if value.chars().count() > 12 {
                         145
                     } else {
@@ -1807,23 +1896,15 @@ impl Journal {
                 ),
             ];
             for (i, (k, v)) in metrics.iter().enumerate() {
-                let l = i as i32 * a / 4;
-                draw(
-                    k,
-                    l,
-                    if a < 680 { 289 } else { 304 },
-                    self.small,
-                    MUTED,
-                    a / 4,
-                );
-                let d = if a < 680 { 0 } else { [72, 73, 45, 82][i] };
-                draw(
+                let left = i as i32 * a / 4;
+                let width = (i as i32 + 1) * a / 4 - left;
+                draw(k, left, 289, self.small, MUTED, width);
+                dc.baseline_text(
                     v,
-                    l + d,
-                    if a < 680 { 308 } else { 300 },
+                    rect(x + left, 308, x + left + width, 338),
                     self.heading,
                     TEXT,
-                    a / 4 - d,
+                    325,
                 );
             }
             if let Some(c) = c.filter(|c| !c.victims.is_empty()) {
@@ -1888,14 +1969,7 @@ impl Journal {
                         .filter(|i| *i > 0)
                         .unwrap_or(j as u32 + 1);
                     let number = number.to_string();
-                    let faction = match f.as_str() {
-                        "SCAV" => text("Дикий", "Scav"),
-                        "PMC" => text("ЧВК", "PMC"),
-                        "GUARD" => text("Свита", "Guard"),
-                        "BOSS" => text("Босс", "Boss"),
-                        "UNKNOWN" => "—",
-                        v => v,
-                    };
+                    let faction = faction_label(f);
                     let time = k
                         .and_then(|v| v.elapsed)
                         .map(|n| precise(n.into()))

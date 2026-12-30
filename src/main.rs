@@ -225,7 +225,11 @@ fn rows_selected(db: &Connection, pending: bool, sharing: bool) -> rusqlite::Res
                 screen_seconds: row.get(15)?,
                 combat: row
                     .get::<_, Option<String>>(13)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
+                    .and_then(|s| serde_json::from_str::<combat::Stats>(&s).ok())
+                    .map(|mut stats| {
+                        stats.resolve_npcs();
+                        stats
+                    }),
                 mode: row.get(8)?,
                 in_party: row.get(16)?,
                 preparation: row.get(9)?,
@@ -342,6 +346,7 @@ async fn main() {
 }
 
 fn run() -> Result<(), &'static str> {
+    let mut initialize_only = false;
     let mut demo_mode = false;
     let mut preview = None;
     let mut arena_root = None;
@@ -370,6 +375,7 @@ fn run() -> Result<(), &'static str> {
                 ));
                 demo_mode = true;
             }
+            Some("--initialize-journal") => initialize_only = true,
             Some("--demo") => demo_mode = true,
             Some("--background" | "--no-browser") => visible = false,
             Some("--watch-game") => {
@@ -461,6 +467,10 @@ fn run() -> Result<(), &'static str> {
             "Could not initialize the journal.",
         )
     })?;
+    // Setup records the first import boundary even if the journal stays closed.
+    if initialize_only {
+        return Ok(());
+    }
     if !demo_mode
         && preview.is_none()
         && let Some(start) = start
@@ -489,7 +499,7 @@ fn run() -> Result<(), &'static str> {
              progress:Some(combat::Progress{level:23,total:685693,remaining:55457,before_bp:2539,after_bp:3465}),
              xp_parts:[("combat",2782),("eliminations",1530),("headshots",962),("streak",252),("heavy_damage",38),("exploration",300),("exit",300),("healing",248),("treatment",166),("food",13),("bonus_pct",12)].into_iter().map(|(k,v)|(k.to_owned(),v)).collect(),
              victims:vec!["BEAR".into(),"SCAV".into()],
-             details:[("North_7",164,"head","4"),("Степан Тихий",500,"right_arm","7.9")].into_iter().enumerate().map(|(i,(name,time,hit,distance))|combat::Kill{index:i as u32+1,name:Some(name.into()),weapon:Some("HK 417A2".into()),elapsed:Some(time),hit:Some(hit.into()),distance:Some(distance.into())}).collect(),..Default::default()};
+             details:[("North_7",164,"head","4"),("Степан Тихий",500,"right_arm","7.9")].into_iter().enumerate().map(|(i,(name,time,hit,distance))|combat::Kill{index:i as u32+1,faction:None,npc_id:None,name:Some(name.into()),weapon:Some("HK 417A2".into()),elapsed:Some(time),hit:Some(hit.into()),distance:Some(distance.into())}).collect(),..Default::default()};
              db.execute("INSERT INTO raid_combat VALUES ('demo-0',?1)",[serde_json::to_string(&stats).unwrap()])
          }).map_err(|_| {
             text(
