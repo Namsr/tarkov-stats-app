@@ -1,14 +1,27 @@
-Additional map thumbnails in extra.bgra are rendered from Tarkov.dev tiles.
-Icebreaker (helipad, rotated to fit the row) — https://maps.tarkov.dev/icebreaker/1_helipad/0/0/0.png
-Labyrinth — https://assets.tarkov.dev/maps/labyrinth/main/0/0/0.png
-Attribution and source metadata — https://github.com/the-hideout/tarkov-dev/blob/main/src/data/maps.json
-The license below covers the SVG atlas tiles.bgra. The two extra tiles are from a separate source.
+# Map thumbnail attribution
 
-The Hideout, Escape from Tarkov SVG Maps Project
-https://github.com/the-hideout/tarkov-dev-svg-maps
+## SVG map atlas (tiles.bgra)
 
-The thumbnail atlas consists of reduced and desaturated raster versions of
-the original maps. The thumbnails are licensed under CC BY-NC-SA 4.0.
+The Hideout — Escape from Tarkov SVG Maps Project
+Source: https://github.com/the-hideout/tarkov-dev-svg-maps/tree/5a8b6115d1c0cf56f2ebaac1a96fa5ae3074d178
+Project notices: https://github.com/the-hideout/tarkov-dev-svg-maps/blob/5a8b6115d1c0cf56f2ebaac1a96fa5ae3074d178/README.md
+License: https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+This atlas contains reduced, desaturated raster adaptations of the Streets of Tarkov,
+Woods, Customs, Labs, Factory, Interchange, Shoreline, Reserve, Lighthouse,
+Ground Zero and Terminal SVG maps. The adaptations remain under CC BY-NC-SA 4.0;
+they are not relicensed under the Tarkov Stats code license. The upstream project
+also publishes a prohibition on using its maps in cheating tools.
+
+## Separate raster sources (extra.bgra)
+
+Icebreaker (helipad, rotated and reduced for the row) — https://maps.tarkov.dev/icebreaker/1_helipad/0/0/0.png
+Labyrinth (main, reduced raster thumbnail) — https://assets.tarkov.dev/maps/labyrinth/main/0/0/0.png
+Source metadata — https://github.com/the-hideout/tarkov-dev/blob/main/src/data/maps.json
+
+These two tiles have separate provenance. The CC license reproduced below applies
+to the SVG atlas, not to the two separate raster tiles. The project code's MIT
+license does not grant rights to either of these tiles.
 
 Attribution-NonCommercial-ShareAlike 4.0 International
 
