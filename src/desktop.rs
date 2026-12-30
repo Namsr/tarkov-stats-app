@@ -210,13 +210,6 @@ fn scav_order(maps: &mut [(String, u32)], pmc: &BTreeMap<String, u32>) {
     // rank_maps already orders ties by the active role's counts and label.
     maps.sort_by_key(|(slug, _)| std::cmp::Reverse(pmc.get(slug).copied().unwrap_or_default()));
 }
-fn list_label(style: usize) -> &'static str {
-    [
-        text("Компактно", "Compact"),
-        text("С картами", "With maps"),
-        text("Подробно", "Detailed"),
-    ][style]
-}
 fn mode_name(i: usize) -> &'static str {
     [
         text("Все режимы", "All modes"),
@@ -275,7 +268,6 @@ const BACK: u16 = 119;
 const RAID_TAB: u16 = 995;
 const PREV: u16 = 120;
 const NEXT: u16 = 121;
-const DENSITY: u16 = 122;
 
 const FADE: usize = 3;
 const FIRST_DAY: u16 = 200;
@@ -300,6 +292,7 @@ const TILE_MAPS: &[&str] = &[
 ];
 
 thread_local! {
+    static RETURN_LISTS: std::cell::Cell<Option<[HWND; 2]>> = const { std::cell::Cell::new(None) };
     static DEFERRED_PAINT: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static UI: RefCell<Option<Journal>> = const { RefCell::new(None) };
 }
@@ -319,6 +312,17 @@ fn flush_paint(window: HWND) {
             }
         }
     });
+    // Paint both lists before processing more input, once the Journal borrow is released.
+    // Take the request first because painting can synchronously re-enter the window proc.
+    if let Some(lists) = RETURN_LISTS.take() {
+        for list in lists {
+            unsafe {
+                if IsChild(window, list) != 0 && IsWindowVisible(list) != 0 {
+                    UpdateWindow(list);
+                }
+            }
+        }
+    }
 }
 
 const MAPS: &[(&str, &str, &str)] = &[
@@ -411,9 +415,7 @@ struct Journal {
     entries: Vec<usize>,
     detail: Option<String>,
     nav: [HWND; 3],
-    density: HWND,
-    style: usize,
-    rowsize: [HIMAGELIST; 3],
+    rowsize: [HIMAGELIST; 2],
 
     fade: Option<(std::time::Instant, bool)>,
     maps: HWND,
@@ -1154,8 +1156,8 @@ fn list_width_px(window: HWND) -> i32 {
             .max(0)
     }
 }
-fn row_lists() -> [HIMAGELIST; 3] {
-    [29, 39, 50].map(|h| unsafe { ImageList_Create(1, px(h), ILC_COLOR32, 1, 0) })
+fn row_lists() -> [HIMAGELIST; 2] {
+    [39, 50].map(|h| unsafe { ImageList_Create(1, px(h), ILC_COLOR32, 1, 0) })
 }
 fn prepare_list(window: HWND, columns: &[&str]) {
     unsafe {
@@ -1251,7 +1253,6 @@ impl Journal {
             button(NEXT, text("Старее  →", "Older  →")),
         ];
         let range = RangeControls::new(window, instance, &button);
-        let density = button(DENSITY, list_label(2));
         let modes = std::array::from_fn(|i| button(MODE + i as u16, mode_name(i)));
         let english = button(ENGLISH, "EN");
         let kills_tab = button(KILLS_TAB, "");
@@ -1413,7 +1414,7 @@ impl Journal {
         .chain(extra)
         .chain(bars)
         .chain([update_button])
-        .chain([density, kills_tab, stats_tab, english]);
+        .chain([kills_tab, stats_tab, english]);
         if controls.clone().any(|control| control.is_null()) {
             return Err(text(
                 "Не удалось создать элементы журнала.",
@@ -1545,8 +1546,6 @@ impl Journal {
             entries: Vec::new(),
             detail: None,
             nav,
-            density,
-            style: 2,
             fade: None,
             rowsize: row_lists(),
             maps,
@@ -1691,7 +1690,7 @@ impl Journal {
         unsafe {
             let detail_width = dip(list_width_px(self.history));
             let compact = detail_width < 665;
-            let list = self.rowsize[if compact { 2 } else { self.style }];
+            let list = self.rowsize[usize::from(compact)];
             if SendMessageW(self.history, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) != list {
                 SendMessageW(
                     self.history,
@@ -1855,14 +1854,6 @@ impl Journal {
                     },
                 );
             }
-            ShowWindow(
-                self.density,
-                if !showing && !self.settings_open && dip(list_width_px(self.history)) >= 665 {
-                    SW_SHOWNA
-                } else {
-                    SW_HIDE
-                },
-            );
             for control in [
                 self.profile,
                 self.period,
@@ -2108,7 +2099,6 @@ impl Journal {
         ] {
             set_caption(control, title);
         }
-        set_caption(self.density, list_label(self.style));
         let retention = unsafe { SendMessageW(self.retention, CB_GETCURSEL, 0, 0) };
         self.update_retention(usize::try_from(retention).unwrap_or(1));
         for (control, default, options) in [(
@@ -2735,11 +2725,6 @@ impl Journal {
                             ptr::null_mut(),
                             RDW_INVALIDATE | RDW_ALLCHILDREN,
                         );
-                    }
-                    (DENSITY, 0) => {
-                        self.style = (self.style + 1) % 3;
-                        set_caption(self.density, list_label(self.style));
-                        self.layout(window);
                     }
                     (APPLY_RANGE, 0) => self.apply_range(window),
                     (id, 0) if (QUICK..QUICK + 4).contains(&id) => {
@@ -3859,6 +3844,7 @@ impl Journal {
                 SendMessageW(self.history, LVM_ENSUREVISIBLE, i, 0);
             }
             focus_control(self.history);
+            RETURN_LISTS.set(Some([self.maps, self.history]));
             // The owner-data list was hidden when filter() updated its item count.
             // Invalidate it and its scrollbar after restoring visibility and focus.
             RedrawWindow(
