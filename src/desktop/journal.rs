@@ -547,7 +547,7 @@ impl Journal {
             || self.role == 0
             || r.role.as_deref() == Some(["", "pmc", "scav"][self.role])
     }
-    pub(super) fn account_layout(&self, w: i32, caption: &str) {
+    pub(super) fn account_layout(&self, w: i32, caption: &str, force: bool) {
         let width = if account_button_presentation(caption).1 {
             42
         } else {
@@ -559,7 +559,7 @@ impl Journal {
         if Self::sidebar(w) == 0 {
             place(self.profile, 245, 9, (left - 289).clamp(1, 122), 32);
         }
-        set_caption(self.site, caption);
+        layout_caption(self.site, caption, force);
     }
 
     pub(super) fn layout_journal(&self, w: i32, h: i32) {
@@ -649,7 +649,7 @@ impl Journal {
             place(self.extra[8 + i], x, 249, 38, 29);
         }
     }
-    pub(super) fn extra_visibility(&self) {
+    pub(super) fn extra_visibility(&self, force: bool) {
         unsafe {
             let parent = GetParent(self.history);
             let (w, h) = size(parent);
@@ -668,13 +668,14 @@ impl Journal {
                     _ => paged,
                 };
                 ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
-                set_caption(
+                layout_caption(
                     hwnd,
                     if i == 6 && w < 880 {
                         self.chosen.as_deref().map(label).unwrap_or(extra_label(i))
                     } else {
                         extra_label(i)
                     },
+                    force,
                 );
             }
             let account_label = if self.demo {
@@ -682,9 +683,9 @@ impl Journal {
             } else {
                 crate::app_auth::label()
             };
-            self.account_layout(w, &account_label);
+            self.account_layout(w, &account_label, force);
             for (i, &m) in self.modes.iter().enumerate() {
-                set_caption(m, mode_name(i));
+                layout_caption(m, mode_name(i), force);
             }
             let cutoff = self.calendar_floor();
             for (i, on) in [
