@@ -1,4 +1,5 @@
 use super::*;
+mod death;
 impl Page {
     // Older saved pages end at 84% of the screen.
     fn scale_height(&self) -> i32 {
@@ -702,6 +703,10 @@ impl Session {
                         }
                     }
                 }
+                if !pmc && kind != "UNKNOWN" {
+                    // Prefer the OCR language that agrees with the in-game faction.
+                    options.sort_by_key(|name| !crate::combat::matches_faction(name, kind));
+                }
                 d.name = options.into_iter().find(|v| {
                     (2..=36).contains(&v.chars().count())
                         && v.chars().any(char::is_alphanumeric)
@@ -774,10 +779,24 @@ impl Session {
     pub fn coverage(&self) -> (usize, bool, Option<u32>) {
         (self.rows.len(), self.scroll, self.bottom)
     }
+    pub fn expected_rows(&self) -> Option<u32> {
+        self.xp_kills
+            .or(self.bottom)
+            .or(self.confirmed.result.kills)
+    }
     pub fn finish(&mut self) -> Stats {
         let mut s = std::mem::take(&mut self.confirmed.result);
         if !self.rows.is_empty() {
-            s.details = self.details.values().cloned().collect();
+            // Join by the game's row number even if scrolling skipped intermediate rows.
+            s.details = self
+                .details
+                .iter()
+                .map(|(index, kill)| {
+                    let mut d = kill.clone();
+                    d.faction = self.rows.get(index).cloned();
+                    d
+                })
+                .collect();
             s.victims = self.rows.values().cloned().collect();
             if s.kills.is_none()
                 && self.rows.keys().copied().eq(1..=self.rows.len() as u32)
@@ -801,27 +820,20 @@ impl Session {
         {
             s.kills = Some(k);
         }
+        s.match_killer();
+        s.resolve_npcs();
         s
     }
 }
 impl Session {
     pub fn observe(&mut self, p: &Page, readers: &[OcrEngine]) -> &'static str {
-        if p.badge && self.confirmed.result.fatal_hit.is_none() {
-            let strip = p.region(500, 566, 910, 39, 2);
-            for reader in readers {
-                let mut words = strip.words(reader).unwrap_or_default();
-                words.sort_by_key(|w| w.1);
-                let line = words.into_iter().map(|w| w.2).collect::<Vec<_>>().join(" ");
-                if let Some((_, zone)) = line.rsplit_once('(')
-                    && let Some(part) = crate::combat::body_part(zone)
-                {
-                    self.confirmed.result.fatal_hit = Some(part.to_owned());
-                    break;
-                }
-            }
-        }
         self.calibration.select(p.source);
         p.offsets.set([0; 3]);
+        let mut needs_death = self.confirmed.result.fatal_hit.is_none()
+            || (!self.omit_details && self.confirmed.result.killer.is_none());
+        if p.badge && needs_death {
+            death::read(p, readers, &mut self.confirmed.result, self.omit_details);
+        }
         let mut best = Stats::default();
         let mut kind = "";
         let mut menu = false;
@@ -996,16 +1008,13 @@ impl Session {
                 best = parsed;
                 break;
             }
-            if p.badge
-                || has(&[
-                    "время рейда",
-                    "raid time",
-                    "выжил",
-                    "survived",
-                    "убит в бою",
-                    "killed in action",
-                ])
+            let killed = has(&["убит в бою", "погиб в бою", "killed in action"]);
+            if p.badge || killed || has(&["время рейда", "raid time", "выжил", "survived"])
             {
+                if !p.badge && needs_death && killed {
+                    death::read(p, readers, &mut self.confirmed.result, self.omit_details);
+                    needs_death = false;
+                }
                 let (secs, xp) = p.numbers();
                 if let Some(t) = secs {
                     self.confirmed.result.seconds.get_or_insert(t);
@@ -1116,6 +1125,7 @@ fn replay_pages() {
                 (Some(8), Some(1793), Some(7415), Some(395), Some(4779))
             );
         } else {
+            assert_eq!(stats.details[8].npc_id.as_deref(), Some("boss/partisan"));
             assert_eq!(
                 stats.victims,
                 [
@@ -1812,6 +1822,12 @@ fn replay_lighthouse_reserve_factory() {
             }
             "1798570493600" => {
                 assert_eq!(s.victims, ["SCAV", "GUARD"]);
+                assert_eq!(s.fatal_hit.as_deref(), Some("nape"));
+                assert_eq!(s.killer.as_deref(), Some("Салобон"));
+                assert_eq!(s.killer_type.as_deref(), Some("GUARD"));
+                assert!(s.killer_matched);
+                assert_eq!(s.killer_id.as_deref(), Some("guard/glukhar"));
+                assert_eq!(s.details[1].npc_id, s.killer_id);
                 let p = s.progress.unwrap();
                 assert_eq!((p.level, p.total, p.remaining), (28, 1248083, 95660));
             }
@@ -1948,4 +1964,28 @@ fn replay_sizes() {
         );
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn sparse_rows_keep_identity_and_partial_status() {
+    let mut session = Session::default();
+    session.rows.insert(1, "SCAV".into());
+    session.rows.insert(3, "GUARD".into());
+    session.details.insert(
+        3,
+        crate::combat::Kill {
+            index: 3,
+            ..Default::default()
+        },
+    );
+    session.xp_kills = Some(3);
+    let expected = session.expected_rows();
+    let mut stats = session.finish();
+    stats.shots = Some(0);
+    stats.record_capture([false, true, true, true], 2, expected);
+    assert_eq!(stats.details[0].faction.as_deref(), Some("GUARD"));
+    let c = stats.capture.unwrap();
+    assert_eq!(c.expected, Some(3));
+    assert_eq!(c.pages, [0, 2, 2, 1]);
+    assert_eq!(c.unclassified, 2);
 }

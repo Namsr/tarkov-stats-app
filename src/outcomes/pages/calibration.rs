@@ -2,6 +2,8 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 type Profiles = BTreeMap<String, [i32; 3]>;
 fn path() -> Option<PathBuf> {
@@ -18,22 +20,29 @@ pub(crate) fn reset() -> bool {
         return false;
     };
     let Some(path) = path() else { return false };
-    match fs::remove_file(path) {
+    let cleared = match fs::remove_file(path) {
         Ok(()) => true,
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if cleared {
+        GENERATION.fetch_add(1, Ordering::Release);
     }
+    cleared
 }
 #[derive(Default)]
 pub(super) struct Calibration {
+    generation: u64,
     source: (i32, i32),
     cache: Profiles,
     learned: [bool; 3],
 }
 impl Calibration {
     pub(super) fn select(&mut self, source: (i32, i32)) {
-        if source == self.source {
+        let generation = GENERATION.load(Ordering::Acquire);
+        if source == self.source && self.generation == generation {
             return;
         }
+        self.generation = generation;
         self.source = source;
         self.learned = [false; 3];
         if source != (0, 0)
@@ -145,6 +154,7 @@ impl Calibration {
             return;
         }
         if let Ok(_lock) = FILE_LOCK.lock()
+            && self.generation == GENERATION.load(Ordering::Acquire)
             && let Some(path) = path()
         {
             let mut disk = read();
@@ -190,4 +200,6 @@ fn calibration_roundtrip() {
     );
     assert!(reset());
     assert!(!dir.exists());
+    fresh.select((1918, 1078));
+    assert_eq!(fresh.resolve(0, &[(219, 529, "Игрок".into())]), None);
 }

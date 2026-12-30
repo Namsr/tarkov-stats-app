@@ -221,6 +221,8 @@ impl Collector {
             let mut session = layout::Session::default();
             session.omit_details = !windows::combat_details_enabled();
             let mut flags = [false; 4];
+            let mut seen = [false; 4];
+            let mut unclassified = 0u16;
             let mut examples = 0;
             let mut previous = Vec::new();
             let readers = engines();
@@ -260,6 +262,14 @@ impl Collector {
                     }
                 }
                 let kind = session.observe(&page, &readers);
+                match kind {
+                    "outcome" => seen[0] = true,
+                    "kills" => seen[1] = true,
+                    "stats" => seen[2] = true,
+                    "end" => seen[3] = true,
+                    "" => unclassified = unclassified.saturating_add(1),
+                    _ => {}
+                }
                 let elapsed = at.saturating_duration_since(start).as_millis();
                 if trace::enabled() && coverage != session.coverage() {
                     coverage = session.coverage();
@@ -354,7 +364,9 @@ impl Collector {
             {
                 long.save_crop(end, "list");
             }
-            let stats = session.finish();
+            let expected = session.expected_rows();
+            let mut stats = session.finish();
+            stats.record_capture(seen, unclassified, expected);
             if trace::enabled() {
                 diagnostic(format_args!(
                     "list_total={:?} classified_rows={}",
@@ -456,6 +468,14 @@ impl Collector {
             return;
         };
         let screen = STATS.with_borrow(|d| d.screen);
+        if let Some(c) = &mut stats.capture {
+            c.dropped = u16::try_from(self.dropped).unwrap_or(u16::MAX);
+            if screen.seconds.is_some() && screen.role.is_some() {
+                c.pages[0] = 3;
+            } else if screen.seconds.is_some() || screen.role.is_some() {
+                c.pages[0] = 2;
+            }
+        }
         stats.xp = stats.xp.or(screen.xp);
         stats.pmc_level = screen.pmc_level;
         if screen.role == Some("scav") {
@@ -467,15 +487,23 @@ impl Collector {
             stats.pmc_level = Some(progress.level);
         }
         if !windows::combat_details_enabled() {
+            stats.killer = None;
+            stats.killer_type = None;
+            stats.killer_id = None;
+            stats.killer_reportable = false;
+            stats.killer_matched = false;
             for kill in &mut stats.details {
                 kill.name = None;
+                kill.npc_id = None;
                 kill.weapon = None;
                 kill.distance = None;
             }
         }
-        if (!stats.has_numbers() && stats.victims.is_empty() && stats.fatal_hit.is_none())
-            || !windows::combat_enabled()
-        {
+        let empty = !stats.has_numbers()
+            && stats.victims.is_empty()
+            && stats.fatal_hit.is_none()
+            && stats.killer.is_none();
+        if (empty && stats.capture.is_none()) || !windows::combat_enabled() {
             return;
         }
         let Ok(raids) = logs::scan(root) else { return };
@@ -489,11 +517,11 @@ impl Collector {
             let saved = state
                 .db
                 .execute(
-                    "INSERT INTO raid_combat(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE raid_combat.data<>excluded.data",
-                    [&raid.id, &json],
+                    "INSERT INTO raid_combat(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE raid_combat.data<>excluded.data AND NOT ?3",
+                    rusqlite::params![raid.id,json,empty],
                 )
                 .is_ok_and(|n|n>0);
-            if saved && notify {
+            if saved && notify && !empty {
                 crate::chime::notify();
             }
             diagnostic(format_args!("combat_saved={saved}"));

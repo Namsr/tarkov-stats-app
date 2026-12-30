@@ -1,13 +1,27 @@
 //! Only structured values from post-raid UI are retained locally.
+mod npc;
 use crate::text;
+pub(crate) use npc::{infer_killer, matches_faction, npc_type};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Capture>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<Kill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fatal_hit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killer_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub killer_reportable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub killer_matched: bool,
     pub victims: Vec<String>,
     pub kills: Option<u32>,
     pub shots: Option<u32>,
@@ -98,6 +112,8 @@ pub(crate) fn faction(s: &str) -> Option<&'static str> {
         "bear" | "беар" | "веар" => "BEAR",
         "usec" | "юсек" | "усек" => "USEC",
         "чвк" | "pmc" => "PMC",
+        "ruaf" | "af" | "всрф" => "RUAF",
+        "курьер" | "smuggler" => "SMUGGLER",
         "untar" | "унтар" | "оон" | "миротворец" => "UNTAR",
         "босс" | "богг" | "boss" | "scavboss" => "BOSS",
         "снайпер" | "дикийснайпер" | "sniper" | "sniperscav" | "scavsniper" => {
@@ -138,6 +154,64 @@ fn number(s: &str) -> Option<u32> {
     (x <= 100000.).then(|| x.round() as u32)
 }
 impl Stats {
+    // Resolve the original readings on load too, so older journal entries
+    // benefit from updated aliases without a database migration.
+    pub fn resolve_npcs(&mut self) {
+        let aligned = self.details.len() == self.victims.len();
+        for (i, kill) in self.details.iter_mut().enumerate() {
+            kill.npc_id = kill
+                .name
+                .as_deref()
+                .filter(|_| aligned)
+                .and_then(|name| npc::identity(name, &self.victims[i]))
+                .map(str::to_owned);
+        }
+        if !self.killer_matched
+            && !self.killer_reportable
+            && !matches!(self.killer_type.as_deref(), Some("PMC" | "BEAR" | "USEC"))
+        {
+            self.killer_type = self
+                .killer
+                .as_deref()
+                .and_then(|n| infer_killer(n, false))
+                .map(str::to_owned);
+        }
+        self.killer_id = self
+            .killer
+            .as_deref()
+            .zip(self.killer_type.as_deref())
+            .and_then(|(name, kind)| npc::identity(name, kind))
+            .map(str::to_owned);
+    }
+
+    pub fn match_killer(&mut self) {
+        let Some(name) = self.killer.as_deref() else {
+            return;
+        };
+        if self.details.len() != self.victims.len() {
+            return;
+        }
+        let player = matches!(self.killer_type.as_deref(), Some("PMC" | "BEAR" | "USEC"));
+        let mut matches = self
+            .details
+            .iter()
+            .zip(&self.victims)
+            .filter(|(k, f)| {
+                k.name.as_deref() == Some(name)
+                    && f.as_str() != "UNKNOWN"
+                    && (!player || matches!(f.as_str(), "PMC" | "BEAR" | "USEC"))
+                    && (!self.killer_reportable
+                        || matches!(f.as_str(), "PMC" | "BEAR" | "USEC" | "SCAV"))
+            })
+            .map(|(_, f)| f);
+        if let Some(first) = matches.next()
+            && matches.all(|v| v == first)
+        {
+            self.killer_type = Some(first.clone());
+            self.killer_matched = true;
+        }
+    }
+
     pub fn parse(lines: &[String]) -> Self {
         let mut result = Self::default();
         let joined = lines.join(" ").to_lowercase().replace('ё', "е");
@@ -454,8 +528,12 @@ fn bilingual_factions() {
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Kill {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faction: Option<String>,
     pub index: u32,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc_id: Option<String>,
     #[serde(default)]
     pub weapon: Option<String>,
     pub elapsed: Option<u32>,
@@ -700,4 +778,91 @@ fn head_kills_require_every_row() {
     s.details[1].index = 2;
     s.details[0].hit = None;
     assert_eq!(s.head_kills(), None);
+}
+
+#[test]
+fn killer_evidence() {
+    for (name, report, expected) in [
+        ("Тайпан", false, Some("RAIDER")),
+        ("Salobon", false, Some("GUARD")),
+        ("Салобон", false, Some("GUARD")),
+        ("Килла", false, Some("BOSS")),
+        ("Секач", false, None),
+        ("Balu", false, None),
+        ("Victor Silva", false, Some("UNTAR")),
+        ("Nick_22", true, Some("PMC")),
+        ("Killa", true, Some("PMC")),
+        ("Степан Тихий", false, Some("SCAV")),
+        ("Nick_22", false, None),
+    ] {
+        assert_eq!(infer_killer(name, report), expected, "{name}");
+    }
+    let mut s = Stats {
+        killer: Some("Balu".into()),
+        victims: vec!["GUARD".into(), "RAIDER".into()],
+        details: vec![
+            Kill {
+                name: Some("Balu".into()),
+                ..Default::default()
+            };
+            2
+        ],
+        ..Default::default()
+    };
+    s.match_killer();
+    assert!(s.killer_type.is_none() && !s.killer_matched);
+    s.details[0].name = None;
+    s.match_killer();
+    assert!(s.killer_matched);
+    assert_eq!(s.killer_type.as_deref(), Some("RAIDER"));
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Capture {
+    pub ocr: u16,
+    pub pages: [u8; 4],
+    pub unclassified: u16,
+    pub dropped: u16,
+    pub expected: Option<u16>,
+}
+
+impl Stats {
+    pub fn record_capture(&mut self, seen: [bool; 4], unclassified: u16, expected: Option<u32>) {
+        // Only a positively identified screen can earn a partial/complete status.
+        let status = |i: usize, any: bool, all: bool| {
+            if !seen[i] {
+                0
+            } else if all {
+                3
+            } else if any {
+                2
+            } else {
+                1
+            }
+        };
+        let battle = [self.shots, self.hits, self.damage];
+        let complete_rows = expected.is_some_and(|n| {
+            n as usize == self.details.len() && self.details.iter().map(|d| d.index).eq(1..=n)
+        });
+        self.capture = Some(Capture {
+            ocr: 1,
+            pages: [
+                status(0, self.seconds.is_some() || self.fatal_hit.is_some(), false),
+                status(1, !self.details.is_empty(), complete_rows),
+                status(
+                    2,
+                    battle.iter().any(Option::is_some),
+                    battle.iter().all(Option::is_some),
+                ),
+                status(
+                    3,
+                    !self.xp_parts.is_empty() || self.progress.is_some(),
+                    self.xp.is_some() && self.xp_parts.contains_key("combat"),
+                ),
+            ],
+            unclassified,
+            dropped: 0,
+            expected: expected.and_then(|n| u16::try_from(n).ok()),
+        });
+    }
 }

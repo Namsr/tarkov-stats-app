@@ -102,6 +102,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS share_changed(id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS share_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);")?;
+    reduce_legacy_queue(db)?;
     for table in [
         "raids",
         "raid_screen",
@@ -118,6 +119,97 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+// A previously consented, unsent snapshot must not reintroduce retired fields.
+// Reduce only the queued copy, never pull newer local data across a consent boundary.
+fn reduce_legacy_queue(db: &Connection) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    {
+        let mut query=tx.prepare("SELECT id,payload FROM share_outbox WHERE revision>acked AND payload<>'' AND json_valid(payload) AND json_type(payload,'$.quality') IS NULL")?;
+        let rows = query
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, raw) in rows {
+            let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(start) = v["started_at"].as_i64() else {
+                continue;
+            };
+            let mut duration = None;
+            for (i, key) in ["screen_seconds", "seconds", "ended_at", "estimated_end"]
+                .into_iter()
+                .enumerate()
+            {
+                let n = if i == 1 {
+                    v["stats"][key].as_i64()
+                } else {
+                    v[key].as_i64()
+                };
+                if let Some(seconds) = n
+                    .and_then(|n| {
+                        if i < 2 {
+                            Some(n)
+                        } else {
+                            n.checked_sub(start).filter(|n| *n >= 0).map(|n| n / 1000)
+                        }
+                    })
+                    .filter(|n| (0..=86400).contains(n))
+                {
+                    duration = Some((i + 1, seconds));
+                    break;
+                }
+            }
+            let Some(obj) = v.as_object_mut() else {
+                continue;
+            };
+            obj.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "id" | "map" | "mode" | "in_party" | "role" | "stats" | "outcome"
+                )
+            });
+            v["started_at"] = json!(start.div_euclid(60000) * 60000);
+            // No version or capture metadata was recorded by these clients.
+            v["quality"] = json!({"schema":1,"app":[0,0,0],"duration_source":duration.map_or(0,|p|p.0),"duration_seconds":duration.map(|p|p.1),"capture":null});
+            if let Some(stats) = v.get_mut("stats").and_then(Value::as_object_mut) {
+                stats.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "kills"
+                            | "shots"
+                            | "hits"
+                            | "damage"
+                            | "armor_damage"
+                            | "accuracy_bp"
+                            | "fatal_hits"
+                            | "meters"
+                            | "xp"
+                            | "xp_parts"
+                            | "pmc_level"
+                            | "headshots"
+                            | "fatal_hit"
+                            | "victims"
+                            | "details"
+                    )
+                });
+                if let Some(parts) = stats.get_mut("xp_parts").and_then(Value::as_object_mut) {
+                    parts.retain(|k, _| k == "combat");
+                }
+                if let Some(rows) = stats.get_mut("details").and_then(Value::as_array_mut) {
+                    for d in rows.iter_mut().filter_map(Value::as_object_mut) {
+                        d.retain(|k, _| {
+                            matches!(k.as_str(), "index" | "weapon" | "hit" | "distance_dm")
+                        });
+                    }
+                }
+            }
+            let payload = v.to_string();
+            let digest = hex(&Sha256::digest(payload.as_bytes()));
+            tx.execute("UPDATE share_outbox SET revision=revision+1,poison=0,payload=?1,digest=?2 WHERE id=?3",params![payload,digest,id])?;
+        }
+    }
+    tx.commit()
+}
 fn credential(db: &Connection) -> Option<Vec<u8>> {
     let b: Vec<u8> = db
         .query_row(
@@ -132,23 +224,7 @@ fn credential(db: &Connection) -> Option<Vec<u8>> {
 fn token(key: &[u8]) -> String {
     format!("{}.{}", hex(&key[..16]), hex(&key[16..48]))
 }
-static DELETING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn begin_delete(shared: &Shared) -> bool {
-    use std::sync::atomic::Ordering;
-    if DELETING.swap(true, Ordering::AcqRel) {
-        return false;
-    }
-    if disable(shared) {
-        true
-    } else {
-        DELETING.store(false, Ordering::Release);
-        false
-    }
-}
 pub fn enable(shared: &Shared) -> bool {
-    if DELETING.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
     let Ok(app) = shared.lock() else { return false };
     if app.demo {
         return false;
@@ -241,6 +317,10 @@ fn weapon(s: Option<&str>) -> Option<String> {
     let code = s?.trim().to_ascii_uppercase();
     let code = match code.as_str() {
         "М4А1" | "M4А1" | "М4A1" => "M4A1".to_owned(),
+        "М9А3" | "M9А3" | "М9A3" => "M9A3".to_owned(),
+        "Мосина Снайперская" | "МОСИНА СНАЙПЕРСКАЯ" | "MOSIN (SNIPER)" => {
+            "MOSIN SNIPER".to_owned()
+        }
         _ => code,
     };
     include_str!("telemetry_weapons_v1.txt")
@@ -255,25 +335,132 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
     hasher.update(b"tarkov-app-raid-v2\0");
     hasher.update(&key[48..80]);
     hasher.update(r.id.as_bytes());
-    let stats=r.combat.as_ref().map(|s|{
-  let mut counts=std::collections::BTreeMap::new();
-  for f in &s.victims{let f=one(Some(f),&["USEC","BEAR","SCAV","PMC","BOSS","SNIPER","RAIDER","ROGUE","GUARD","CULTIST","UNTAR","BLACK_DIVISION","INFECTED","GOON","UNKNOWN"]).unwrap_or("UNKNOWN");*counts.entry(f).or_insert(0u32)+=1;}
-  let victims=counts.into_iter().map(|(faction,count)|json!({"faction":faction,"count":count})).collect::<Vec<_>>();
-  let details=s.details.iter().take(100).map(|d|json!({"index":d.index,"weapon":weapon(d.weapon.as_deref()),"elapsed":d.elapsed,"hit":hit(d.hit.as_deref()),"distance_dm":d.distance.as_ref().and_then(|x|x.replace(',',".").parse::<f64>().ok()).filter(|x|x.is_finite()&&*x>=0.0&&*x<=10000.0).map(|x|(x*10.0).round() as u32)})).collect::<Vec<_>>();
-  let mut stats = json!({"kills":s.kills,"shots":s.shots,"hits":s.hits,"damage":s.damage,"meters":s.meters,"seconds":s.seconds,"xp":s.xp,"headshots":s.headshots,"health_centi":s.health_centi,"fractures":s.fractures,"bodies":s.bodies,"safes":s.safes,"weapons":s.weapons,"mods":s.mods,"gear":s.gear,"fatal_hit":hit(s.fatal_hit.as_deref()),"victims":victims,"details":details});
-  if r.role.as_deref() == Some("pmc") && let Some(level) = s.pmc_level.filter(|v| (1..=99).contains(v)) {
-      stats["pmc_level"] = json!(level);
-  }
-  let parts:std::collections::BTreeMap<_,_>=crate::combat::XP_FIELDS.iter().filter_map(|&(key,_,_)|{
-      s.xp_parts.get(key).filter(|&&v| v <= if key=="bonus_pct"{1000}else{999999}).map(|&v|(key,v))
-  }).collect();
-  if !parts.is_empty(){stats["xp_parts"]=json!(parts);}
-  for (key,value,max) in [("armor_damage",s.armor_damage,100000),("fatal_hits",s.fatal_hits,1000),("accuracy_bp",s.accuracy_bp,10000)]{
-      if let Some(v)=value.filter(|v|*v<=max){stats[key]=json!(v);}
-  }
-  stats
- });
-    let mut payload = json!({"id":hex(&hasher.finalize()),"map":one(Some(&r.map),&["streets","customs","woods","factory","interchange","shoreline","reserve","lighthouse","ground-zero","labs","labyrinth","terminal","icebreaker","end-of-the-line"])?,"mode":match r.mode.as_deref(){Some("Regular")=>Some("regular"),Some("Pve")=>Some("pve"),Some("PvpSeason")=>Some("seasonal"),_=>None},"started_at":start,"ended_at":r.ended_at.as_deref().and_then(ms),"estimated_end":r.estimated_end.as_deref().and_then(ms),"reconnects":r.reconnects,"fast_reconnects":r.fast_reconnects,"outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),"role":one(r.role.as_deref(),&["pmc","scav"]),"screen_seconds":r.screen_seconds,"preparation":r.preparation.and_then(|n|u32::try_from(n).ok()),"stats":stats});
+    const FACTIONS: &[&str] = &[
+        "USEC",
+        "BEAR",
+        "SCAV",
+        "PMC",
+        "BOSS",
+        "SNIPER",
+        "RAIDER",
+        "ROGUE",
+        "GUARD",
+        "CULTIST",
+        "UNTAR",
+        "BLACK_DIVISION",
+        "INFECTED",
+        "GOON",
+        "UNKNOWN",
+        "RUAF",
+        "SMUGGLER",
+    ];
+    let stats = r.combat.as_ref().map(|s| {
+        let mut counts = std::collections::BTreeMap::new();
+        for f in &s.victims {
+            let code = one(Some(f), FACTIONS).unwrap_or("UNKNOWN");
+            *counts.entry(code).or_insert(0u32) += 1;
+        }
+        let victims = counts
+            .into_iter()
+            .map(|(faction, count)| json!({"faction":faction,"count":count}))
+            .collect::<Vec<_>>();
+        let details = s
+            .details
+            .iter()
+            .take(100)
+            .map(|d| {
+                let distance = d
+                    .distance
+                    .as_ref()
+                    .and_then(|x| x.replace(',', ".").parse::<f64>().ok())
+                    .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 10000.0)
+                    .map(|x| (x * 10.0).round() as u32);
+                json!({"index":d.index,"weapon":weapon(d.weapon.as_deref()),
+                "hit":hit(d.hit.as_deref()),"distance_dm":distance,
+                "faction":one(d.faction.as_deref(),FACTIONS)})
+            })
+            .collect::<Vec<_>>();
+        let mut stats = json!({"kills":s.kills,"shots":s.shots,"hits":s.hits,"damage":s.damage,
+            "meters":s.meters,"xp":s.xp,"headshots":s.headshots,
+            "fatal_hit":hit(s.fatal_hit.as_deref()),"victims":victims,"details":details});
+        if r.role.as_deref() == Some("pmc")
+            && let Some(level) = s.pmc_level.filter(|v| (1..=99).contains(v))
+        {
+            stats["pmc_level"] = json!(level);
+        }
+        if let Some(value) = s.xp_parts.get("combat").filter(|&&v| v <= 999999) {
+            stats["xp_parts"] = json!({"combat":value});
+        }
+        for (key, value, max) in [
+            ("armor_damage", s.armor_damage, 100000),
+            ("fatal_hits", s.fatal_hits, 1000),
+            ("accuracy_bp", s.accuracy_bp, 10000),
+        ] {
+            if let Some(v) = value.filter(|v| *v <= max) {
+                stats[key] = json!(v);
+            }
+        }
+        stats
+    });
+    let capture = r.combat.as_ref().and_then(|s| {
+        let c = s.capture.as_ref()?;
+        Some(
+            json!({"ocr":c.ocr,"pages":c.pages,"dropped":c.dropped,"unclassified":c.unclassified,
+            "rows":s.details.len().min(100),"expected":c.expected.filter(|&n|n<=1000)}),
+        )
+    });
+    let from_log = |end: Option<&str>| {
+        ms(end?)
+            .and_then(|n| n.checked_sub(start))
+            .filter(|n| (0..=86_400_000).contains(n))
+            .map(|n| (n / 1000) as u32)
+    };
+    let (source, seconds) = [
+        r.screen_seconds,
+        r.combat.as_ref().and_then(|s| s.seconds),
+        from_log(r.ended_at.as_deref()),
+        from_log(r.estimated_end.as_deref()),
+    ]
+    .into_iter()
+    .enumerate()
+    .find_map(|(i, n)| n.filter(|&n| n <= 86400).map(|n| (i + 1, Some(n))))
+    .unwrap_or((0, None));
+    let app = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    ]
+    .map(|s| s.parse::<u16>().unwrap());
+    let quality = json!({"schema":1,"app":app,"duration_source":source,"duration_seconds":seconds,"capture":capture});
+    let map = one(
+        Some(&r.map),
+        &[
+            "streets",
+            "customs",
+            "woods",
+            "factory",
+            "interchange",
+            "shoreline",
+            "reserve",
+            "lighthouse",
+            "ground-zero",
+            "labs",
+            "labyrinth",
+            "terminal",
+            "icebreaker",
+            "end-of-the-line",
+        ],
+    )?;
+    let mode = match r.mode.as_deref() {
+        Some("Regular") => Some("regular"),
+        Some("Pve") => Some("pve"),
+        Some("PvpSeason") => Some("seasonal"),
+        _ => None,
+    };
+    let mut payload = json!({"id":hex(&hasher.finalize()),"map":map,"mode":mode,
+        "started_at":start.div_euclid(60000)*60000,"quality":quality,
+        "outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),
+        "role":one(r.role.as_deref(),&["pmc","scav"]),"stats":stats});
     if let Some(v) = r.in_party {
         payload["in_party"] = json!(v);
     }
@@ -321,16 +508,8 @@ struct Reply {
 }
 static SEND: Mutex<()> = Mutex::new(());
 fn request(path: &str, token: &str, body: Option<Value>) -> io::Result<Reply> {
-    request_inner(path, token, body, false)
-}
-fn request_inner(
-    path: &str,
-    token: &str,
-    body: Option<Value>,
-    explicit_delete: bool,
-) -> io::Result<Reply> {
     let _guard = SEND.lock().map_err(|_| io::Error::other("busy"))?;
-    if !explicit_delete && !windows::sync_enabled() {
+    if !windows::sync_enabled() {
         return Err(io::Error::other("offline"));
     }
     let exe = std::path::PathBuf::from(
@@ -386,6 +565,13 @@ fn request_inner(
         .ok_or(io::Error::other("status"))?;
     let body = parts.next().unwrap_or("").to_string();
     Ok(Reply { code, body, retry })
+}
+// Daily upload quotas reset at UTC midnight. Spread simultaneous retries.
+fn retry_delay(code: u16, retry: Option<u64>, attempt: u32, jitter: u8) -> u64 {
+    let ceiling = if code == 429 { 86401 } else { 3600 };
+    let wait = retry.unwrap_or(0).min(ceiling);
+    let spread = if wait > 3600 { 120 } else { 5 };
+    (5u64 << attempt.min(8)).max(wait) + u64::from(jitter % spread)
 }
 static BACKOFF: Mutex<(Option<Instant>, u32, bool)> = Mutex::new((None, 0, false));
 pub fn tick(shared: &Shared) {
@@ -443,7 +629,7 @@ pub fn tick(shared: &Shared) {
     };
     let Ok(mut a) = shared.lock() else { return };
     // A reply from an old installation must never acknowledge a new one
-    // created after explicit deletion/reset.
+    // created after a reset.
     if !credential(&a.db).is_some_and(|current| current[..48] == key[..48]) {
         return;
     }
@@ -476,7 +662,7 @@ pub fn tick(shared: &Shared) {
             a.sync = "ok";
         }
         Ok(Reply {
-            code: 400 | 409 | 422,
+            code: 400 | 409 | 413 | 422,
             ..
         }) if reg && !batch.is_empty() => {
             if batch.len() == 1 {
@@ -497,8 +683,7 @@ pub fn tick(shared: &Shared) {
             back.1 = (back.1 + 1).min(8);
             let mut jitter = [0u8; 1];
             let _ = random(&mut jitter);
-            let delay =
-                (5u64 << back.1).max(retry.unwrap_or(0).min(3600)) + u64::from(jitter[0] % 5);
+            let delay = retry_delay(code, retry, back.1, jitter[0]);
             back.0 = Some(Instant::now() + Duration::from_secs(delay));
             a.sync = match code {
                 401 | 403 => "auth",
@@ -555,50 +740,18 @@ pub fn stats(shared: &Shared, mode: &str, map: Option<&str>) -> Option<Value> {
         .then(|| serde_json::from_str(&r.body).ok())
         .flatten()
 }
-pub fn delete(shared: &Shared) -> bool {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DELETING.store(false, std::sync::atomic::Ordering::Release);
-        }
-    }
-    let _reset = Reset;
-    // Opt-out first. The explicitly approved deletion request is the only allowed
-    // network action after disabling sharing; it never re-enables uploads.
-    if !windows::save_sync(false) {
-        return false;
-    }
-    let Ok(a) = shared.lock() else {
-        return false;
-    };
-    let Some(key) = credential(&a.db) else {
-        return false;
-    };
-    drop(a);
-    if !request_inner(
-        "delete",
-        &token(&key),
-        Some(json!({"version":VERSION})),
-        true,
-    )
-    .is_ok_and(|r| r.code == 204)
-    {
-        return false;
-    }
-    let Ok(mut a) = shared.lock() else {
-        return false;
-    };
-    let Ok(tx) = a.db.transaction() else {
-        return false;
-    };
-    tx.execute("DELETE FROM share_outbox", []).is_ok()
-        && tx.execute("DELETE FROM share_v2", []).is_ok()
-        && tx.commit().is_ok()
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quota_wait_and_transient_retries() {
+        assert_eq!(retry_delay(429, Some(72000), 1, 0), 72000);
+        assert_eq!(retry_delay(429, Some(u64::MAX), 1, 119), 86520);
+        assert_eq!(retry_delay(429, Some(60), 1, 0), 60);
+        assert_eq!(retry_delay(503, Some(2), 1, 0), 10);
+        assert_eq!(retry_delay(0, None, 8, 0), 1280);
+    }
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(crate::SCHEMA).unwrap();
@@ -609,22 +762,47 @@ mod tests {
     fn private_fields_and_revisions() {
         let mut d = db();
         d.execute("INSERT INTO raids VALUES ('private-raid','woods','2026-12-29T05:10:00+00:00',NULL,0,0,1)",[]).unwrap();
-        d.execute("INSERT INTO raid_combat VALUES ('private-raid',?)",[r#"{"victims":["BEAR"],"details":[{"index":1,"name":"SECRET_VICTIM","weapon":"SECRET_OCR","elapsed":7,"hit":"head","distance":"12.3"}],"kills":1}"#]).unwrap();
+        d.execute("INSERT INTO raid_combat VALUES ('private-raid',?)",[r#"{"killer":"SECRET_ATTACKER","killer_type":"GUARD","killer_id":"guard/glukhar","victims":["BEAR"],"details":[{"index":1,"name":"SECRET_VICTIM","npc_id":"boss/tagilla","weapon":"SECRET_OCR","elapsed":7,"hit":"head","distance":"12.3"}],"kills":1}"#]).unwrap();
         let key = [33; 80];
         snapshot(&mut d, &key, ms("2026-12-29T05:00:00+00:00").unwrap()).unwrap();
         let p = pending(&d, 25).unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].1, 1);
         let body = p[0].2.to_string();
-        for text in ["SECRET_VICTIM", "SECRET_OCR", "private-raid"] {
+        for text in [
+            "SECRET_ATTACKER",
+            "killer_type",
+            "killer_id",
+            "npc_id",
+            "SECRET_VICTIM",
+            "SECRET_OCR",
+            "private-raid",
+        ] {
             assert!(!body.contains(text));
         }
         assert_eq!(p[0].2["stats"]["details"][0]["distance_dm"], 123);
         assert!(p[0].2["stats"]["details"][0]["weapon"].is_null());
+        for key in [
+            "reconnects",
+            "fast_reconnects",
+            "preparation",
+            "ended_at",
+            "estimated_end",
+        ] {
+            assert!(p[0].2.get(key).is_none());
+        }
+        assert!(p[0].2["stats"]["details"][0].get("elapsed").is_none());
+        assert!(p[0].2["stats"]["details"][0]["faction"].is_null());
         d.execute("UPDATE raids SET reconnects=1", []).unwrap();
+        snapshot(&mut d, &key, 0).unwrap();
+        assert_eq!(pending(&d, 25).unwrap()[0].1, 1);
+        d.execute("UPDATE raids SET ended_at='2026-12-29T05:10:54+00:00'", [])
+            .unwrap();
         snapshot(&mut d, &key, 0).unwrap();
         let p = pending(&d, 25).unwrap();
         assert_eq!(p[0].1, 2);
+        assert_eq!(p[0].2["quality"]["duration_seconds"], 54);
+        assert_eq!(p[0].2["quality"]["duration_source"], 3);
         d.execute("UPDATE share_outbox SET acked=1", []).unwrap();
         assert_eq!(pending(&d, 25).unwrap()[0].1, 2);
         snapshot(&mut d, &key, 0).unwrap();
@@ -657,10 +835,7 @@ mod tests {
         assert_eq!(packet["stats"]["armor_damage"], 226);
         assert_eq!(packet["stats"]["fatal_hits"], 3);
         assert_eq!(packet["stats"]["accuracy_bp"], 900);
-        assert_eq!(
-            packet["stats"]["xp_parts"],
-            json!({"combat":100,"headshots":20})
-        );
+        assert_eq!(packet["stats"]["xp_parts"], json!({"combat":100}));
         assert!(packet["stats"].get("progress").is_none());
         assert_eq!(packet["stats"]["xp"], 168);
         assert_eq!(packet["stats"]["pmc_level"], 52);
@@ -678,6 +853,62 @@ mod tests {
         assert_eq!((legacy.xp, legacy.pmc_level), (Some(0), None));
     }
     #[test]
+    fn old_queue_is_reduced_once_without_importing_history() {
+        let d = db();
+        let data = json!({"started_at":123456789,"ended_at":123466789,"preparation":50,"stats":{"health_centi":250,"xp_parts":{"combat":30,"search":66},"details":[{"index":1,"elapsed":9}]}});
+        d.execute("INSERT INTO share_outbox(id,revision,payload,digest,poison) VALUES ('old',1,?,'old',1)",[data.to_string()]).unwrap();
+        schema(&d).unwrap();
+        schema(&d).unwrap();
+        let (_, rev, v) = pending(&d, 25).unwrap().remove(0);
+        assert_eq!(rev, 2);
+        assert_eq!(v["quality"]["duration_seconds"], 10);
+        assert_eq!(v["started_at"], 123420000);
+        assert_eq!(
+            v["stats"],
+            json!({"xp_parts":{"combat":30},"details":[{"index":1}]})
+        );
+        assert!(v.get("preparation").is_none());
+    }
+    #[test]
+    fn quality_packet_is_numeric_and_minimal() {
+        let mut d = db();
+        d.execute(
+            "INSERT INTO raids VALUES ('fixture','customs','2026-12-29T05:10:23+00:00',NULL,2,1,1)",
+            [],
+        )
+        .unwrap();
+        d.execute("INSERT INTO raid_screen VALUES ('fixture','pmc',123)", [])
+            .unwrap();
+        let data = json!({"victims":["GUARD"],"details":[{"index":3,"weapon":"Мосина Снайперская","faction":"GUARD","name":"PRIVATE","elapsed":32}],
+            "capture":{"ocr":1,"pages":[3,2,1,0],"dropped":1,"unclassified":2,"expected":3},
+            "bodies":4,"health_centi":350,"xp_parts":{"combat":30,"search":66},"pmc_level":22});
+        d.execute(
+            "INSERT INTO raid_combat VALUES ('fixture',?)",
+            [data.to_string()],
+        )
+        .unwrap();
+        snapshot(&mut d, &[42; 80], 0).unwrap();
+        let v = pending(&d, 25).unwrap().remove(0).2;
+        assert_eq!(v["started_at"].as_i64().unwrap() % 60000, 0);
+        assert_eq!(v["quality"]["duration_source"], 1);
+        assert_eq!(v["quality"]["capture"]["rows"], 1);
+        assert_eq!(v["quality"]["capture"]["expected"], 3);
+        assert_eq!(v["stats"]["details"][0]["faction"], "GUARD");
+        assert_eq!(v["stats"]["details"][0]["weapon"], "MOSIN SNIPER");
+        for key in [
+            "health_centi",
+            "bodies",
+            "PRIVATE",
+            "search",
+            "elapsed",
+            "preparation",
+            "reconnects",
+        ] {
+            assert!(!v.to_string().contains(key));
+        }
+        println!("synthetic-packet={v}");
+    }
+    #[test]
     fn historical_and_excluded_not_sent() {
         let mut d = db();
         d.execute("INSERT INTO raids VALUES ('old','woods','2026-12-28T05:10:00+00:00',NULL,0,0,1),('excluded','woods','2026-12-30T05:10:00+00:00',NULL,0,0,1)",[]).unwrap();
@@ -692,4 +923,9 @@ mod tests {
 fn cyrillic_m4_is_still_allowlisted() {
     assert_eq!(weapon(Some("М4А1")).as_deref(), Some("M4A1"));
     assert_eq!(weapon(Some("М4А1 user")), None);
+    assert_eq!(weapon(Some("М9А3")).as_deref(), Some("M9A3"));
+    assert_eq!(
+        weapon(Some("Мосина Снайперская")).as_deref(),
+        Some("MOSIN SNIPER")
+    );
 }

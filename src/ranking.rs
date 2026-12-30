@@ -56,7 +56,10 @@ fn load(data: &Shared, mode: &str, map: Option<&str>) -> Option<String> {
     }
     for (key, label) in [
         ("own", text("Ваши рейды", "Your raids")),
-        ("community", text("Рейды сообщества", "Community raids")),
+        (
+            "community",
+            text("Рейды других установок", "Other installations"),
+        ),
     ] {
         if let Some(n) = response[key]["raids"].as_u64() {
             body.push_str(&format!("{}: {}\n", label, n));
