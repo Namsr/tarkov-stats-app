@@ -144,7 +144,39 @@ pub(super) fn role_label(r: &RaidRow) -> &'static str {
     }
 }
 pub(super) fn kill_count(r: &RaidRow) -> String {
-    num(r.combat.as_ref().and_then(|c| c.kills))
+    r.combat
+        .as_ref()
+        .map_or(crate::combat::KillCount::Unknown, |c| c.kill_total())
+        .label()
+}
+fn pmc_kills(r: &RaidRow) -> String {
+    r.combat
+        .as_ref()
+        .map_or(crate::combat::KillCount::Unknown, |c| c.pmc_kills())
+        .label()
+}
+fn empty_kill_list(r: &RaidRow) -> String {
+    use crate::combat::KillCount;
+    match r
+        .combat
+        .as_ref()
+        .map_or(KillCount::Unknown, |c| c.kill_total())
+    {
+        KillCount::Exact(0) => text("0 убийств", "0 kills").into(),
+        KillCount::Exact(n) => format!(
+            "{} {n} · {}",
+            text("Убийств:", "Kills:"),
+            text("подробности недоступны", "details unavailable")
+        ),
+        KillCount::AtLeast(n) => format!(
+            "{} ≥ {n} · {}",
+            text("Убийств:", "Kills:"),
+            text("подробности недоступны", "details unavailable")
+        ),
+        KillCount::Unknown => {
+            text("Количество убийств неизвестно", "Kill count unavailable").into()
+        }
+    }
 }
 fn num(v: Option<u32>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
@@ -318,11 +350,12 @@ fn report_columns(r: &RaidRow) -> [Vec<(String, String)>; 2] {
         }
     }
     let inferred = c.is_some_and(|s| s.headshots.is_none() && s.head_kills().is_some());
+    rows.push((
+        text("Уничтожено противников", "Enemies killed").to_owned(),
+        kill_count(r),
+    ));
+    rows.push((text("Убито ЧВК", "PMC kills").to_owned(), pmc_kills(r)));
     for (name, n) in [
-        (
-            text("Уничтожено противников", "Enemies killed"),
-            c.and_then(|c| c.kills),
-        ),
         (
             if inferred {
                 text("Убийства в голову по списку", "Head kills from list")
@@ -1879,8 +1912,18 @@ impl Journal {
                 }
             }
         } else {
-            let metrics = [
-                (text("Убийства", "Kills"), kill_count(r)),
+            let mut metrics = if a >= 600 {
+                vec![
+                    (text("Убийства", "Kills"), kill_count(r)),
+                    (text("Убито ЧВК", "PMC kills"), pmc_kills(r)),
+                ]
+            } else {
+                vec![(
+                    text("Убийства / ЧВК", "Kills / PMC"),
+                    format!("{} / {}", kill_count(r), pmc_kills(r)),
+                )]
+            };
+            metrics.extend([
                 (
                     text("В голову", "Headshots"),
                     num(c.and_then(|v| v.headshots.or_else(|| v.head_kills()))),
@@ -1894,10 +1937,11 @@ impl Journal {
                         num(c.and_then(|v| v.shots))
                     ),
                 ),
-            ];
+            ]);
             for (i, (k, v)) in metrics.iter().enumerate() {
-                let left = i as i32 * a / 4;
-                let width = (i as i32 + 1) * a / 4 - left;
+                let columns = metrics.len() as i32;
+                let left = i as i32 * a / columns;
+                let width = (i as i32 + 1) * a / columns - left;
                 draw(k, left, 289, self.small, MUTED, width);
                 dc.baseline_text(
                     v,
@@ -2032,18 +2076,7 @@ impl Journal {
                     }
                 }
             } else {
-                draw(
-                    if c.and_then(|v| v.kills) == Some(0) {
-                        text("Нет убийств", "No kills")
-                    } else {
-                        text("Нет данных из списка убийств", "Kill list unavailable")
-                    },
-                    0,
-                    355,
-                    self.font,
-                    MUTED,
-                    a,
-                );
+                draw(&empty_kill_list(r), 0, 355, self.font, MUTED, a);
             }
         }
         if actual(r).is_none() && !self.show_stats && c.is_none_or(|v| v.victims.is_empty()) {

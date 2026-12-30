@@ -2834,7 +2834,8 @@ impl Journal {
                                 "Reset recognition calibration?\n\nOnly reset if OCR makes frequent or significant errors. The next raid will recalibrate the layout. Your journal will be kept.",
                             ),
                             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-                        ) != IDYES {
+                        ) != IDYES
+                        {
                             return Some(0);
                         }
                         if self.demo || crate::outcomes::reset_calibration() {
