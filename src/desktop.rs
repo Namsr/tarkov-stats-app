@@ -8,7 +8,7 @@ use settings::SettingsLayout;
 mod support;
 mod update;
 use journal::*;
-use update::{UPDATE, Updates};
+use update::{AUTO_UPDATE, CHECK_UPDATE, UPDATE, Updates};
 mod render;
 mod tray;
 pub(crate) fn update_tray() {
@@ -362,6 +362,9 @@ struct Journal {
     month: NaiveDate,
     extra: [HWND; 10],
     update_button: HWND,
+    auto_update_button: HWND,
+    manual_update_button: HWND,
+    auto_updates: bool,
     updates: Updates,
     manual_check: bool,
     hover: Option<usize>,
@@ -966,6 +969,7 @@ unsafe extern "system" fn toggle_style(
                 TO_TRAY => text("По крестику", "On window close"),
                 NOTIFY_SAVED => text("Громкость · 5–100%", "Volume · 5–100%"),
                 AUTOSTART => text("При входе", "At sign-in"),
+                AUTO_UPDATE => text("Проверка при запуске", "Check at startup"),
                 SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
                     1 => text("Предпросмотр без отправки данных", "Preview • no uploads"),
                     2 => text("Передача данных отключена", "Uploads disabled"),
@@ -1013,7 +1017,7 @@ unsafe extern "system" fn toggle_style(
             let focus = GetFocus() == window;
             fill(dc, &rect, PANEL);
             let font = SendMessageW(window, WM_GETFONT, 0, 0) as HFONT;
-            let top = (rect.bottom - 38) / 2;
+            let top = (rect.bottom - 36) / 2;
             draw_text(dc, &title, 10, top, font, TEXT, rect.right - 80);
             draw_text(dc, hint, 10, top + 19, font, MUTED, rect.right - 80);
             let x = rect.right - 56;
@@ -1249,6 +1253,7 @@ impl Journal {
                         | BORDERLESS
                         | TO_TRAY
                         | NOTIFY_SAVED
+                        | AUTO_UPDATE
                 ) {
                     BS_CHECKBOX as u32
                 } else {
@@ -1310,6 +1315,8 @@ impl Journal {
             SetWindowSubclass(season_picker, Some(filter_style), 1, 0);
         }
         let update_button = button(UPDATE, text("Проверить обновления", "Check for updates"));
+        let auto_update_button = button(AUTO_UPDATE, text("Обновления", "Updates"));
+        let manual_update_button = button(CHECK_UPDATE, text("Проверить сейчас", "Check now"));
         let extra = std::array::from_fn(|i| button(ROLE + i as u16, extra_label(i)));
         unsafe {
             for h in extra {
@@ -1414,7 +1421,7 @@ impl Journal {
         .chain(modes)
         .chain(extra)
         .chain(bars)
-        .chain([update_button])
+        .chain([update_button, auto_update_button, manual_update_button])
         .chain([kills_tab, stats_tab, english]);
         if controls.clone().any(|control| control.is_null()) {
             return Err(text(
@@ -1427,6 +1434,7 @@ impl Journal {
             set_font(control, font);
         }
         unsafe {
+            SetWindowSubclass(auto_update_button, Some(toggle_style), 1, 0);
             SendMessageW(setting_buttons[12], EM_SETLIMITTEXT, 3, 0);
             for i in [0, 1, 3, 6, 7, 8, 9, 10, 11] {
                 SetWindowSubclass(setting_buttons[i], Some(toggle_style), 1, 0);
@@ -1505,6 +1513,9 @@ impl Journal {
             month: today.with_day(1).unwrap(),
             extra,
             update_button,
+            auto_update_button,
+            manual_update_button,
+            auto_updates: demo || crate::windows::automatic_updates(),
             updates: Updates::default(),
             manual_check: false,
             hover: None,
@@ -1648,6 +1659,16 @@ impl Journal {
 
     fn show_page(&self) {
         unsafe {
+            for control in [self.auto_update_button, self.manual_update_button] {
+                ShowWindow(
+                    control,
+                    if self.settings_open {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
             ShowWindow(
                 self.season_picker,
                 if self.settings_open {
@@ -1832,6 +1853,17 @@ impl Journal {
     }
     fn setting_labels(&self) {
         self.update_sync_hint();
+        set_caption(self.auto_update_button, text("Обновления", "Updates"));
+        unsafe {
+            SendMessageW(
+                self.auto_update_button,
+                BM_SETCHECK,
+                self.auto_updates as usize,
+                0,
+            );
+            InvalidateRect(self.auto_update_button, ptr::null(), 0);
+        }
+        self.update_label();
         for (i, title, on) in [
             (
                 10,
@@ -2530,7 +2562,22 @@ impl Journal {
                     }
                 }
                 WM_COMMAND => match (wp as u16, (wp >> 16) as u16) {
-                    (UPDATE, 0) => self.request_update(window),
+                    (UPDATE | CHECK_UPDATE, 0) => self.request_update(window),
+                    (AUTO_UPDATE, 0) => {
+                        if self.demo || crate::windows::save_automatic_updates(!self.auto_updates) {
+                            self.auto_updates = !self.auto_updates;
+                            self.setting_labels();
+                        } else {
+                            show_message(
+                                window,
+                                text(
+                                    "Не удалось сохранить настройку обновлений.",
+                                    "Could not save the update setting.",
+                                ),
+                                MB_ICONERROR,
+                            );
+                        }
+                    }
                     (id, 0) if (ROLE..=KNEXT).contains(&id) => self.extra_command(window, id),
                     (BACK, 0) | (2, 0) if self.settings_open || self.detail.is_some() => {
                         if self.settings_open {
@@ -2834,7 +2881,8 @@ impl Journal {
                                 "Reset recognition calibration?\n\nOnly reset if OCR makes frequent or significant errors. The next raid will recalibrate the layout. Your journal will be kept.",
                             ),
                             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-                        ) != IDYES {
+                        ) != IDYES
+                        {
                             return Some(0);
                         }
                         if self.demo || crate::outcomes::reset_calibration() {

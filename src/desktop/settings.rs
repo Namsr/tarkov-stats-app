@@ -11,12 +11,16 @@ pub(super) struct SettingsLayout {
 }
 
 impl SettingsLayout {
+    fn app_rows() -> i32 {
+        4
+    }
+
     pub(super) fn new(width: i32, height: i32) -> Self {
         let left = ((width - 760) / 2).max(16);
-        let extra = ((height - 642) / 13).clamp(0, 17);
-        let row = 41 + extra;
+        let extra = ((height - 642) / 14).clamp(0, 17);
+        let row = 38 + extra;
         let app = 121 + 2 * extra;
-        let raids = app + row * 3 + 38 + extra;
+        let raids = app + row * Self::app_rows() + 38 + extra;
         Self {
             left,
             right: width - left,
@@ -102,13 +106,28 @@ impl Journal {
         let half = width / 2;
         let b = &self.setting_buttons;
         place(self.season_picker, right - 128, 69, 128, 30);
-        let tools = (app + 3 * row + raids - 30) / 2;
+        let tools = (app + SettingsLayout::app_rows() * row + raids - 30) / 2;
         place(b[15], right - 270, tools, 112, 30);
         place(b[14], right - 148, tools, 148, 30);
         place(b[0], left + 10, app + 1, half - 18, row - 2);
         place(b[10], left + half + 6, app + 1, half - 16, row - 2);
         place(b[1], left + 10, app + row + 1, width - 20, row - 2);
-        let lang = app + 2 * row + (row - 32) / 2;
+        let updates = app + (SettingsLayout::app_rows() - 2) * row;
+        place(
+            self.auto_update_button,
+            left + 10,
+            updates + 1,
+            width - 190,
+            row - 2,
+        );
+        place(
+            self.manual_update_button,
+            right - 169,
+            updates + (row - 30) / 2,
+            159,
+            30,
+        );
+        let lang = app + (SettingsLayout::app_rows() - 1) * row + (row - 32) / 2;
         place(b[2], right - 158, lang, 66, 32);
         place(self.english, right - 84, lang, 66, 32);
         for (i, index) in [6, 7, 8, 9, 3].into_iter().enumerate() {
@@ -185,12 +204,12 @@ impl Journal {
         draw(
             text("РЕЙДЫ И ДАННЫЕ", "RAIDS AND DATA"),
             left,
-            (app + 3 * row + raids) / 2 - 9,
+            (app + SettingsLayout::app_rows() * row + raids) / 2 - 9,
             self.small,
             MUTED,
             width - 278,
         );
-        for (top, count) in [(app, 3), (raids, 7)] {
+        for (top, count) in [(app, SettingsLayout::app_rows()), (raids, 7)] {
             rounded(
                 dc,
                 RECT {
@@ -220,7 +239,7 @@ impl Journal {
         draw(
             text("Язык интерфейса", "Interface language"),
             left + 20,
-            app + 2 * row + (row - 19) / 2,
+            app + (SettingsLayout::app_rows() - 1) * row + (row - 19) / 2,
             self.font,
             TEXT,
             width - 192,
@@ -286,7 +305,7 @@ mod tests {
         for height in 642..=1000 {
             let layout = SettingsLayout::new(442, height);
             assert!(layout.bottom + 65 <= height);
-            assert!(layout.raids - (layout.app + 3 * layout.row) >= 38);
+            assert!(layout.raids - (layout.app + SettingsLayout::app_rows() * layout.row) >= 38);
         }
     }
 }
