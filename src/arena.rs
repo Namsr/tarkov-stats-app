@@ -130,10 +130,18 @@ pub fn scan(root: &Path) -> io::Result<Vec<RaidRow>> {
             } else {
                 continue;
             };
+            if crate::logs::old_file(&entry.path(), crate::IMPORT_START.get().copied()) {
+                continue;
+            }
             dest.push_str(&String::from_utf8_lossy(&fs::read(entry.path())?));
             dest.push('\n');
         }
         for row in parse(&lifecycle, &systems) {
+            if crate::IMPORT_START.get().is_some_and(|t| {
+                chrono::DateTime::parse_from_rfc3339(&row.started_at).map_or(true, |v| v < *t)
+            }) {
+                continue;
+            }
             rows.insert(row.id.clone(), row);
         }
     }

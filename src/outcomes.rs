@@ -922,6 +922,9 @@ fn trigger(file: &Path, local: bool) -> Option<DateTime<Utc>> {
 }
 
 fn tail(file: &Path, local: bool) -> Option<String> {
+    if logs::old_file(file, crate::IMPORT_START.get().copied()) {
+        return None;
+    }
     let mut f = fs::File::open(file).ok()?;
     let size = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(size.saturating_sub(if local {

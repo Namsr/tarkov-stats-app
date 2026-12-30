@@ -96,6 +96,42 @@ struct App {
 
 type Shared = Arc<Mutex<App>>;
 
+// A pre-existing journal keeps its original import policy. A new one gets a
+// durable watermark before any monitor, OCR worker or Arena reader starts.
+static IMPORT_START: std::sync::OnceLock<chrono::DateTime<Utc>> = std::sync::OnceLock::new();
+fn initialize_journal(
+    db: &mut Connection,
+    now: chrono::DateTime<Utc>,
+) -> rusqlite::Result<Option<chrono::DateTime<Utc>>> {
+    use rusqlite::OptionalExtension;
+    let tx = db.transaction()?;
+    let existing: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='raids')",
+        [],
+        |row| row.get(0),
+    )?;
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS import_start (singleton INTEGER PRIMARY KEY CHECK(singleton=1), utc_ms INTEGER NOT NULL)")?;
+    if !existing {
+        tx.execute(
+            "INSERT OR IGNORE INTO import_start VALUES(1,?1)",
+            [now.timestamp_millis()],
+        )?;
+    }
+    let time: Option<i64> = tx
+        .query_row(
+            "SELECT utc_ms FROM import_start WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    tx.commit()?;
+    time.map(|v| {
+        chrono::DateTime::from_timestamp_millis(v)
+            .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, v))
+    })
+    .transpose()
+}
 fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
     let transaction = db.transaction()?;
     {
@@ -128,6 +164,12 @@ fn save(db: &mut Connection, raids: Vec<logs::Raid>) -> rusqlite::Result<()> {
         )?;
         let mut party=transaction.prepare_cached("INSERT INTO raid_party VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET in_party=excluded.in_party WHERE in_party<>excluded.in_party")?;
         for raid in raids {
+            if IMPORT_START
+                .get()
+                .is_some_and(|start| raid.started_at < *start)
+            {
+                continue;
+            }
             let changed = insert.execute(params![
                 raid.id,
                 raid.map,
@@ -413,12 +455,20 @@ fn run() -> Result<(), &'static str> {
         Connection::open(store.join("journal.db"))
     }
     .map_err(|_| text("Не удалось открыть журнал.", "Could not open the journal."))?;
-    db.execute_batch(SCHEMA).map_err(|_| {
+    let start = initialize_journal(&mut db, Utc::now()).map_err(|_| {
         text(
             "Не удалось подготовить журнал.",
             "Could not initialize the journal.",
         )
     })?;
+    if !demo_mode
+        && preview.is_none()
+        && let Some(start) = start
+    {
+        IMPORT_START
+            .set(start)
+            .map_err(|_| "Journal already initialized")?;
+    }
     let previewing = preview.is_some();
     if let Some(path) = preview {
         let raids =
@@ -608,4 +658,22 @@ mod tests {
         assert_eq!(result[0].ended_at, raid.ended_at.map(|t| t.to_rfc3339()));
         assert!(result[0].estimated_end.is_none());
     }
+}
+
+#[test]
+fn fresh_import_boundary_survives_restart_and_leaves_existing_history_alone() {
+    let now = Utc::now();
+    let mut db = Connection::open_in_memory().unwrap();
+    let since = initialize_journal(&mut db, now).unwrap().unwrap();
+    assert_eq!(since.timestamp_millis(), now.timestamp_millis());
+    assert_eq!(
+        initialize_journal(&mut db, now + ChronoDuration::days(1)).unwrap(),
+        Some(since)
+    );
+    let mut old = Connection::open_in_memory().unwrap();
+    old.execute_batch(SCHEMA).unwrap();
+    save(&mut old, demo()).unwrap();
+    let count = rows(&old, false).unwrap().len();
+    assert!(initialize_journal(&mut old, now).unwrap().is_none());
+    assert_eq!(rows(&old, false).unwrap().len(), count);
 }

@@ -125,13 +125,32 @@ fn go(list: HWND, t: Thumb, top: i32) {
 const SCROLL_MS: u128 = 230;
 const WHEEL_TIMER: usize = 0x7453;
 #[derive(Clone, Copy)]
-struct Motion {
+pub(super) struct Motion {
     start: std::time::Instant,
     from: f64,
     slope: f64,
     target: i32,
 }
 impl Motion {
+    pub(super) fn finished(self) -> bool {
+        self.start.elapsed().as_millis() >= SCROLL_MS
+    }
+    pub(super) fn toward(motion: Option<Self>, first: i32, target: i32) -> Self {
+        let (from, speed) = motion.map_or((first as f64, 0.), Motion::current);
+        let distance = target as f64 - from;
+        let slope = if speed * distance > 0. {
+            speed.signum() * speed.abs().min(2.5 * distance.abs())
+        } else {
+            0.
+        };
+        Self {
+            start: std::time::Instant::now(),
+            from,
+            slope,
+            target,
+        }
+    }
+
     // Hermite interpolation: a second notch carries the current velocity
     // without overshooting or restarting the ease-in from rest.
     fn sample(self, t: f64) -> (f64, f64) {
@@ -145,7 +164,7 @@ impl Motion {
     fn current(self) -> (f64, f64) {
         self.sample(self.start.elapsed().as_secs_f64() * 1000. / SCROLL_MS as f64)
     }
-    fn position(self) -> f64 {
+    pub(super) fn position(self) -> f64 {
         self.current().0
     }
 }
@@ -195,22 +214,10 @@ fn wheel(list: HWND, bar: HWND, t: Thumb, delta: i32) {
     if target == top {
         return;
     }
-    let (from, speed) = motion.map_or((t.first as f64, 0.), Motion::current);
-    let distance = target as f64 - from;
-    let slope = if speed * distance > 0. {
-        speed.signum() * speed.abs().min(2.5 * distance.abs())
-    } else {
-        0.
-    };
     if motion_allowed()
         && (motion.is_some() || unsafe { SetTimer(list, WHEEL_TIMER, 10, None) } != 0)
     {
-        MOTION.set(Some(Motion {
-            start: std::time::Instant::now(),
-            from,
-            slope,
-            target,
-        }));
+        MOTION.set(Some(Motion::toward(motion, t.first, target)));
     } else {
         stop(list);
         go(list, t, target);
@@ -387,7 +394,7 @@ unsafe extern "system" fn list_events(
         if GetDlgCtrlID(list) == HISTORY as i32 {
             if msg == WM_TIMER && wp == WHEEL_TIMER {
                 if let Some(m) = MOTION.get() {
-                    if m.start.elapsed().as_millis() >= SCROLL_MS {
+                    if m.finished() {
                         stop(list);
                         if let Some(t) = thumb(list, bar) {
                             go(list, t, m.target);
