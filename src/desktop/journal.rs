@@ -554,7 +554,7 @@ impl Journal {
             place(self.profile, 10, h - 40, side - 20, 30);
         }
         unsafe {
-            let list = self.rowsize[2];
+            let list = self.rowsize[1];
             if SendMessageW(self.maps, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) != list {
                 SendMessageW(
                     self.maps,
@@ -585,7 +585,6 @@ impl Journal {
             );
         }
         place(self.all_days, w - 109, 151, 84, 26);
-        place(self.density, w - 127, 370, 111, 28);
         place(self.history, left, 428, w - left - 16, h - 441);
         place(self.kills_tab, edge, 245, 102, 38);
         place(self.stats_tab, edge + 105, 245, 166, 38);
@@ -987,34 +986,20 @@ impl Journal {
         } else {
             f32::from(active)
         };
-        let margin = ((r.right - r.bottom).max(0) as f32 * progress / 2.).round() as i32;
-        let cell = rect(
-            margin,
-            0,
-            if progress == 1. {
-                margin + r.bottom.min(r.right)
-            } else {
-                r.right - margin
-            },
-            r.bottom,
-        );
-        rounded(
-            dc,
-            cell,
-            bg,
-            bg,
-            7 + ((r.bottom - 7) as f32 * progress).round() as i32,
-        );
+        // Keep the text layout fixed while both edges move about the same center.
+        let margin = (r.right - r.bottom).max(0) as f32 * progress * 0.5;
+        render::date_shape(dc, r, bg, margin, progress);
         if inside || focus {
+            let inset = margin.round() as i32;
             fill(
                 dc,
-                &rect(cell.left + 4, r.bottom - 3, cell.right - 4, r.bottom - 1),
+                &rect(inset + 4, r.bottom - 3, r.right - inset - 4, r.bottom - 1),
                 if bg == PANEL { MINT } else { BACKGROUND },
             );
         }
         dc.day_number(
             &day.day().to_string(),
-            cell,
+            r,
             self.small,
             if bg == PANEL { 0x939393 } else { BACKGROUND },
         );
@@ -1535,12 +1520,14 @@ impl Journal {
         let top = if narrow { y - 22 } else { y - 9 };
         draw(&time, xs[0], top, MUTED, xs[1] - xs[0]);
         let mut x = xs[1];
-        if !narrow
-            && self.style > 0
-            && let Some(i) = TILE_MAPS.iter().position(|m| *m == r.map)
-        {
-            dc.map(i, x, y - 12, 32);
-            x += 39;
+        if let Some(i) = TILE_MAPS.iter().position(|m| *m == r.map) {
+            if narrow {
+                dc.map(i, x, top, 24);
+                x += 29;
+            } else {
+                dc.map(i, x, y - 12, 32);
+                x += 39;
+            }
         }
         draw(
             label(&r.map),
@@ -1564,7 +1551,6 @@ impl Journal {
             };
             draw(&deaths, xs[3], result_y, TEXT, xs[4] - xs[3]);
             draw(&duration_label(r), xs[4], result_y, TEXT, w - xs[4] - 16);
-            draw("›", w - 14, result_y, MUTED, 13);
             return;
         }
         if narrow {
@@ -1585,7 +1571,6 @@ impl Journal {
         draw(&result, xs[3], result_y, c, xs[4] - xs[3] - 2);
         draw(&duration_label(r), xs[4], result_y, TEXT, xs[5] - xs[4]);
         draw(&kill_count(r), xs[5], result_y, TEXT, w - xs[5] - 13);
-        draw("›", w - 14, result_y, MUTED, 13);
     }
 
     pub(super) fn paint_details(&self, dc: &Canvas, w: i32, h: i32, i: usize) {

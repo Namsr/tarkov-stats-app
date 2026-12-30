@@ -449,6 +449,23 @@ pub fn frame(dc: &Canvas, r: &RECT, c: u32) {
             .DrawRectangle(&dc.bounds(*r, 0.5), dc.brush(c), 1., None);
     }
 }
+pub fn date_shape(dc: &Canvas, r: RECT, color: u32, margin: f32, progress: f32) {
+    let mut bounds = dc.bounds(r, 0.);
+    bounds.left += margin;
+    bounds.right -= margin;
+    let radius = 3.5 + (0.5 * (bounds.bottom - bounds.top) - 3.5) * progress;
+    let shape = D2D1_ROUNDED_RECT {
+        rect: bounds,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe {
+        dc.surface
+            .target
+            .FillRoundedRectangle(&shape, dc.brush(color));
+    }
+}
+
 pub fn rounded(dc: &Canvas, r: RECT, base: u32, border: u32, diameter: i32) {
     let radius = diameter as f32 / 2.;
     let shape = D2D1_ROUNDED_RECT {
