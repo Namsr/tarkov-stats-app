@@ -1989,3 +1989,38 @@ fn sparse_rows_keep_identity_and_partial_status() {
     assert_eq!(c.pages, [0, 2, 2, 1]);
     assert_eq!(c.unclassified, 2);
 }
+
+#[test]
+#[ignore = "read-only replay from local logs and diagnostic crops"]
+fn replay_transition_binding() {
+    let time = std::env::var("EFT_END_MS").unwrap();
+    let end = chrono::DateTime::from_timestamp_millis(time.parse().unwrap()).unwrap();
+    let raids =
+        crate::logs::scan(std::path::Path::new(&std::env::var_os("EFT_LOGS").unwrap())).unwrap();
+    let raid = crate::outcomes::matching_raid(&raids, end).expect("one matching raid");
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+    }
+    let readers = engines();
+    let root = PathBuf::from(std::env::var_os("EFT_REPLAY").unwrap());
+    let mut session = Session::default();
+    for kind in ["outcome", "kills", "stats", "end", "end-repeat"] {
+        let file = format!("{kind}-{time}.png");
+        if root.join(&file).exists() {
+            session.observe(&load_frame(&root, &file), &readers);
+        }
+    }
+    let s = session.finish();
+    println!(
+        "map={} mode={:?} rows={} kills={:?} shots={:?} hits={:?} damage={:?} xp={:?}",
+        raid.map,
+        raid.metrics.mode,
+        s.details.len(),
+        s.kills,
+        s.shots,
+        s.hits,
+        s.damage,
+        s.xp
+    );
+    assert!(!s.details.is_empty());
+}
