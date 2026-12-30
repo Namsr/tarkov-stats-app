@@ -155,6 +155,19 @@ pub fn watch_preference() -> Option<bool> {
     setting_flag(w!("WatchGame"))
 }
 
+// Independent from sharing consent. Missing preference means check at startup.
+pub fn automatic_updates() -> bool {
+    automatic_updates_value(setting_flag(w!("AutoUpdateChecks")))
+}
+
+pub(crate) fn automatic_updates_value(saved: Option<bool>) -> bool {
+    saved.unwrap_or(true)
+}
+
+pub fn save_automatic_updates(enabled: bool) -> bool {
+    write_flag(w!("AutoUpdateChecks"), enabled)
+}
+
 pub fn sync_enabled() -> bool {
     setting_flag(w!("SyncConsentV3")).unwrap_or(false)
 }

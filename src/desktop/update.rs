@@ -11,6 +11,8 @@ use std::{
     thread::JoinHandle,
 };
 pub(super) const UPDATE: u16 = 180;
+pub(super) const AUTO_UPDATE: u16 = 185;
+pub(super) const CHECK_UPDATE: u16 = 186;
 const API: &str = "https://api.github.com/repos/Namsr/tarkov-stats-app/releases/latest";
 const ROOT: &str = "https://github.com/Namsr/tarkov-stats-app/releases/download";
 const SETUP: &str = "TarkovStatsSetup.exe";
@@ -257,9 +259,13 @@ impl Updates {
         }));
     }
 }
+fn should_check_on_open(demo: bool, enabled: bool) -> bool {
+    !demo && enabled
+}
+
 impl Journal {
     pub(super) fn check_on_open(&mut self) {
-        if !self.demo && crate::windows::sync_enabled() {
+        if should_check_on_open(self.demo, self.auto_updates) {
             self.updates.check();
         }
         self.update_label();
@@ -283,7 +289,24 @@ impl Journal {
             text("Проверить обновления", "Check for updates").to_owned()
         };
         set_caption(self.update_button, &title);
+        let manual_title = if state.job.is_some() {
+            if state.clicked {
+                text("Обновление…", "Updating…").to_owned()
+            } else {
+                text("Проверка…", "Checking…").to_owned()
+            }
+        } else if let Some(p) = &state.available {
+            format!("{} {}", text("Установить", "Install"), p.tag)
+        } else {
+            text("Проверить сейчас", "Check now").to_owned()
+        };
+        set_caption(self.manual_update_button, &manual_title);
         unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                self.manual_update_button,
+                i32::from(state.job.is_none()),
+            );
+            InvalidateRect(self.manual_update_button, ptr::null(), 0);
             ShowWindow(
                 self.update_button,
                 if state.available.is_some() {
@@ -372,8 +395,8 @@ impl Journal {
                     "Could not start the update.",
                 ),
                 Ok(()) if self.updates.available.is_some() => text(
-                    "Есть обновление. Нажмите подсвеченную стрелку для установки и перезапуска.",
-                    "Update available. Click the highlighted arrow to install and restart.",
+                    "Есть обновление. Нажмите подсвеченную стрелку или «Установить» в настройках.",
+                    "Update available. Click the highlighted arrow or Install in Settings.",
                 ),
                 Ok(()) => text(
                     "Установлена актуальная версия.",
@@ -410,6 +433,16 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_checks_use_only_the_update_preference() {
+        for (saved, expected) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let enabled = crate::windows::automatic_updates_value(saved);
+            assert_eq!(enabled, expected);
+            assert_eq!(should_check_on_open(false, enabled), expected);
+            assert!(!should_check_on_open(true, enabled));
+        }
+    }
+
     #[test]
     fn stable_release_only() {
         let data = b"MZtest";
