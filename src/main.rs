@@ -509,7 +509,7 @@ fn run() -> Result<(), &'static str> {
         })?;
     }
     #[cfg(windows)]
-    sync::schema(&db).map_err(|_| "Could not initialize sharing")?;
+    sync::initialize(&db).map_err(|_| "Could not initialize sharing")?;
     let data = Arc::new(Mutex::new(App {
         arena: arena_root
             .as_deref()
@@ -567,7 +567,9 @@ async fn monitor(app: Shared, folder: Option<PathBuf>, watch_game: bool) {
             last_scan = Some(Instant::now());
         }
         #[cfg(windows)]
-        if last_sync.is_none_or(|last| last.elapsed() >= SCAN_INTERVAL) {
+        if windows::APP_SERVICES_ENABLED
+            && last_sync.is_none_or(|last| last.elapsed() >= SCAN_INTERVAL)
+        {
             let data = app.clone();
             let _ = tokio::task::spawn_blocking(move || sync::tick(&data)).await;
             last_sync = Some(Instant::now());

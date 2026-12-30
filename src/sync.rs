@@ -100,6 +100,16 @@ pub(crate) fn crypt(bytes: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    // Pausing sharing is not a migration or a sign-out: leave the old outbox,
+    // revision/ack state and credentials exactly as they are.
+    if windows::APP_SERVICES_ENABLED {
+        schema(db)
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS share_changed(id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS share_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);")?;
     reduce_legacy_queue(db)?;
@@ -225,6 +235,9 @@ fn token(key: &[u8]) -> String {
     format!("{}.{}", hex(&key[..16]), hex(&key[16..48]))
 }
 pub fn enable(shared: &Shared) -> bool {
+    if !windows::APP_SERVICES_ENABLED {
+        return false;
+    }
     let Ok(app) = shared.lock() else { return false };
     if app.demo {
         return false;
@@ -261,6 +274,9 @@ pub fn enable(shared: &Shared) -> bool {
         && windows::save_sync(true)
 }
 pub fn disable(_shared: &Shared) -> bool {
+    if !windows::APP_SERVICES_ENABLED {
+        return false;
+    }
     windows::save_sync(false)
 }
 fn ms(s: &str) -> Option<i64> {
@@ -744,6 +760,71 @@ pub fn stats(shared: &Shared, mode: &str, map: Option<&str>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_services_keep_local_queue_and_credentials_unchanged() {
+        assert!(!windows::APP_SERVICES_ENABLED);
+        let fresh = Connection::open_in_memory().unwrap();
+        initialize(&fresh).unwrap();
+        assert_eq!(
+            fresh
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name LIKE 'share_%'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::SCHEMA).unwrap();
+        schema(&db).unwrap();
+        // An older payload would be reduced by the enabled startup migration.
+        // Paused startup must not touch it or the installation credential.
+        let raw = r#"{"started_at":123456789,"ended_at":123466789,"stats":{"kills":1}}"#;
+        db.execute("INSERT INTO share_outbox(id,revision,payload,digest,acked,poison) VALUES ('old',7,?1,'digest',3,2)", [raw]).unwrap();
+        db.execute("INSERT INTO share_v2(singleton,cutoff,credential,registered) VALUES(1,123,x'010203',1)", []).unwrap();
+        db.execute("INSERT INTO share_changed(id) VALUES('pending')", [])
+            .unwrap();
+        initialize(&db).unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(crate::App {
+            arena: Vec::new(),
+            db,
+            demo: false,
+            state: "ready",
+            sync: "off",
+        }));
+        assert!(!enable(&shared));
+        assert!(!disable(&shared));
+        tick(&shared);
+        assert!(stats(&shared, "regular", None).is_none());
+        assert!(request("register", "not-a-real-credential", None).is_err());
+        let a = shared.lock().unwrap();
+        let existing: (i64, String, String, i64, i64) =
+            a.db.query_row(
+                "SELECT revision,payload,digest,acked,poison FROM share_outbox WHERE id='old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(existing, (7, raw.into(), "digest".into(), 3, 2));
+        let identity: (i64, Vec<u8>, i64) =
+            a.db.query_row(
+                "SELECT cutoff,credential,registered FROM share_v2 WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(identity, (123, vec![1, 2, 3], 1));
+        assert_eq!(
+            a.db.query_row("SELECT id FROM share_changed", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "pending"
+        );
+        assert_eq!(a.sync, "off");
+    }
+
     #[test]
     fn quota_wait_and_transient_retries() {
         assert_eq!(retry_delay(429, Some(72000), 1, 0), 72000);

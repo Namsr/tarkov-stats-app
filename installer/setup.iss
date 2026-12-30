@@ -77,10 +77,8 @@ russian.Combat=Распознавать имена, оружие и дистан
 english.Combat=Read names, weapons and kill distances
 russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. Windows может запросить разрешение скрыть рамку.
 english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
-russian.Sharing=Обмен статистикой с сайтом
-english.Sharing=Share raid statistics with the website
-russian.Local=При первом включении приложение запросит согласие. Без него журнал останется на ПК.
-english.Local=The app asks for consent before sharing for the first time. Until then your journal stays on this PC.
+russian.Local=Журнал хранится на этом ПК. Вход в аккаунт и обмен статистикой временно недоступны.
+english.Local=Your journal stays on this PC. Account sign-in and statistics sharing are temporarily unavailable.
 russian.RemoveLogs=Удалять импортированные логи Tarkov после выхода из игры
 english.RemoveLogs=Delete imported Tarkov logs after the game exits
 russian.Days=Срок хранения логов в днях
@@ -113,9 +111,6 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; 
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetails"; ValueData: "{code:Choice|7}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "BackgroundOCR"; ValueData: "{code:Choice|2}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless"; ValueData: "{code:Choice|3}"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncEnabled"; ValueData: "{code:Choice|4}"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncPromptedV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncConsentV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings and NoSharing
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CleanupEnabled"; ValueData: "{code:Choice|5}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RetentionDays"; ValueData: "{code:Choice|6}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
@@ -133,7 +128,7 @@ var
   LogsPage: TInputDirWizardPage;
   StartupHelp: TNewButton;
   Prefs: TWizardPage;
-  Recognition, Details, Sharing, Cleanup: TNewCheckBox;
+  Recognition, Details, Cleanup: TNewCheckBox;
   IncludeDetails: Boolean;
   Days: TNewComboBox;
   DaysLabel: TNewStaticText;
@@ -141,11 +136,6 @@ var
 function FreshSettings(): Boolean;
 begin
   Result := ExpandConstant('{param:APPUPDATE|0}') <> '1';
-end;
-
-function NoSharing(): Boolean;
-begin
-  Result := not Sharing.Checked;
 end;
 
 function ReadChoice(Name: String): Boolean;
@@ -168,7 +158,6 @@ begin
   end;
   Selected := Recognition.Checked;
   if Param = '3' then Selected := Selected and ReadChoice('Borderless')
-  else if Param = '4' then Selected := Sharing.Checked
   else if Param = '5' then Selected := Cleanup.Checked
   else if Param = '7' then Selected := IncludeDetails;
   if Selected then Result := '1' else Result := '0';
@@ -381,9 +370,7 @@ begin
     IncludeDetails := Existing = 1
   else IncludeDetails := not RegValueExists(HKCU, '{#SettingsKey}', 'CombatOCR') or ReadChoice('CombatOCR');
   Note('Capture', 48, 52);
-  Sharing := OptionBox('Sharing', 0, 105);
-  Sharing.Checked := ReadChoice('SyncConsentV3');
-  Note('Local', 129, 32);
+  Note('Local', 105, 48);
   Cleanup := OptionBox('RemoveLogs', 0, 163);
   Cleanup.Checked := ReadChoice('CleanupEnabled');
   DaysLabel := TNewStaticText.Create(Prefs);

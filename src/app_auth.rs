@@ -331,6 +331,9 @@ fn sign_in() -> io::Result<()> {
     Err(error())
 }
 pub(crate) fn show(window: HWND) {
+    if !crate::windows::APP_SERVICES_ENABLED {
+        return;
+    }
     if !online() {
         message(
             window,
@@ -405,6 +408,16 @@ pub(crate) fn show(window: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_account_entry_and_http_are_noops() {
+        assert!(!crate::windows::APP_SERVICES_ENABLED);
+        show(std::ptr::null_mut());
+        assert!(!online());
+        assert!(request("start", None, Some(json!({"version":2}))).is_err());
+        assert!(!BUSY.load(Ordering::Acquire));
+    }
+
     #[test]
     fn pkce_rfc7636_vector() {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
