@@ -724,10 +724,17 @@ impl Journal {
                 ABOUT => {
                     show_message(
                         window,
-                        text(
-                            "Tarkov Stats\nNamsr · tarkovstats.ru\n\nРейды и время — локальные логи игры и экраны итогов. ≈ означает оценку по логам, включая возможное наблюдение. Имена и попадания распознаются локально и могут содержать ошибки.\n\nМиниатюры карт — Tarkov.dev / The Hideout · CC BY-NC-SA 4.0.",
-                            "Tarkov Stats\nNamsr · tarkovstats.ru\n\nLocal game logs and results screens. ≈ marks log estimates that may include spectating. Names and hits are read locally and can contain errors.\n\nMap thumbnails — Tarkov.dev / The Hideout · CC BY-NC-SA 4.0.",
-                        ),
+                        if cfg!(feature = "signing") {
+                            text(
+                                "Tarkov Stats · Namsr\nСхематические значки карт. Распознавание может ошибаться. Расширенный справочник имён отключён.",
+                                "Tarkov Stats · Namsr\nSchematic map icons. OCR may make mistakes. Extended name matching is disabled.",
+                            )
+                        } else {
+                            text(
+                                "Tarkov Stats\nNamsr · tarkovstats.ru\n\nРейды и время — локальные логи игры и экраны итогов. ≈ означает оценку по логам, включая возможное наблюдение. Имена и попадания распознаются локально и могут содержать ошибки.\n\nКарты — Tarkov.dev / The Hideout. SVG-атлас — CC BY-NC-SA 4.0. Отдельные тайлы см. в THIRD-PARTY.md.",
+                                "Tarkov Stats\nNamsr · tarkovstats.ru\n\nLocal game logs and results screens. ≈ marks log estimates that may include spectating. Names and hits are read locally and can contain errors.\n\nMaps by Tarkov.dev / The Hideout. SVG atlas under CC BY-NC-SA 4.0. See THIRD-PARTY.md for other tiles.",
+                            )
+                        },
                         MB_ICONINFORMATION,
                     );
                     return;

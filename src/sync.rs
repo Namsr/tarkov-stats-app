@@ -323,10 +323,11 @@ fn weapon(s: Option<&str>) -> Option<String> {
         }
         _ => code,
     };
-    include_str!("telemetry_weapons_v1.txt")
-        .lines()
-        .any(|allowed| allowed == code)
-        .then_some(code)
+    #[cfg(feature = "signing")]
+    let codes = "M4A1\nM9A3\nMOSIN SNIPER";
+    #[cfg(not(feature = "signing"))]
+    let codes = include_str!("telemetry_weapons_v1.txt");
+    codes.lines().any(|allowed| allowed == code).then_some(code)
 }
 
 fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {

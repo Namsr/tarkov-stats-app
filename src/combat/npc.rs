@@ -9,7 +9,11 @@ struct Entry {
 
 static CATALOG: LazyLock<HashMap<&'static str, Vec<Entry>>> = LazyLock::new(|| {
     let mut groups = HashMap::<_, Vec<_>>::new();
-    for row in include_str!("../killer_names.tsv").lines() {
+    #[cfg(not(feature = "signing"))]
+    let aliases = include_str!("../killer_names.tsv");
+    #[cfg(feature = "signing")]
+    let aliases = "";
+    for row in aliases.lines() {
         let mut cols = row.split('\t');
         let faction = cols.next().unwrap();
         let id = cols.next().unwrap();
@@ -90,7 +94,7 @@ pub(crate) fn infer_killer(name: &str, reported: bool) -> Option<&'static str> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "signing")))]
 mod tests {
     use super::*;
     use crate::combat::{Kill, Stats};

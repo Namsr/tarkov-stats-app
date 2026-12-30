@@ -372,6 +372,9 @@ impl Canvas {
     }
     pub fn map(&self, i: usize, x: i32, y: i32, width: i32) {
         let mut maps = self.surface.maps.borrow_mut();
+        #[cfg(feature = "signing")]
+        let (atlas,slot) = (MAP_TILES,i);
+        #[cfg(not(feature = "signing"))]
         let (atlas, slot) = if i >= MAP_TILES.len() / MAP_TILE_BYTES {
             (
                 &include_bytes!("../../assets/map-thumbnails/extra.bgra")[..],

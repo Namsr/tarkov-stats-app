@@ -272,6 +272,11 @@ const FADE: usize = 3;
 const FIRST_DAY: u16 = 200;
 const CALENDAR_DAYS: usize = 42;
 const MAP_TILE_BYTES: usize = 40 * 30 * 4;
+#[cfg(feature = "signing")]
+mod markers;
+#[cfg(feature = "signing")]
+const MAP_TILES: &[u8] = &markers::TILES;
+#[cfg(not(feature = "signing"))]
 const MAP_TILES: &[u8] = include_bytes!("../assets/map-thumbnails/tiles.bgra");
 const TILE_MAPS: &[&str] = &[
     "",

@@ -782,14 +782,23 @@ fn head_kills_require_every_row() {
 
 #[test]
 fn killer_evidence() {
+    // The signing variant has no extended dictionary. Direct observations
+    // and generic player / scav evidence still apply.
+    let catalog = |faction| {
+        if cfg!(feature = "signing") {
+            None
+        } else {
+            Some(faction)
+        }
+    };
     for (name, report, expected) in [
-        ("Тайпан", false, Some("RAIDER")),
-        ("Salobon", false, Some("GUARD")),
-        ("Салобон", false, Some("GUARD")),
-        ("Килла", false, Some("BOSS")),
+        ("Тайпан", false, catalog("RAIDER")),
+        ("Salobon", false, catalog("GUARD")),
+        ("Салобон", false, catalog("GUARD")),
+        ("Килла", false, catalog("BOSS")),
         ("Секач", false, None),
         ("Balu", false, None),
-        ("Victor Silva", false, Some("UNTAR")),
+        ("Victor Silva", false, catalog("UNTAR")),
         ("Nick_22", true, Some("PMC")),
         ("Killa", true, Some("PMC")),
         ("Степан Тихий", false, Some("SCAV")),

@@ -1,0 +1,135 @@
+name: Windows build
+on:
+  push:
+    branches: [main, feature/signpath-preparation]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sign:
+        type: boolean
+        description: Request manual SignPath approval for the signing candidate on main
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      WANT_SIGNATURE: ${{ github.event_name == 'workflow_dispatch' && inputs.sign && github.ref == 'refs/heads/main' && vars.SIGNPATH_ENABLED == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate request and install build tools
+        shell: pwsh
+        run: |
+          if ('${{ inputs.sign }}' -eq 'true' -and $env:WANT_SIGNATURE -ne 'true') { throw 'Signing requires main and explicit activation' }
+          rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          "RUSTUP_TOOLCHAIN=1.98.1-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (!$rc) { throw 'Windows SDK required' }
+          "TS_RC=$($rc.FullName)" >> $env:GITHUB_ENV
+          $exe = "$env:RUNNER_TEMP\inno.exe"
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $exe
+          if ((Get-FileHash $exe).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Unexpected installer' }
+          $tool = "$env:RUNNER_TEMP\Inno"
+          $p = Start-Process $exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$tool`"" -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -or !(Test-Path "$tool\ISCC.exe")) { throw 'Inno Setup unavailable' }
+          "ISCC=$tool\ISCC.exe" >> $env:GITHUB_ENV
+      - name: Test full journal and build signing candidate
+        shell: pwsh
+        run: |
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Dependency download failed' }
+          cargo test --offline --locked
+          if ($LASTEXITCODE) { throw 'Journal tests failed' }
+          cargo test --offline --locked --features signing
+          if ($LASTEXITCODE) { throw 'Signing variant tests failed' }
+          python scripts/notices.py x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Dependency notices failed' }
+          cargo build --release --locked --offline --features signing
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          ./scripts/check-artifact.ps1 target/release/tarkov-stats-app.exe
+      - name: Upload application for review
+        id: app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-app
+          path: target/release/tarkov-stats-app.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Request SignPath approval for app
+        if: env.WANT_SIGNATURE == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_APP_CONFIG }}
+          github-artifact-id: ${{ steps.app.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1200
+          output-artifact-directory: approved-app
+      - name: Check approved app
+        if: env.WANT_SIGNATURE == 'true'
+        shell: pwsh
+        env:
+          EXPECTED_SIGNER: ${{ vars.SIGNPATH_CERT_SHA256 }}
+        run: |
+          $signed = 'approved-app/tarkov-stats-app.exe'
+          ./scripts/check-artifact.ps1 $signed -Signed
+          Copy-Item $signed 'target/release/tarkov-stats-app.exe' -Force
+      - name: Package the verified app
+        shell: pwsh
+        run: |
+          & $env:ISCC /Q /DSigningBuild installer/setup.iss
+          if ($LASTEXITCODE) { throw 'Inno build failed' }
+          ./scripts/check-artifact.ps1 target/installer/TarkovStatsSetup.exe
+      - name: Upload installer for review
+        id: setup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-setup
+          path: target/installer/TarkovStatsSetup.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Request SignPath approval for setup
+        if: env.WANT_SIGNATURE == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_SETUP_CONFIG }}
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1200
+          output-artifact-directory: approved-setup
+      - name: Check approved setup
+        if: env.WANT_SIGNATURE == 'true'
+        shell: pwsh
+        env:
+          EXPECTED_SIGNER: ${{ vars.SIGNPATH_CERT_SHA256 }}
+        run: |
+          $signed = 'approved-setup/TarkovStatsSetup.exe'
+          ./scripts/check-artifact.ps1 $signed -Signed
+          Copy-Item $signed 'target/installer/TarkovStatsSetup.exe' -Force
+      - name: Prepare private candidate with checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/tarkov-stats-app.exe,target/installer/TarkovStatsSetup.exe,target/Dependency-Licenses.txt,LICENSE,docs/privacy.*.txt,docs/THIRD-PARTY.md,CODE_SIGNING.md dist/
+          Get-ChildItem dist/*.exe | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content dist/SHA256SUMS -Encoding ascii
+          "Commit $env:GITHUB_SHA" | Set-Content dist/REVISION
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-${{ env.WANT_SIGNATURE == 'true' && 'signed' || 'unsigned' }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

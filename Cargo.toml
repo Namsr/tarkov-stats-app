@@ -3,6 +3,11 @@ name = "tarkov-stats-app"
 version = "0.6.0"
 edition = "2024"
 publish = false
+license = "MIT"
+
+[features]
+# Keep the ordinary journal unchanged. The signing candidate uses only first-party artwork.
+signing = []
 
 [dependencies]
 chrono = { version = "0.4.45", features = ["serde"] }

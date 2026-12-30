@@ -18,6 +18,10 @@ AppId=TarkovStatsApp
 #endif
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductName=Tarkov Stats
+VersionInfoProductVersion={#AppVersion}.0
+VersionInfoProductTextVersion={#AppVersion}
 AppPublisher=Tarkov Stats
 AppPublisherURL=https://tarkovstats.ru/
 DefaultDirName={localappdata}\Programs\Tarkov Stats
@@ -27,8 +31,12 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 MinVersion=10.0
 WizardStyle=modern dark
+#ifndef SigningBuild
 SetupIconFile=tarkov-stats.ico
 UninstallDisplayIcon={app}\tarkov-stats.ico
+#else
+UninstallDisplayIcon={app}\tarkov-stats-app.exe
+#endif
 OutputDir=..\target\installer
 #ifdef Preview
 OutputBaseFilename=TarkovStatsPreview
@@ -42,8 +50,8 @@ LanguageDetectionMethod=uilanguage
 UsePreviousLanguage=no
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "..\docs\privacy.en.txt"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"; InfoBeforeFile: "..\docs\privacy.ru.txt"
 
 [CustomMessages]
 russian.AppLanguage=ru
@@ -96,12 +104,24 @@ Name: "watchgame"; Description: "{cm:WatchGame}"; GroupDescription: "{cm:Startup
 
 [Files]
 Source: "..\target\release\tarkov-stats-app.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
+Source: "..\docs\privacy.*.txt"; DestDir: "{app}"
+Source: "..\docs\THIRD-PARTY.md"; DestDir: "{app}"
+Source: "..\target\Dependency-Licenses.txt"; DestDir: "{app}"
+#ifndef SigningBuild
 Source: "tarkov-stats.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\map-thumbnails\LICENSE.md"; DestDir: "{app}"; DestName: "Map-Thumbnails-License.md"
 
+#endif
+
 [Icons]
-Name: "{userdesktop}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\tarkov-stats.ico"; Check: FreshSettings
-Name: "{userprograms}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\tarkov-stats.ico"; Check: FreshSettings
+#ifdef SigningBuild
+#define IconName "tarkov-stats-app.exe"
+#else
+#define IconName "tarkov-stats.ico"
+#endif
+Name: "{userdesktop}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\{#IconName}"; Check: FreshSettings
+Name: "{userprograms}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\{#IconName}"; Check: FreshSettings
 [InstallDelete]
 Type: files; Name: "{userstartup}\Tarkov Stats.lnk"; Check: FreshSettings
 

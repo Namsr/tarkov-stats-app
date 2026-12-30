@@ -1,0 +1,32 @@
+﻿Tarkov Stats for Windows • Privacy policy
+30 December 2026
+
+Your choices
+
+The journal works locally without an account. Leave sharing off to keep it local. Selecting sharing in Setup requests a separate consent prompt in the app before the first upload. Change your choice in Settings.
+
+Local processing
+
+The app reads Escape from Tarkov logs and records new raids. Your journal may include times, maps, modes, party status, network metrics, outcomes, XP, combat details and character names. Arena history stays local. Startup at Windows sign-in is optional and enabled by default. Automatic cleanup of imported game logs after the game exits is off by default.
+
+To read results, the app can capture the game window for up to 90 seconds after a raid, including in the background when enabled. You can turn recognition and details off. Normally images are processed in memory. Calibration saves field positions. Separately enabled diagnostic modes can save images containing names, including unrecognized frames.
+
+The journal, queue, calibration and support files live in %LOCALAPPDATA%\TarkovStatsApp. Preferences also use the Windows user profile. The capture log rotates between two files. A 72-hour report can include times, maps, capture status, screen dimensions and counters. Copying it to the clipboard does not send it to the developer. Review it before sharing.
+
+Optional sharing
+
+For comparisons and rankings among participating installations, the app sends new raid reports to tarkovstats.ru using a random installation identifier, a separate credential, a derived raid identifier and a revision number. Windows protects the credential stored in the local database. Comparisons use a mode and optionally a map.
+
+Reports may include the map, start time to the UTC minute, duration and its source, mode, role, party status, outcome, PMC level, total and combat XP, travel distance, kills, hits, shots, accuracy, damage, weapons, factions, hit zones, distances, app and OCR versions and recognition coverage. Screenshots, player names, original logs, paths and raw OCR text are excluded. Reports can be linked to one installation. This is pseudonymous data.
+
+The server is designed to retain accepted reports and summaries indefinitely. The app and API have no removal function for accepted contributions. Turning sharing off stops new uploads. In-flight requests may finish. Earlier queued reports may resume if sharing is re-enabled. Raids during the pause stay local. Uninstalling does not erase server records or backups.
+
+Other connections
+
+Optional Google sign-in opens a browser to access your site profile. The app receives a limited read-only profile session. It does not receive your Google password or include a Google ID in raid reports. With sharing enabled, the app checks GitHub for updates. Manual checks and downloads run on request. Network services receive IP addresses and connection metadata. The server uses network addresses for short-lived registration rate limits. See the third-party policies below.
+
+Uninstalling offers optional deletion of the local journal, preferences, calibration, images and diagnostic logs. Separate backups and game logs remain. For data questions contact the project maintainer Namsr through the project page. Keep personal information, credentials and logs out of public discussions.
+
+https://github.com/Namsr/tarkov-stats-app
+https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement
+https://policies.google.com/privacy
