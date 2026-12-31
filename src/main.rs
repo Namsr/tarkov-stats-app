@@ -246,22 +246,9 @@ fn rows_selected(db: &Connection, pending: bool, sharing: bool) -> rusqlite::Res
 }
 
 fn tick(data: &Shared, folder: Option<&Path>) {
-    #[cfg(windows)]
-    let mut processed = Vec::new();
-    let scan = folder.map(|root| {
-        #[cfg(windows)]
-        if windows::cleanup_enabled() && !windows::game_running() {
-            let minimum_age = Duration::from_secs(u64::from(windows::retention_days()) * 86_400);
-            return logs::scan_files(root, |file, metadata| {
-                if let Ok(modified) = metadata.modified()
-                    && modified.elapsed().is_ok_and(|age| age >= minimum_age)
-                {
-                    processed.push((file.path(), modified, metadata.len()));
-                }
-            });
-        }
-        logs::scan(root)
-    });
+    // The game directory is an input source only. Never delete or rewrite a log,
+    // including on upgrades from a version that had a cleanup preference.
+    let scan = folder.map(logs::scan);
     let Ok(mut app) = data.lock() else { return };
     app.state = match scan {
         Some(Ok(raids)) => {
@@ -274,23 +261,6 @@ fn tick(data: &Shared, folder: Option<&Path>) {
         Some(_) => "error",
         None => "path",
     };
-    #[cfg(windows)]
-    if app.state == "ready"
-        && !processed.is_empty()
-        && windows::cleanup_enabled()
-        && !windows::game_running()
-    {
-        if let Some(root) = folder.and_then(|folder| folder.canonicalize().ok()) {
-            for (file, modified, length) in processed {
-                if windows::unchanged_log_under(&root, &file, modified, length)
-                    && fs::remove_file(file).is_err()
-                {
-                    app.state = "cleanup";
-                }
-            }
-        }
-    }
-    drop(app);
 }
 
 fn demo() -> Vec<logs::Raid> {
@@ -509,7 +479,7 @@ fn run() -> Result<(), &'static str> {
         })?;
     }
     #[cfg(windows)]
-    sync::schema(&db).map_err(|_| "Could not initialize sharing")?;
+    sync::initialize(&db).map_err(|_| "Could not initialize sharing")?;
     let data = Arc::new(Mutex::new(App {
         arena: arena_root
             .as_deref()
@@ -567,7 +537,9 @@ async fn monitor(app: Shared, folder: Option<PathBuf>, watch_game: bool) {
             last_scan = Some(Instant::now());
         }
         #[cfg(windows)]
-        if last_sync.is_none_or(|last| last.elapsed() >= SCAN_INTERVAL) {
+        if windows::APP_SERVICES_ENABLED
+            && last_sync.is_none_or(|last| last.elapsed() >= SCAN_INTERVAL)
+        {
             let data = app.clone();
             let _ = tokio::task::spawn_blocking(move || sync::tick(&data)).await;
             last_sync = Some(Instant::now());
