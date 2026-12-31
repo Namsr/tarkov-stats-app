@@ -11,8 +11,8 @@ use windows_sys::Win32::{
     Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, GetDriveTypeW,
-        QueryDosDeviceW,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetDriveTypeW, QueryDosDeviceW,
     },
     System::Threading::GetCurrentProcess,
 };
@@ -21,6 +21,9 @@ pub(super) struct Pins {
     dirs: Vec<File>,
 }
 fn pin(path: &Path, directory: bool) -> Result<File> {
+    pin_access(path, directory, false)
+}
+fn pin_access(path: &Path, directory: bool, install_target: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         // Actual read/list access participates in Windows share checks; metadata-only is not enough.
@@ -32,7 +35,7 @@ fn pin(path: &Path, directory: bool) -> Result<File> {
                     FILE_READ_DATA
                 },
         )
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(FILE_SHARE_READ | if install_target { FILE_SHARE_WRITE } else { 0 })
         .custom_flags(
             FILE_FLAG_OPEN_REPARSE_POINT
                 | if directory {
@@ -73,6 +76,9 @@ fn direct_disk(prefix: &std::ffi::OsStr) -> bool {
 }
 impl Pins {
     pub(super) fn directories(path: &Path, create: bool) -> Result<Self> {
+        Self::open_directories(path, create, false)
+    }
+    fn open_directories(path: &Path, create: bool, install_target: bool) -> Result<Self> {
         let mut parts = path.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
             return Err(Failure::Path);
@@ -105,12 +111,16 @@ impl Pins {
                     Err(_) => return Err(Failure::Path),
                 }
             }
-            dirs.push(pin(&here, true)?);
+            // Inno renames a new image into this one directory. Keep its identity
+            // pinned (no share-delete), but let the installer acquire write access.
+            // Every ancestor and every staging component stays read-only.
+            dirs.push(pin_access(&here, true, install_target && here == path)?);
         }
         Ok(Self { dirs })
     }
     pub(super) fn pass(&self, child: &mut Child, path: &Path, app: &Path) -> Result<()> {
-        let app_dirs = Self::directories(app.parent().ok_or(Failure::Path)?, false)?;
+        let app_dirs = Self::open_directories(app.parent().ok_or(Failure::Path)?, false, true)?;
+
         // Keep the leaf fixed as well. Rust never follows a linked installer.
         let leaf = pin(path, false)?;
         let duplicate = |f: &File| -> Result<usize> {
@@ -221,6 +231,30 @@ mod tests {
         assert!(helper.wait().unwrap().success());
         std::fs::rename(&leaf, dir.join("new name")).unwrap();
         std::fs::rename(&dir, base.join("renamed")).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+    #[test]
+    fn install_target_can_update_contents_but_cannot_be_renamed_until_released() {
+        let base = std::env::temp_dir().join(format!(
+            "tarkov-dest-lock-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let target = base.join("installed");
+        let other = base.join("renamed");
+        std::fs::create_dir(&target).unwrap();
+        let pins = Pins::open_directories(&target, false, true).unwrap();
+        let err = std::fs::rename(&target, &other).unwrap_err();
+        assert!(matches!(err.raw_os_error(), Some(5 | 32)), "{err}");
+        let old = target.join("existing");
+        let new = target.join("new");
+        std::fs::write(&old, b"previous").unwrap();
+        std::fs::write(&new, b"updated").unwrap();
+        std::fs::rename(&new, &old).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"updated");
+        drop(pins);
+        std::fs::rename(&target, &other).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
     }
     fn stdio_wait() {
