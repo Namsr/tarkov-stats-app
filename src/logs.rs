@@ -180,6 +180,7 @@ fn application_with_queue(
     let mut previous = None;
     let mut preset = None;
     let mut server = false;
+    let mut transit = None;
     let mut matched = false;
     let mut matched_at = None;
     let mut mode = None;
@@ -189,7 +190,25 @@ fn application_with_queue(
             continue;
         };
         let msg = msg.trim_start();
+        // A map transition can start a new online raid without MatchingCompleted.
+        // Consume one explicit destination only, never a normal reconnect.
+        if msg.starts_with("Transit reconnect ") {
+            transit = timestamp(line)
+                .zip(field(msg, "location:").and_then(map_name))
+                .filter(|_| {
+                    field(msg, "status:") == Some("MatchWait")
+                        && field(msg, "raidMode:") == Some("Online")
+                });
+            if transit.is_some() {
+                current = None;
+                matched = false;
+                matched_at = None;
+                party = None;
+            }
+            continue;
+        }
         if msg.starts_with("MatchingCompleted:") {
+            transit = None;
             matched = true;
             preset = None;
             server = false;
@@ -220,6 +239,9 @@ fn application_with_queue(
             preset = preset_map(msg);
         }
         if msg.contains(" profileStatus") {
+            if !msg.starts_with("TRACE-NetworkGameCreate ") {
+                transit = None;
+            }
             server = true;
             current = None;
             if let Some(id) = field(msg, "shortId:").filter(|id| short_id(id))
@@ -231,6 +253,7 @@ fn application_with_queue(
             }
         }
         if msg.starts_with("GameStarted:") {
+            let destination = transit.take();
             if let Some((id, map, fast)) = current.take()
                 && let Some(time) = timestamp(line)
             {
@@ -239,7 +262,13 @@ fn application_with_queue(
                     id.to_ascii_uppercase(),
                     Event::Start {
                         map,
-                        initial: matched && !fast,
+                        initial: !fast
+                            && (matched
+                                || destination.is_some_and(|(start, target)| {
+                                    target == map
+                                        && time >= start
+                                        && time - start < chrono::Duration::hours(1)
+                                })),
                         fast,
                         estimate: None,
                         metrics: Metrics {
@@ -800,4 +829,51 @@ fn fresh_scan_skips_old_files_and_filters_an_active_session() {
     assert_eq!(recent.len(), 1);
     assert!(recent[0].started_at >= start);
     assert!(skipped.is_empty());
+}
+
+#[test]
+fn transit_needs_matching_destination_and_a_fresh_create() {
+    let source = "2026-12-01 10:00:00.000|1|Info|application|Transit reconnect status:MatchWait raidMode:Online location:Labyrinth settingsLocal:False
+2026-12-01 10:08:00.000|1|Info|application|TRACE-NetworkGameCreate profileStatus: Location: Labyrinth, shortId: DEMO09
+2026-12-01 10:09:00.000|1|Info|application|GameStarted:1";
+    for (input, expected) in [
+        (source.to_owned(), 1),
+        (
+            source.replace("location:Labyrinth", "location:Shoreline"),
+            0,
+        ),
+        (
+            source.replace("NetworkGameCreate", "NetworkGameReconnect"),
+            0,
+        ),
+        (source.replace("10:09:00", "11:09:00"), 0),
+        (source.replace("NetworkGameCreate", "Diagnostic"), 0),
+        (source.replace("Online", "Offline"), 0),
+        (source.replace("MatchWait", "Other"), 0),
+        (source.replace("10:09:00", "11:00:00"), 0),
+        (source.replace("10:09:00", "09:59:59"), 0),
+    ] {
+        let mut records = vec![];
+        application_with_queue(&input, &[], &[], &mut records);
+        let raids = assemble(records);
+        assert_eq!(raids.len(), expected);
+        if expected > 0 {
+            assert_eq!(raids[0].map, "labyrinth");
+            assert_eq!(raids[0].metrics.in_party, None);
+        }
+    }
+}
+
+#[test]
+fn invalid_transit_does_not_cancel_a_normal_start() {
+    let source = "2026-12-01 10:00:00.000|1|Info|application|MatchingCompleted:1
+2026-12-01 10:00:01.000|1|Info|application|TRACE-NetworkGameCreate profileStatus: Location: Woods, shortId: DEMO09
+2026-12-01 10:00:02.000|1|Info|application|Transit reconnect status:Other raidMode:Online location:Labyrinth
+2026-12-01 10:00:03.000|1|Info|application|GameStarted:1";
+    let mut records = vec![];
+    application_with_queue(source, &[], &[], &mut records);
+    let raids = assemble(records);
+    assert_eq!(raids.len(), 1);
+    assert_eq!(raids[0].map, "woods");
+    assert_eq!(raids[0].metrics.preparation, Some(3));
 }
