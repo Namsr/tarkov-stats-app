@@ -6,7 +6,7 @@
 
 ## В действии
 
-![Кадр из проморолика Tarkov Stats](docs/screenshots/promo-preview.jpg)
+![Проморолик Tarkov Stats: Track your progress](docs/screenshots/promo-preview.jpg)
 
 *Кадр из 23-секундного проморолика, записанного в настоящем приложении v0.6.0 в деморежиме.*
 
