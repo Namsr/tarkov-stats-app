@@ -6,7 +6,7 @@
 
 ![Preview frame from the Tarkov Stats product tour](docs/screenshots/promo-preview.jpg)
 
-*Preview of the 23-second product tour, recorded with the actual app in demo mode. The full video will be added to the release assets when it is published.*
+*Preview of the 23-second product tour, recorded with the actual v0.6.0 app in demo mode. The full video will be added to the release assets when it is published.*
 
 ## What is Tarkov Stats?
 
