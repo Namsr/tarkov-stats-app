@@ -171,22 +171,71 @@ pub fn save_automatic_updates(enabled: bool) -> bool {
     write_flag(w!("AutoUpdateChecks"), enabled)
 }
 
-pub fn setup_share_choice() -> Option<bool> {
-    match read_number(w!("SetupNewRaidsV5")) {
-        Some(1) => Some(true),
-        Some(2) => Some(false),
-        _ => None,
+// A single record prevents a stale grant from being paired with a newer cutoff
+// (or a refused Setup choice) if installation is interrupted between writes.
+const SHARE_DECISION: *const u16 = w!("NewRaidExchangeV5");
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShareDecision {
+    Local,
+    Active,
+    SetupLocal,
+    SetupNew(String),
+}
+fn parse_share_decision(raw: Option<&str>) -> ShareDecision {
+    match raw {
+        Some("on") => ShareDecision::Active,
+        Some("decline") => ShareDecision::SetupLocal,
+        Some(v) if v.starts_with("accept:") && v.len() > 7 => {
+            ShareDecision::SetupNew(v[7..].to_string())
+        }
+        _ => ShareDecision::Local,
     }
 }
-pub fn setup_share_time() -> Option<String> {
-    setting_string(w!("SetupNewRaidsAtV5"))?.into_string().ok()
+pub fn share_decision() -> ShareDecision {
+    let v = setting_string(SHARE_DECISION).and_then(|v| v.into_string().ok());
+    parse_share_decision(v.as_deref())
 }
 pub fn sync_enabled() -> bool {
-    // Preselection and old releases' SyncEnabled/ConsentV3/V4 are never consent.
-    setup_share_choice().is_none() && setting_flag(w!("ShareNewRaidsV5")).unwrap_or(false)
+    share_decision() == ShareDecision::Active
 }
 pub fn save_sync(enabled: bool) -> bool {
-    write_flag(w!("ShareNewRaidsV5"), enabled) && write_number(w!("SetupNewRaidsV5"), 0)
+    let (ptr, bytes) = if enabled {
+        (w!("on"), 6)
+    } else {
+        (w!("off"), 8)
+    };
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS,
+            SHARE_DECISION,
+            REG_SZ,
+            ptr.cast(),
+            bytes,
+        ) == 0
+    }
+}
+#[cfg(test)]
+#[test]
+fn setup_decision_is_atomic_and_legacy_preferences_do_not_authorize() {
+    for v in [
+        None,
+        Some("1"),
+        Some("true"),
+        Some(""),
+        Some("accept:"),
+        Some("off"),
+    ] {
+        assert_eq!(parse_share_decision(v), ShareDecision::Local);
+    }
+    assert_eq!(
+        parse_share_decision(Some("decline")),
+        ShareDecision::SetupLocal
+    );
+    assert_eq!(
+        parse_share_decision(Some("accept:2026-01-03T02:05:00.001Z")),
+        ShareDecision::SetupNew("2026-01-03T02:05:00.001Z".into())
+    );
 }
 pub fn save_language(english: bool) -> bool {
     let lang = if english { w!("en") } else { w!("ru") };
