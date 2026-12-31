@@ -111,15 +111,7 @@ impl Journal {
         place(b[13], right - 148, tools, 148, 30);
         place(b[0], left + 10, app + 1, half - 18, row - 2);
         place(b[9], left + half + 6, app + 1, half - 16, row - 2);
-        let split = if self.demo { 0 } else { 162 };
-        place(b[1], left + 10, app + row + 1, width - 20 - split, row - 2);
-        place(
-            self.withdraw_button,
-            right - 158,
-            app + row + (row - 30) / 2,
-            148,
-            30,
-        );
+        place(b[1], left + 10, app + row + 1, width - 20, row - 2);
         let updates = app + (SettingsLayout::app_rows() - 2) * row;
         place(
             self.auto_update_button,
@@ -260,18 +252,28 @@ impl Journal {
             9,
         );
         draw("%", right - 108, y - 9, self.small, MUTED, 17);
-        let note = if self.demo {
+        draw(
             text(
-                "В предпросмотре настройки не сохраняются.",
-                "Preview changes apply only to this window.",
-            )
-        } else {
+                "Старые рейды не отправляются. Итоги хранятся бессрочно.",
+                "Past raids stay local. Anonymous totals are kept indefinitely.",
+            ),
+            left,
+            bottom + 2,
+            self.small,
+            MUTED,
+            width,
+        );
+        draw(
             text(
-                "Старые рейды не отправляются. Новые сводки хранятся на сайте до удаления.",
-                "Past raids are not sent. New summaries stay on the website until deleted.",
-            )
-        };
-        draw(note, left, bottom + 7, self.small, MUTED, width);
+                "Случайные ID — учёт активности и защита от дублей.",
+                "Random IDs track active installs and prevent duplicates.",
+            ),
+            left,
+            bottom + 15,
+            self.small,
+            MUTED,
+            width,
+        );
     }
 }
 
