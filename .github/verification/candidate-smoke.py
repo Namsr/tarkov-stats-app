@@ -8,7 +8,8 @@ from pathlib import Path
 assert os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
 assert not any(k in os.environ for k in ('GH_TOKEN','GITHUB_TOKEN','TARKOV_STATS_APP_TOKEN'))
 case=os.environ['QA_CASE']
-assert case in {'preflight','upgrade-standard','upgrade-separate','confirm','decline'}
+assert case in {'preflight','upgrade-standard','upgrade-separate','confirm','decline','decline-ru'}
+setup_ru=case=='decline-ru'
 root=Path(tempfile.mkdtemp(prefix='TarkovStatsSynthetic062-',dir=os.environ['RUNNER_TEMP']))
 candidate=Path(os.environ['RUNNER_TEMP'])/'candidate-062'
 next_dir=Path(os.environ['RUNNER_TEMP'])/'synthetic-next-063'
@@ -264,31 +265,33 @@ def read_long(h):
     b=C.create_unicode_buffer(n+1);assert u.SendMessageTimeoutW(h,0xD,n+1,C.addressof(b),2,2000,C.byref(result));assert result.value==n
     return b.value
 def policy_check(w):
-    buttons=[c for c in windows(w) if u.IsWindowVisible(c) and 'Privacy notice' in label(c)]
+    caption='Политика приватности' if setup_ru else 'Privacy notice'
+    buttons=[c for c in windows(w) if u.IsWindowVisible(c) and caption in label(c)]
     assert len(buttons)==1
     click(buttons[0])
-    h=wait(lambda:next((h for h in windows() if h!=w and u.IsWindowVisible(h) and 'Privacy notice' in title(h)),None),15,'offline privacy modal')
+    h=wait(lambda:next((h for h in windows() if h!=w and u.IsWindowVisible(h) and caption in title(h)),None),15,'offline privacy modal')
     memo=wait(lambda:next((c for c in windows(h) if u.IsWindowVisible(c) and 'Memo' in classname(c)),None),10,'privacy text')
     text=read_long(memo);src=(source/'PRIVACY.md').read_text(encoding='utf-8')
-    expected=src[:src.index('## Русский')].replace('**','').replace('## ','').replace('# ','')
+    ru_at=src.index('## Русский')
+    expected=(src[ru_at:] if setup_ru else src[:ru_at]).replace('**','').replace('## ','').replace('# ','')
     norm=lambda x:x.replace('\r\n','\n').rstrip()
     assert norm(text)==norm(expected)
     assert reg(KEY,V6,None) is None,'reading privacy policy granted consent'
-    close=next(c for c in windows(h) if u.IsWindowVisible(c) and label(c).strip()=='Close')
+    close=next(c for c in windows(h) if u.IsWindowVisible(c) and label(c).strip()==('Закрыть' if setup_ru else 'Close'))
     click(close);wait(lambda:not u.IsWindowVisible(h),10,'privacy dialog close')
-    print('PASS exact embedded English privacy notice available before consent, no registration choice written.',flush=True)
+    print('PASS exact embedded', 'Russian' if setup_ru else 'English', 'privacy notice available before consent, no registration choice written.',flush=True)
 def setup_interactive(allow):
-    p=subprocess.Popen([str(candidate_setup),'/SP-','/LANG=english','/DIR='+str(app),'/LOGSPATH='+str(logs),'/MERGETASKS=!watchgame','/NORESTART','/SUPPRESSMSGBOXES'],cwd=root,env=env)
+    p=subprocess.Popen([str(candidate_setup),'/SP-','/LANG='+('russian' if setup_ru else 'english'),'/DIR='+str(app),'/LOGSPATH='+str(logs),'/MERGETASKS=!watchgame','/NORESTART','/SUPPRESSMSGBOXES'],cwd=root,env=env)
     reviewed=False;deadline=time.monotonic()+120
     while p.poll() is None and time.monotonic()<deadline:
         roots=[w for w in windows() if classname(w)=='TWizardForm' and u.IsWindowVisible(w) and 'Tarkov Stats' in title(w)]
         if roots:
             w=roots[0];children=windows(w)
-            boxes=[c for c in children if u.IsWindowVisible(c) and 'CheckBox' in classname(c) and 'Share raid and activity statistics' in label(c)]
+            boxes=[c for c in children if u.IsWindowVisible(c) and 'CheckBox' in classname(c) and ('Делиться статистикой рейдов и активности' if setup_ru else 'Share raid and activity statistics') in label(c)]
             if boxes and not reviewed:
                 share=boxes[0];assert checkbox(share)==1
                 policy_check(w)
-                recognition=[c for c in children if u.IsWindowVisible(c) and 'CheckBox' in classname(c) and 'Read raid data' in label(c)]
+                recognition=[c for c in children if u.IsWindowVisible(c) and 'CheckBox' in classname(c) and ('Распознавать данные рейда' if setup_ru else 'Read raid data') in label(c)]
                 assert len(recognition)==1
                 if checkbox(recognition[0]):click(recognition[0]);wait(lambda:checkbox(recognition[0])==0,5,'OCR disabled in synthetic setup')
                 if not allow:click(share);wait(lambda:checkbox(share)==0,5,'sharing declined')
@@ -296,7 +299,7 @@ def setup_interactive(allow):
                 assert reg(KEY,V6,None) is None
                 reviewed=True
                 print('PASS actual installer choice before Next:', 'checked' if allow else 'unchecked',flush=True)
-            nxt=[c for c in children if u.IsWindowVisible(c) and u.IsWindowEnabled(c) and 'Button' in classname(c) and label(c).replace('&','').strip() in {'Next','Next >','Install','Finish'}]
+            nxt=[c for c in children if u.IsWindowVisible(c) and u.IsWindowEnabled(c) and 'Button' in classname(c) and label(c).replace('&','').strip() in {'Next','Next >','Install','Finish','Далее','Далее >','Установить','Завершить'}]
             if nxt:
                 click(nxt[0]);time.sleep(.25)
         time.sleep(.15)
