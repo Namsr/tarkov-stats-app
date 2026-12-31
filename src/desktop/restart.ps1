@@ -2,6 +2,15 @@
 # compatible with Windows PowerShell 5.1; the helper needs no Utility cmdlets.
 function Invoke-TarkovRestart {
     $ErrorActionPreference = 'Stop'
+    # A missing handoff signal means no permission to use this path.
+    $raw = [Console]::In.ReadLine()
+    if (!$raw -or $raw -notmatch '^[1-9][0-9]*(,[1-9][0-9]*)+$') { return 'path' }
+    $ids = $raw.Split(',')
+    $pin = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]([Int64]$ids[0]), $true)
+    $dirs = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
+    for ($i=1; $i -lt $ids.Length; $i++) {
+        $dirs.Add([Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]([Int64]$ids[$i]), $true))
+    }
     $app = $env:TS_EXE
     $setup = $env:TS_SETUP
     $folder = [IO.Path]::GetDirectoryName($app)
@@ -11,6 +20,7 @@ function Invoke-TarkovRestart {
     $run = $null
     $reopen = $false
     $errorCode = $null
+    $finished = $true
     $stage = 'wait'
     try {
         try {
@@ -36,7 +46,14 @@ function Invoke-TarkovRestart {
         $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
         $run = [Diagnostics.Process]::Start($start)
         $stage = 'install'
-        $run.WaitForExit()
+        if (!$run.WaitForExit(120000)) {
+            # Never kill an installer that may be writing files, and never
+            # start the journal over an unfinished installation.
+            $finished = $false
+            $reopen = $false
+            $stage = 'install-pending'
+            throw 'install-pending'
+        }
         if ($run.ExitCode -ne 0) { $stage = 'install-' + $run.ExitCode; throw 'install' }
     } catch {
         # Report only a fixed stage or numeric installer exit code, never paths or credentials.
@@ -46,10 +63,15 @@ function Invoke-TarkovRestart {
         if ($sha) { $sha.Dispose() }
         if ($stream) { $stream.Dispose() }
         if ($parent) { $parent.Dispose() }
-        try { [IO.File]::Delete($setup) } catch { }
+        $pin.Dispose()
+        # The entire parent path is still pinned here. This is the single
+        # reserved filename from this download, never a scan or a recursive delete.
+        if ($finished) { try { [IO.File]::Delete($setup) } catch { } }
     }
     if ($reopen) {
         try {
+            $attrs = [IO.File]::GetAttributes($app)
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -or ($attrs -band [IO.FileAttributes]::Directory)) { throw 'restart' }
             $start = [Diagnostics.ProcessStartInfo]::new()
             $start.FileName = $app
             $start.WorkingDirectory = $folder
@@ -61,6 +83,7 @@ function Invoke-TarkovRestart {
             if ($errorCode) { $errorCode += '/restart' } else { $errorCode = 'restart' }
         }
     }
+    foreach ($dir in $dirs) { $dir.Dispose() } # Do not keep pins while a user reads an alert.
     return $errorCode
 }
 
@@ -69,7 +92,10 @@ function Show-TarkovUpdateResult {
     if ($code) {
         [void][Reflection.Assembly]::Load('System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
         $message = if ($env:TS_LANGUAGE -eq 'russian') { 'Не удалось завершить обновление. Код: ' } else { 'The update could not be completed. Code: ' }
-        [void][System.Windows.Forms.MessageBox]::Show(($message + $code), 'Tarkov Stats')
+        if ($code -eq 'install-pending') {
+            $message = if ($env:TS_LANGUAGE -eq 'russian') { 'Установщик ещё работает. Дождитесь его завершения и затем откройте TarkovStats.' } else { 'The installer is still running. Wait for it to finish, then open TarkovStats.' }
+        } else { $message += $code }
+        [void][System.Windows.Forms.MessageBox]::Show($message, 'Tarkov Stats')
         exit 1
     }
 }

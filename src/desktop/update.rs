@@ -1,15 +1,18 @@
 //! Public stable releases only. No account data or credentials are sent.
+#[path = "update_pins.rs"]
+mod update_pins;
 use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc},
 };
+use update_pins::Pins;
 pub(super) const UPDATE: u16 = 180;
 pub(super) const AUTO_UPDATE: u16 = 185;
 pub(super) const CHECK_UPDATE: u16 = 186;
@@ -63,6 +66,7 @@ enum Failure {
     NoRelease,
     Network,
     Incomplete,
+    Path,
     Invalid,
     Install,
 }
@@ -162,6 +166,7 @@ fn check() -> Result<Option<Package>> {
     }
 }
 struct Download {
+    pins: Pins,
     path: PathBuf,
     hash: String,
     handed_off: bool,
@@ -227,7 +232,7 @@ fn download(p: Package, notify: impl FnMut(UpdatePhase)) -> Result<Download> {
     let dir = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or(Failure::Install)?)
         .join("TarkovStatsApp")
         .join("Updates");
-    fs::create_dir_all(&dir).map_err(|_| Failure::Install)?;
+    let pins = Pins::directories(&dir, true)?;
     let path = dir.join(format!(
         "Setup-{}-{}-{}.exe",
         p.tag,
@@ -235,20 +240,10 @@ fn download(p: Package, notify: impl FnMut(UpdatePhase)) -> Result<Download> {
         chrono::Utc::now().timestamp_millis()
     ));
     let partial = path.with_extension("part");
-    // Reserve the staging name before acquiring its cleanup guard. The guard
-    // must not delete an existing file when create_new fails.
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(0)
-        .open(&partial)
-        .map_err(|_| Failure::Install)?;
-    let mut staged = Download {
-        path: partial,
-        hash: p.hash.clone(),
-        handed_off: false,
-    };
-    let transfer = (|| {
+    // The OS owns this partial file's deletion, including abrupt termination.
+    // No directory scan, name-based recovery or access to an older download.
+    let mut file = partial_file(&partial)?;
+    let transfer: Result<()> = (|| {
         let mut child = curl()?
             .args([
                 "--fail",
@@ -276,20 +271,41 @@ fn download(p: Package, notify: impl FnMut(UpdatePhase)) -> Result<Download> {
         if !status.is_ok_and(|s| s.success()) {
             return Err(Failure::Network);
         }
-        file.sync_all().map_err(|_| Failure::Install)
+        Ok(())
     })();
-    drop(file); // Permit cleanup on error and the checked rename on success.
     transfer?;
-    // Without MOVEFILE_REPLACE_EXISTING: a pre-existing EXE is never replaced.
-    let from = wide_os(staged.path.as_os_str());
-    let to = wide_os(path.as_os_str());
-    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) }
-        == 0
-    {
-        return Err(Failure::Install);
-    }
-    staged.path = path;
+    file.rewind().map_err(|_| Failure::Install)?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .map_err(|_| Failure::Install)?;
+    let staged = Download {
+        pins,
+        path,
+        hash: p.hash,
+        handed_off: false,
+    };
+    let saved = std::io::copy(&mut file, &mut out).and_then(|n| {
+        if n != p.size {
+            return Err(std::io::Error::other("incomplete staging"));
+        }
+        out.sync_all()
+    });
+    drop(out);
+    saved.map_err(|_| Failure::Install)?;
     Ok(staged)
+}
+fn partial_file(path: &std::path::Path) -> Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+        .map_err(|_| Failure::Install)
 }
 fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -340,17 +356,30 @@ fn handoff_command(
         .env("TS_HASH", &d.hash)
         .env("TS_LANGUAGE", text("russian", "english"))
         .env_remove(TOKEN_ENV)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(0x08000000);
     Ok(command)
 }
+fn start_handoff(
+    d: &Download,
+    command: &mut Command,
+    app: &std::path::Path,
+) -> Result<std::process::Child> {
+    let mut child = command.spawn().map_err(|_| Failure::Install)?;
+    if let Err(e) = d.pins.pass(&mut child, &d.path, app) {
+        // Only our own helper, still blocked on stdin; the installer has not started.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    Ok(child)
+}
 fn install(mut d: Download) -> Result<()> {
     let exe = env::current_exe().map_err(|_| Failure::Install)?;
-    handoff_command(&d, &exe, std::process::id(), HandoffMode::Standard)?
-        .spawn()
-        .map_err(|_| Failure::Install)?;
+    let mut helper = handoff_command(&d, &exe, std::process::id(), HandoffMode::Standard)?;
+    start_handoff(&d, &mut helper, &exe)?;
     d.handed_off = true;
     Ok(())
 }
@@ -563,6 +592,10 @@ impl Journal {
                 Err(Failure::Network) => text(
                     "Не удалось связаться с GitHub. Попробуйте позже.",
                     "Could not reach GitHub. Try again later.",
+                ),
+                Err(Failure::Path) => text(
+                    "Не удалось безопасно открыть локальную папку обновления. Скачайте установщик вручную из GitHub Releases.",
+                    "The update path is not a supported local folder. Install manually from GitHub Releases.",
                 ),
                 Err(Failure::Install) => text(
                     "Не удалось запустить обновление.",
