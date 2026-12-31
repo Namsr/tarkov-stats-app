@@ -353,7 +353,7 @@ def upgrade_case():
     assert (app/'PRIVACY.md').read_bytes()==(source/'PRIVACY.md').read_bytes()
     assert journal_rows()==rows and {n:reg(KEY,n) for n in names}==saved
     assert reg(KEY,V6,None) is None
-    print('PASS official 0.6.1 → exact 0.6.2 silent upgrade, synthetic journal/preferences preserved; legacy flags do not grant sharing.',flush=True)
+    print('PASS official 0.6.1 -> exact 0.6.2 silent upgrade, synthetic journal/preferences preserved; legacy flags do not grant sharing.',flush=True)
     w=ensure_app();oldpid=pid(w)
     switch=settings_switch(w);assert checkbox(switch)==0
     assert sharing_state()==0
@@ -396,7 +396,7 @@ def upgrade_case():
     assert not list((data/'Updates').glob('Setup-*'))
     assert_no_app_requests()
     assert mock.counts()[2]==1
-    print('PASS exact 0.6.2 → local synthetic 0.6.3 via actual HTTPS metadata/digest/verified installer, modal pause and sampled monotonic progress',progress,
+    print('PASS exact 0.6.2 -> local synthetic 0.6.3 via actual HTTPS metadata/digest/verified installer, modal pause and sampled monotonic progress',progress,
           '; distinct process relaunched, synthetic journal and prefs preserved; zero contribution requests.',flush=True)
 
 def consent_case(allow):

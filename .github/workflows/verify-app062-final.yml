@@ -5,6 +5,9 @@ on:
     branches: [verification/app062-final-msvc-dec31]
 permissions:
   contents: read
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
 concurrency:
   group: app062-final-verification
   cancel-in-progress: true
