@@ -1,4 +1,20 @@
-﻿#ifdef Preview
+﻿#include "..\target\notices\lock-sha.iss"
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\Cargo.lock")) != NoticeLockSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\Cargo.toml")) != NoticeManifestSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\tarkov-stats-app.exe")) != NoticeExeSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\notices\Rust-Crates.txt")) != NoticeCratesSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\notices\COPYRIGHT-library.html")) != NoticeStdSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#ifdef Preview
 #define AppName "Tarkov Stats Preview"
 #else
 #define AppName "Tarkov Stats"
@@ -92,6 +108,10 @@ Name: "watchgame"; Description: "{cm:WatchGame}"; GroupDescription: "{cm:Startup
 Source: "..\target\release\tarkov-stats-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tarkov-stats.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\map-thumbnails\LICENSE.md"; DestDir: "{app}"; DestName: "Map-Thumbnails-License.md"
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\notices\Rust-Crates.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\target\notices\COPYRIGHT-library.html"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{userdesktop}\Tarkov Stats"; Filename: "{app}\tarkov-stats-app.exe"; IconFilename: "{app}\tarkov-stats.ico"; Check: FreshSettings
