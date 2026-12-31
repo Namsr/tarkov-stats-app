@@ -548,6 +548,11 @@ impl Journal {
             || r.role.as_deref() == Some(["", "pmc", "scav"][self.role])
     }
     pub(super) fn account_layout(&self, w: i32, caption: &str) {
+        if !crate::windows::APP_SERVICES_ENABLED {
+            // An available GitHub update remains next to Settings.
+            place(self.update_button, w - 97, 7, 38, 36);
+            return;
+        }
         let width = if account_button_presentation(caption).1 {
             42
         } else {
@@ -677,7 +682,9 @@ impl Journal {
                     },
                 );
             }
-            let account_label = if self.demo {
+            let account_label = if !crate::windows::APP_SERVICES_ENABLED {
+                String::new()
+            } else if self.demo {
                 text("Войти", "Sign in").to_owned()
             } else {
                 crate::app_auth::label()

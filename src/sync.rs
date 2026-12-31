@@ -100,20 +100,40 @@ pub(crate) fn crypt(bytes: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+const SHARE_TABLES: [&str; 8] = [
+    "raids",
+    "raid_screen",
+    "raid_combat",
+    "network_ends",
+    "outcomes",
+    "raid_metrics",
+    "raid_party",
+    "excluded_raids",
+];
+const SHARE_EVENTS: [(&str, &str); 3] = [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")];
+
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    if windows::APP_SERVICES_ENABLED {
+        schema(db)
+    } else {
+        // Old installations have persistent triggers even though this release
+        // does not send anything. Remove only our change-tracking triggers, not
+        // queued rows, credentials, or the user's journal. Run before workers.
+        let tx = db.unchecked_transaction()?;
+        for table in SHARE_TABLES {
+            for (event, _) in SHARE_EVENTS {
+                tx.execute_batch(&format!("DROP TRIGGER IF EXISTS share_{table}_{event};"))?;
+            }
+        }
+        tx.commit()
+    }
+}
+
 pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS share_changed(id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS share_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);")?;
     reduce_legacy_queue(db)?;
-    for table in [
-        "raids",
-        "raid_screen",
-        "raid_combat",
-        "network_ends",
-        "outcomes",
-        "raid_metrics",
-        "raid_party",
-        "excluded_raids",
-    ] {
-        for (event, reference) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
+    for table in SHARE_TABLES {
+        for (event, reference) in SHARE_EVENTS {
             db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS share_{table}_{event} AFTER {event} ON {table} BEGIN INSERT INTO share_changed(id) VALUES ({reference}.id) ON CONFLICT(id) DO NOTHING; END;"))?;
         }
     }
@@ -225,6 +245,9 @@ fn token(key: &[u8]) -> String {
     format!("{}.{}", hex(&key[..16]), hex(&key[16..48]))
 }
 pub fn enable(shared: &Shared) -> bool {
+    if !windows::APP_SERVICES_ENABLED {
+        return false;
+    }
     let Ok(app) = shared.lock() else { return false };
     if app.demo {
         return false;
@@ -261,6 +284,9 @@ pub fn enable(shared: &Shared) -> bool {
         && windows::save_sync(true)
 }
 pub fn disable(_shared: &Shared) -> bool {
+    if !windows::APP_SERVICES_ENABLED {
+        return false;
+    }
     windows::save_sync(false)
 }
 fn ms(s: &str) -> Option<i64> {
@@ -744,6 +770,127 @@ pub fn stats(shared: &Shared, mode: &str, map: Option<&str>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_services_keep_local_queue_and_credentials_unchanged() {
+        assert!(!windows::APP_SERVICES_ENABLED);
+        let fresh = Connection::open_in_memory().unwrap();
+        initialize(&fresh).unwrap();
+        assert_eq!(
+            fresh
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name LIKE 'share_%'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::SCHEMA).unwrap();
+        schema(&db).unwrap();
+        // An older payload would be reduced by the enabled startup migration.
+        // Paused startup must not touch it or the installation credential.
+        let raw = r#"{"started_at":123456789,"ended_at":123466789,"stats":{"kills":1}}"#;
+        db.execute("INSERT INTO share_outbox(id,revision,payload,digest,acked,poison) VALUES ('old',7,?1,'digest',3,2)", [raw]).unwrap();
+        db.execute("INSERT INTO share_v2(singleton,cutoff,credential,registered) VALUES(1,123,x'010203',1)", []).unwrap();
+        db.execute("INSERT INTO share_changed(id) VALUES('pending')", [])
+            .unwrap();
+        let trigger_count = |db: &Connection| {
+            db.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'share_%'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            trigger_count(&db),
+            (SHARE_TABLES.len() * SHARE_EVENTS.len()) as u32
+        );
+        // Existing journal data and an unrelated trigger must also survive.
+        db.execute_batch("CREATE TABLE unrelated(n INTEGER); CREATE TRIGGER unrelated_insert AFTER INSERT ON raids BEGIN INSERT INTO unrelated VALUES(1); END;").unwrap();
+        initialize(&db).unwrap();
+        initialize(&db).unwrap();
+        assert_eq!(trigger_count(&db), 0);
+        // All three events used to enqueue an id. Exercise new local writes,
+        // corrections and deletions as an upgraded journal continues recording.
+        db.execute("INSERT INTO raids VALUES ('paused-raid','woods','2026-12-29T05:10:00+00:00',NULL,0,0,1)", []).unwrap();
+        db.execute("UPDATE raids SET reconnects=1 WHERE id='paused-raid'", [])
+            .unwrap();
+        db.execute("INSERT INTO raid_combat VALUES ('paused-raid','{}')", [])
+            .unwrap();
+        db.execute(
+            "UPDATE raid_combat SET data='{\"kills\":0}' WHERE id='paused-raid'",
+            [],
+        )
+        .unwrap();
+        db.execute("DELETE FROM raid_combat WHERE id='paused-raid'", [])
+            .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT reconnects FROM raids WHERE id='paused-raid'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM unrelated", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(crate::App {
+            arena: Vec::new(),
+            db,
+            demo: false,
+            state: "ready",
+            sync: "off",
+        }));
+        assert!(!enable(&shared));
+        assert!(!disable(&shared));
+        tick(&shared);
+        assert!(stats(&shared, "regular", None).is_none());
+        assert!(request("register", "not-a-real-credential", None).is_err());
+        let a = shared.lock().unwrap();
+        let existing: (i64, String, String, i64, i64) =
+            a.db.query_row(
+                "SELECT revision,payload,digest,acked,poison FROM share_outbox WHERE id='old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(existing, (7, raw.into(), "digest".into(), 3, 2));
+        let identity: (i64, Vec<u8>, i64) =
+            a.db.query_row(
+                "SELECT cutoff,credential,registered FROM share_v2 WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(identity, (123, vec![1, 2, 3], 1));
+        assert_eq!(
+            a.db.query_row("SELECT count(*) FROM share_changed", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            a.db.query_row("SELECT id FROM share_changed", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "pending"
+        );
+        assert_eq!(
+            a.db.query_row("SELECT count(*) FROM share_outbox", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(a.sync, "off");
+    }
+
     #[test]
     fn quota_wait_and_transient_retries() {
         assert_eq!(retry_delay(429, Some(72000), 1, 0), 72000);

@@ -259,7 +259,7 @@ impl Updates {
 }
 impl Journal {
     pub(super) fn check_on_open(&mut self) {
-        if !self.demo && crate::windows::sync_enabled() {
+        if !self.demo && crate::windows::update_checks_enabled() {
             self.updates.check();
         }
         self.update_label();
