@@ -11,7 +11,8 @@ use windows_sys::Win32::{
     Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetDriveTypeW,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, GetDriveTypeW,
+        QueryDosDeviceW,
     },
     System::Threading::GetCurrentProcess,
 };
@@ -22,7 +23,15 @@ pub(super) struct Pins {
 fn pin(path: &Path, directory: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .access_mode(FILE_READ_ATTRIBUTES)
+        // Actual read/list access participates in Windows share checks; metadata-only is not enough.
+        .access_mode(
+            FILE_READ_ATTRIBUTES
+                | if directory {
+                    FILE_LIST_DIRECTORY
+                } else {
+                    FILE_READ_DATA
+                },
+        )
         .share_mode(FILE_SHARE_READ)
         .custom_flags(
             FILE_FLAG_OPEN_REPARSE_POINT
@@ -40,13 +49,38 @@ fn pin(path: &Path, directory: bool) -> Result<File> {
     }
     Ok(file)
 }
+// Be conservative: a DOS alias to another path can change independently of its
+// handles. Support a standard fixed NT volume, not SUBST/network/device aliases.
+fn ordinary_volume(target: &[u16]) -> bool {
+    let name = String::from_utf16_lossy(target);
+    name.strip_prefix(r"\Device\HarddiskVolume")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+}
+fn direct_disk(prefix: &std::ffi::OsStr) -> bool {
+    let mut buffer = vec![0u16; 32768];
+    let len = unsafe {
+        QueryDosDeviceW(
+            super::wide_os(prefix).as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    } as usize;
+    if len == 0 || len > buffer.len() {
+        return false;
+    }
+    let first = buffer[..len].iter().position(|c| *c == 0).unwrap_or(len);
+    ordinary_volume(&buffer[..first])
+}
 impl Pins {
     pub(super) fn directories(path: &Path, create: bool) -> Result<Self> {
         let mut parts = path.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
             return Err(Failure::Path);
         };
-        if !matches!(prefix.kind(), Prefix::Disk(_)) || parts.next() != Some(Component::RootDir) {
+        if !matches!(prefix.kind(), Prefix::Disk(_))
+            || !direct_disk(prefix.as_os_str())
+            || parts.next() != Some(Component::RootDir)
+        {
             return Err(Failure::Path);
         }
         let mut here = PathBuf::from(prefix.as_os_str());
@@ -105,5 +139,91 @@ impl Pins {
         }
         let mut pipe = child.stdin.take().ok_or(Failure::Install)?;
         writeln!(pipe, "{}", handles.join(",")).map_err(|_| Failure::Install)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_a_direct_system_volume_mapping_is_supported() {
+        let eligible = |s: &str| ordinary_volume(&s.encode_utf16().collect::<Vec<_>>());
+        assert!(eligible(r"\Device\HarddiskVolume3"));
+        for alias in [
+            r"\??\C:\test",
+            r"\Device\Mup\server\folder",
+            r"\Device\HarddiskVolume3\test",
+            r"\Device\HarddiskVolume",
+        ] {
+            assert!(!eligible(alias));
+        }
+    }
+
+    #[test]
+    fn transferred_handles_keep_our_fixture_names_stable_until_the_helper_exits() {
+        let base = std::env::temp_dir().join(format!(
+            "tarkov-share-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let dir = base.join("selected");
+        std::fs::create_dir(&dir).unwrap();
+        let leaf = dir.join("package.data");
+        std::fs::write(&leaf, b"harmless fixture").unwrap();
+        let guarded = Pins::directories(&dir, false).unwrap();
+        let direct_leaf = pin(&leaf, false).unwrap();
+        let check = || {
+            for (from, to) in [(&leaf, dir.join("new name")), (&dir, base.join("renamed"))] {
+                let error = std::fs::rename(from, to).unwrap_err();
+                assert!(
+                    matches!(error.raw_os_error(), Some(5 | 32))
+                        || error.kind() == ErrorKind::PermissionDenied,
+                    "{error}"
+                );
+            }
+        };
+        check();
+        let ready = base.join("held");
+        let done = base.join("done");
+        let cmd = "if(![Console]::In.ReadLine()){exit 8}; [IO.File]::WriteAllText($env:TS_QA_HELD,'yes'); for($i=0;$i -lt 400;$i++){if([IO.File]::Exists($env:TS_QA_DONE)){exit 0}; [Threading.Thread]::Sleep(25)}; exit 9";
+        let mut helper = Command::new(
+            crate::desktop::update::system()
+                .unwrap()
+                .join(r"WindowsPowerShell\v1.0\powershell.exe"),
+        )
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd])
+        .env("TS_QA_HELD", &ready)
+        .env("TS_QA_DONE", &done)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .spawn()
+        .unwrap();
+        guarded
+            .pass(&mut helper, &leaf, &dir.join("mock app"))
+            .unwrap();
+        drop(direct_leaf);
+        drop(guarded);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ready.exists() && Instant::now() < deadline {
+            stdio_wait();
+        }
+        assert!(ready.exists());
+        check(); // Only non-inheritable handles in the helper still own the reservation.
+        std::fs::write(&done, b"finish").unwrap();
+        assert!(helper.wait().unwrap().success());
+        std::fs::rename(&leaf, dir.join("new name")).unwrap();
+        std::fs::rename(&dir, base.join("renamed")).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+    fn stdio_wait() {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
