@@ -156,7 +156,9 @@ jobs:
             $item=Get-Item -LiteralPath (Join-Path $dir $file)
             if ($package.$file.sha256 -ne (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -or $package.$file.bytes -ne $item.Length) { throw 'Verified package bytes changed' }
           }
-          if ((Get-Item -LiteralPath $setup).VersionInfo.ProductVersion -notmatch '^0\.6\.2(?:\.0)?$') { throw 'Unexpected installer product version' }
+          $version=[string](Get-Item -LiteralPath $setup).VersionInfo.ProductVersion
+          Write-Host "Installer ProductVersion trimmed: '$($version.Trim())'"
+          if ($version.Trim() -notmatch '^0\.6\.2(?:\.0)?$') { throw 'Unexpected installer product version' }
           $sigSetup=(Get-AuthenticodeSignature -LiteralPath $setup).Status.ToString()
           $sigExe=(Get-AuthenticodeSignature -LiteralPath $exe).Status.ToString()
           if ($sigSetup -ne 'NotSigned' -or $sigExe -ne 'NotSigned') { throw 'Unexpected signature; pause for review' }
