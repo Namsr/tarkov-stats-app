@@ -2194,8 +2194,8 @@ impl Journal {
                         "Some data stayed on this PC",
                     ),
                     (_, "expired") => text(
-                        "Некоторые записи остались на ПК: срок приёма 14 дней истёк",
-                        "Some data stayed local: the 14-day acceptance window expired",
+                        "Некоторые записи не приняты и остались на ПК",
+                        "Some records were not accepted and stayed on this PC",
                     ),
                     (_, "off") => "",
                     (_, "local") => "",
