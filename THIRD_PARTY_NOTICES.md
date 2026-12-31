@@ -1,0 +1,34 @@
+# Third-party notices and license scope
+
+The MIT license in [LICENSE](LICENSE) is for original Tarkov Stats source code
+and original project documentation authored by Namsr and the contributors.
+It does not relicense third-party graphics, game/reference data, trademarks or
+other material owned by others, nor does it grant permission to represent
+a modified build as an official release.
+
+## Map thumbnails
+
+- **The Hideout — Escape from Tarkov SVG Maps Project.** Eleven reduced,
+  desaturated raster adaptations of its
+  [SVG maps](https://github.com/the-hideout/tarkov-dev-svg-maps/tree/5a8b6115d1c0cf56f2ebaac1a96fa5ae3074d178)
+  remain under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+  Retain the creator attribution, indication of changes and that license.
+  See the upstream project's published use restrictions.
+- Icebreaker and Labyrinth are separate raster sources from Tarkov.dev.
+  Neither the SVG atlas license nor the MIT code license establishes rights
+  to those raster tiles. No other license is asserted here.
+
+The full map notice, source URLs and CC BY-NC-SA 4.0 legal text are in
+[assets/map-thumbnails/LICENSE.md](assets/map-thumbnails/LICENSE.md)
+(installed as Map-Thumbnails-License.md).
+
+## Other third-party material
+
+Reference catalogs and artwork are not relicensed by the project's MIT grant.
+This notice does not establish additional redistribution rights for those
+materials. The Rust dependencies and the installer tools retain their own
+licenses. Escape from Tarkov and third-party names and marks belong to their
+respective owners; Tarkov Stats is an independent community project.
+
+The MIT license is not an assertion that the complete distribution is
+licensed wholly under MIT.
