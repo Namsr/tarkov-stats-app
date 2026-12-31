@@ -185,8 +185,19 @@ fn parse_share_decision(raw: Option<&str>) -> ShareDecision {
     match raw {
         Some("on") => ShareDecision::Active,
         Some("decline") => ShareDecision::SetupLocal,
-        Some(v) if v.starts_with("accept:") && v.len() > 7 => {
-            ShareDecision::SetupNew(v[7..].to_string())
+        Some(v) if v.starts_with("accept:") => {
+            let at = &v[7..];
+            // Accept only the exact UTC millisecond form emitted by interactive Setup.
+            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(at)
+                && t.timestamp_millis() > 0
+                && t.with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    == at
+            {
+                ShareDecision::SetupNew(at.to_string())
+            } else {
+                ShareDecision::Local
+            }
         }
         _ => ShareDecision::Local,
     }
@@ -224,6 +235,8 @@ fn setup_decision_is_atomic_and_legacy_preferences_do_not_authorize() {
         Some("true"),
         Some(""),
         Some("accept:"),
+        Some("accept:invalid"),
+        Some("accept:2026-99-42T10:00:00.000Z"),
         Some("off"),
     ] {
         assert_eq!(parse_share_decision(v), ShareDecision::Local);
