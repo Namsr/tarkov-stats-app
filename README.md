@@ -52,7 +52,7 @@ The app and installer support English and Russian. These screenshots use synthet
 
    ![Installer link in GitHub release Assets](docs/screenshots/release-assets.png)
 
-*Assets shown from the private v0.6.1 test draft for illustration; published versions may differ.*
+*Screenshots show the published v0.6.1 release.*
 
 Windows 10 or 11 (64-bit). Confirm the Tarkov Logs folder during setup. A fresh journal starts with new raids.
 
