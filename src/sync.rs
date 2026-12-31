@@ -1,6 +1,6 @@
 use crate::{RaidRow, Shared, TOKEN_ENV, windows};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,8 +10,8 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-const BASE: &str = "https://tarkovstats.ru/api/app/v2";
-const VERSION: u32 = 2;
+const BASE: &str = "https://tarkovstats.ru/api/app/v3";
+const VERSION: u32 = 3;
 #[repr(C)]
 struct Blob {
     size: u32,
@@ -119,14 +119,32 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
 pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS share_changed(id TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS share_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS share_v3(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS share_choice(singleton INTEGER PRIMARY KEY CHECK(singleton=1),state INTEGER NOT NULL CHECK(state IN (0,1,2)));
         INSERT OR IGNORE INTO share_choice VALUES(1,0);
-        CREATE TABLE IF NOT EXISTS share_contact(singleton INTEGER PRIMARY KEY CHECK(singleton=1),phase INTEGER NOT NULL);
-        INSERT OR IGNORE INTO share_contact SELECT 1,CASE WHEN EXISTS(SELECT 1 FROM share_v2) THEN 2 ELSE 0 END;
+        CREATE TABLE IF NOT EXISTS share_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS share_skipped(id TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS share_predating(id TEXT PRIMARY KEY);")?;
+        CREATE TABLE IF NOT EXISTS share_predating(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS share_days(id TEXT PRIMARY KEY,day INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS share_activity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),day INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS share_blocked(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (409,410)));")?;
+    // The superseded v2 sharing draft never shipped to users. Its old consent, keys,
+    // queued payloads and pending withdrawal state must not authorize the aggregate protocol.
+    if tx
+        .query_row(
+            "SELECT version FROM share_policy WHERE singleton=1",
+            [],
+            |r| r.get::<_, u8>(0),
+        )
+        .optional()?
+        != Some(6)
+    {
+        tx.execute_batch("DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
+            DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_blocked; DELETE FROM share_activity; DELETE FROM share_v3; DROP TABLE IF EXISTS share_v2;
+            UPDATE share_choice SET state=0; DROP TABLE IF EXISTS share_contact;
+            INSERT INTO share_policy VALUES(1,6) ON CONFLICT(singleton) DO UPDATE SET version=6;")?;
+    }
     for table in SHARE_TABLES {
         for (event, reference) in SHARE_EVENTS {
             tx.execute_batch(&format!("DROP TRIGGER IF EXISTS share_{table}_{event};
@@ -140,7 +158,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
 fn credential(db: &Connection) -> Option<Vec<u8>> {
     let b: Vec<u8> = db
         .query_row(
-            "SELECT credential FROM share_v2 WHERE singleton=1",
+            "SELECT credential FROM share_v3 WHERE singleton=1",
             [],
             |r| r.get(0),
         )
@@ -161,22 +179,18 @@ fn state(db: &Connection) -> rusqlite::Result<u8> {
 
 fn begin_epoch(db: &mut Connection, cutoff: i64, new_blob: Option<&[u8]>) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
-    if state(&tx)? == 2 {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
     // Never replay pre-consent or paused snapshots (including queues from old versions).
     tx.execute_batch(
         "DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
-        DELETE FROM share_predating; INSERT INTO share_predating SELECT id FROM raids;",
+        DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_blocked; INSERT INTO share_predating SELECT id FROM raids;",
     )?;
     if let Some(blob) = new_blob {
-        tx.execute("UPDATE share_contact SET phase=0", [])?;
         tx.execute(
-            "INSERT INTO share_v2(singleton,cutoff,credential) VALUES(1,?,?)",
+            "INSERT INTO share_v3(singleton,cutoff,credential) VALUES(1,?,?)",
             params![cutoff, blob],
         )?;
     } else if tx.execute(
-        "UPDATE share_v2 SET cutoff=?,registered=0 WHERE singleton=1",
+        "UPDATE share_v3 SET cutoff=?,registered=0 WHERE singleton=1",
         [cutoff],
     )? != 1
     {
@@ -196,11 +210,7 @@ pub fn apply_setup_choice(shared: &Shared) {
             let Some(cutoff) = ms(&at).filter(|&n| n > 0 && n <= now) else {
                 return;
             };
-            if shared.lock().ok().and_then(|a| state(&a.db).ok()) == Some(2) {
-                let _ = windows::save_sync(false);
-            } else {
-                let _ = enable_at(shared, cutoff);
-            }
+            let _ = enable_at(shared, cutoff);
         }
         windows::ShareDecision::SetupLocal => {
             let _ = disable(shared);
@@ -215,11 +225,11 @@ fn enable_at(shared: &Shared, cutoff: i64) -> bool {
     let Ok(mut a) = shared.lock() else {
         return false;
     };
-    if a.demo || state(&a.db).ok() == Some(2) {
+    if a.demo {
         return false;
     }
     let exists =
-        a.db.query_row("SELECT EXISTS(SELECT 1 FROM share_v2)", [], |r| {
+        a.db.query_row("SELECT EXISTS(SELECT 1 FROM share_v3)", [], |r| {
             r.get::<_, bool>(0)
         })
         .unwrap_or(true);
@@ -242,8 +252,7 @@ fn enable_at(shared: &Shared, cutoff: i64) -> bool {
         return false;
     }
     if !windows::save_sync(true) {
-        let _ =
-            a.db.execute("UPDATE share_choice SET state=0 WHERE state=1", []);
+        let _ = a.db.execute("UPDATE share_choice SET state=0", []);
         return false;
     }
     a.sync = "waiting";
@@ -256,10 +265,7 @@ pub fn disable(shared: &Shared) -> bool {
     if a.demo {
         return false;
     }
-    if a.db
-        .execute("UPDATE share_choice SET state=0 WHERE state=1", [])
-        .is_err()
-    {
+    if a.db.execute("UPDATE share_choice SET state=0", []).is_err() {
         return false;
     }
     a.sync = "off";
@@ -273,62 +279,6 @@ pub fn effective_enabled(shared: &Shared) -> bool {
 }
 fn effective(db: &Connection, preference: bool) -> bool {
     preference && state(db).ok() == Some(1)
-}
-fn contact(db: &Connection) -> rusqlite::Result<u8> {
-    db.query_row(
-        "SELECT phase FROM share_contact WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )
-}
-pub fn can_withdraw(shared: &Shared) -> bool {
-    shared.lock().ok().is_some_and(|a| {
-        !a.demo
-            && a.db
-                .query_row("SELECT EXISTS(SELECT 1 FROM share_v2)", [], |r| {
-                    r.get::<_, bool>(0)
-                })
-                .unwrap_or(false)
-    })
-}
-pub fn withdraw(shared: &Shared) -> bool {
-    let Ok(mut a) = shared.lock() else {
-        return false;
-    };
-    if a.demo || !begin_withdraw(&mut a) {
-        return false;
-    }
-    let _ = windows::save_sync(false);
-    true
-}
-fn begin_withdraw(a: &mut crate::App) -> bool {
-    if credential(&a.db).is_none() {
-        return false;
-    }
-    // Until the very first registration is attempted, no server can hold this identity.
-    if contact(&a.db).ok() == Some(0) {
-        if finish_withdraw(&mut a.db).is_err() {
-            return false;
-        }
-        a.sync = "never_shared";
-        return true;
-    }
-    if a.db
-        .execute("UPDATE share_choice SET state=2 WHERE singleton=1", [])
-        .is_err()
-    {
-        return false;
-    }
-    a.sync = "withdrawing";
-    true
-}
-fn finish_withdraw(db: &mut Connection) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
-    tx.execute_batch(
-        "DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
-        DELETE FROM share_predating; DELETE FROM share_v2; UPDATE share_choice SET state=0; UPDATE share_contact SET phase=0;",
-    )?;
-    tx.commit()
 }
 fn ms(s: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(s)
@@ -399,7 +349,7 @@ fn weapon(s: Option<&str>) -> Option<String> {
 fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
     let start = ms(&r.started_at)?;
     let mut hasher = Sha256::new();
-    hasher.update(b"tarkov-app-raid-v2\0");
+    hasher.update(b"tarkov-app-raid-v3\0");
     hasher.update(&key[48..80]);
     hasher.update(r.id.as_bytes());
     const FACTIONS: &[&str] = &[
@@ -517,7 +467,8 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
             "icebreaker",
             "end-of-the-line",
         ],
-    )?;
+    )
+    .unwrap_or("unknown");
     let mode = match r.mode.as_deref() {
         Some("Regular") => Some("regular"),
         Some("Pve") => Some("pve"),
@@ -525,7 +476,7 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
         _ => None,
     };
     let mut payload = json!({"id":hex(&hasher.finalize()),"map":map,"mode":mode,
-        "started_at":start.div_euclid(60000)*60000,"quality":quality,
+        "day":start.div_euclid(86_400_000),"duration_seconds":seconds,"cycle_id":null,"quality":quality,
         "outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),
         "role":one(r.role.as_deref(),&["pmc","scav"]),"stats":stats});
     if let Some(v) = r.in_party {
@@ -542,9 +493,6 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
     let rows = crate::rows_selected(db, false, true)?;
     let tx = db.transaction()?;
     for r in rows {
-        if !ms(&r.started_at).is_some_and(|x| x >= cutoff) {
-            continue;
-        }
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_predating WHERE id=?)",
             [&r.id],
@@ -552,11 +500,37 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
         )? {
             continue;
         }
-        let Some(p) = payload(&r, key) else {
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE id=?)",
+            [&r.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let Some(start) = ms(&r.started_at) else {
             tx.execute("INSERT OR IGNORE INTO share_skipped(id) VALUES(?)", [&r.id])?;
             tx.execute("DELETE FROM share_outbox WHERE id=? AND acked=0", [&r.id])?;
             continue;
         };
+        if start < cutoff {
+            tx.execute("DELETE FROM share_outbox WHERE id=? AND acked=0", [&r.id])?;
+            continue;
+        }
+        let Some(mut p) = payload(&r, key) else {
+            tx.execute("INSERT OR IGNORE INTO share_skipped(id) VALUES(?)", [&r.id])?;
+            tx.execute("DELETE FROM share_outbox WHERE id=? AND acked=0", [&r.id])?;
+            continue;
+        };
+        // Fix the UTC epoch-day on first snapshot; a replay or late OCR may never move
+        // a raid across the server's deduplication/correction day boundary.
+        tx.execute(
+            "INSERT OR IGNORE INTO share_days(id,day) VALUES(?,?)",
+            params![r.id, start.div_euclid(86_400_000)],
+        )?;
+        let day: i64 = tx.query_row("SELECT day FROM share_days WHERE id=?", [&r.id], |r| {
+            r.get(0)
+        })?;
+        p["day"] = json!(day);
         tx.execute("DELETE FROM share_skipped WHERE id=?", [&r.id])?;
         let canonical = p.to_string();
         let digest = hex(&Sha256::digest(canonical.as_bytes()));
@@ -568,7 +542,7 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
     tx.commit()
 }
 fn pending(db: &Connection, limit: u32) -> rusqlite::Result<Vec<(String, i64, Value)>> {
-    let mut s=db.prepare("SELECT id,revision,payload FROM share_outbox WHERE revision>acked AND poison<>revision AND id NOT IN (SELECT id FROM excluded_raids) AND id NOT IN (SELECT id FROM share_skipped) ORDER BY id LIMIT ?")?;
+    let mut s=db.prepare("SELECT id,revision,payload FROM share_outbox WHERE revision>acked AND poison<>revision AND id NOT IN (SELECT id FROM excluded_raids) AND id NOT IN (SELECT id FROM share_skipped) AND id NOT IN(SELECT id FROM share_blocked) ORDER BY id LIMIT ?")?;
     s.query_map([limit], |r| {
         let id = r.get(0)?;
         let rev = r.get::<_, i64>(1)?;
@@ -582,13 +556,9 @@ fn pending(db: &Connection, limit: u32) -> rusqlite::Result<Vec<(String, i64, Va
 }
 struct Reply {
     code: u16,
-    body: String,
     retry: Option<u64>,
 }
 
-fn request(path: &str, token: &str, body: Option<Value>) -> io::Result<Reply> {
-    start_request(path, token, body)?()
-}
 fn start_request(
     path: &str,
     token: &str,
@@ -611,7 +581,7 @@ fn start_on(
         Endpoint::Production => (BASE.to_string(), "=https"),
         #[cfg(test)]
         Endpoint::Local(addr) if addr.ip().is_loopback() => {
-            (format!("http://{addr}/api/app/v2"), "=http")
+            (format!("http://{addr}/api/app/v3"), "=http")
         }
         #[cfg(test)]
         Endpoint::Local(_) => return Err(io::Error::other("test server must be local")),
@@ -672,8 +642,8 @@ fn start_on(
             .next()
             .and_then(|x| x.trim().parse().ok())
             .ok_or(io::Error::other("status"))?;
-        let body = parts.next().unwrap_or("").to_string();
-        Ok(Reply { code, body, retry })
+        // The response body is not an acknowledgement; only the HTTP status is.
+        Ok(Reply { code, retry })
     })
 }
 // Daily upload quotas reset at UTC midnight. Spread simultaneous retries.
@@ -688,7 +658,7 @@ struct Retry {
     next: Option<Instant>,
     attempts: u32,
     single: bool,
-    epoch: Option<(i64, bool)>,
+    epoch: Option<i64>,
 }
 static BACKOFF: Mutex<Retry> = Mutex::new(Retry {
     next: None,
@@ -730,24 +700,21 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
             return;
         }
     };
-    let deleting = choice == 2;
-    if !deleting && (choice != 1 || !enabled()) {
-        if !matches!(a.sync, "withdrawn" | "never_shared") {
-            a.sync = "off";
-        }
+    if choice != 1 || !enabled() {
+        a.sync = "off";
         return;
     }
     let Ok((cutoff, reg)) = a.db.query_row(
-        "SELECT cutoff,registered FROM share_v2 WHERE singleton=1",
+        "SELECT cutoff,registered FROM share_v3 WHERE singleton=1",
         [],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
     ) else {
         a.sync = "auth";
         return;
     };
-    if back.epoch != Some((cutoff, deleting)) {
+    if back.epoch != Some(cutoff) {
         *back = Retry {
-            epoch: Some((cutoff, deleting)),
+            epoch: Some(cutoff),
             ..Default::default()
         };
     }
@@ -758,26 +725,34 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
         a.sync = "auth";
         return;
     };
-    let batch = if deleting {
-        Vec::new()
-    } else {
-        if snapshot(&mut a.db, &key, cutoff).is_err() {
-            a.sync = "error";
-            return;
-        }
-        let Ok(b) = pending(&a.db, if back.single { 1 } else { 25 }) else {
-            a.sync = "error";
-            return;
-        };
-        b
+    if snapshot(&mut a.db, &key, cutoff).is_err() {
+        a.sync = "error";
+        return;
+    }
+    let Ok(batch) = pending(&a.db, if back.single { 1 } else { 25 }) else {
+        a.sync = "error";
+        return;
     };
-    let (path, body) = if deleting {
-        ("delete", json!({"version":VERSION}))
-    } else if !reg {
+    let today = Utc::now().timestamp_millis().div_euclid(86_400_000);
+    let active_today =
+        a.db.query_row(
+            "SELECT day=? FROM share_activity WHERE singleton=1",
+            [today],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(false);
+    let (path, body) = if !reg {
         ("register", json!({"version":VERSION}))
     } else if batch.is_empty() {
-        a.sync = queue_status(&a.db);
-        return;
+        // Registration and accepted raid uploads count active installs too.
+        // On days without them, send only one small activity message.
+        if active_today {
+            a.sync = queue_status(&a.db);
+            return;
+        }
+        ("activity", json!({"version":VERSION}))
     } else {
         (
             "raids",
@@ -786,31 +761,20 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
     };
     // Acquire the decision and snapshot under the same application mutex. A request
     // already started can finish after pause; no subsequent upload may start.
-    if !deleting && !enabled() {
+    if !enabled() {
         a.sync = "off";
         return;
     }
-    if !deleting
-        && a.db
-            .execute(
-                "UPDATE share_contact SET phase=max(phase,?)",
-                [if reg { 2 } else { 1 }],
-            )
-            .is_err()
-    {
-        a.sync = "error";
-        return;
-    }
-    let started = launch(path, &token(&key), Some(body)); // Serialize request start with pause/withdraw.
+    let started = launch(path, &token(&key), Some(body)); // Serialize request start with pause.
     drop(a); // Slow network waits never hold the application/UI mutex.
     let response = started.and_then(|complete| complete());
     let Ok(mut a) = shared.lock() else { return };
     if state(&a.db).ok() != Some(choice)
-        || (!deleting && !enabled())
+        || !enabled()
         || !a
             .db
             .query_row(
-                "SELECT cutoff=? FROM share_v2 WHERE singleton=1",
+                "SELECT cutoff=? FROM share_v3 WHERE singleton=1",
                 [cutoff],
                 |r| r.get::<_, bool>(0),
             )
@@ -820,42 +784,22 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
         return;
     }
     match response {
-        Ok(Reply { code: 401, .. }) if deleting && !reg && contact(&a.db).ok() == Some(1) => {
-            // /register was attempted but never acknowledged. By construction no
-            // raid request was possible. A 401 is not confirmation from the server:
-            // only report that this installation never submitted a raid.
-            if finish_withdraw(&mut a.db).is_ok() {
-                a.sync = "never_shared";
-                *back = Retry::default();
-            } else {
-                a.sync = "withdraw_error";
-            }
-        }
-        Ok(Reply { code: 204, .. }) if deleting => {
-            if finish_withdraw(&mut a.db).is_ok() {
-                a.sync = "withdrawn";
-                *back = Retry::default();
-            } else {
-                a.sync = "withdraw_error";
-            }
-        }
-        Ok(Reply { code: 204, .. }) if !deleting => {
-            let ack = if !reg {
-                (|| -> rusqlite::Result<()> {
-                    let tx = a.db.transaction()?;
-                    tx.execute("UPDATE share_v2 SET registered=1", [])?;
-                    tx.execute("UPDATE share_contact SET phase=2", [])?;
-                    tx.commit()
-                })()
-            } else {
-                (|| -> rusqlite::Result<()> {
-                    let tx = a.db.transaction()?;
+        Ok(Reply { code: 204, .. }) => {
+            let ack = (|| -> rusqlite::Result<()> {
+                let tx = a.db.transaction()?;
+                if !reg {
+                    tx.execute("UPDATE share_v3 SET registered=1", [])?;
+                } else if path == "raids" {
                     for (id, rev, _) in &batch {
-                        tx.execute("UPDATE share_outbox SET acked=max(acked,?),payload=CASE WHEN revision=? THEN '' ELSE payload END WHERE id=?",params![rev,rev,id])?;
+                        tx.execute("UPDATE share_outbox SET acked=max(acked,?),payload=CASE WHEN revision=? THEN '' ELSE payload END WHERE id=?",
+                            params![rev,rev,id])?;
                     }
-                    tx.commit()
-                })()
-            };
+                }
+                // Compare client-side request-start day; if midnight passed in flight,
+                // the next day's harmless idempotent activity can still be counted.
+                tx.execute("INSERT INTO share_activity VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET day=excluded.day",[today])?;
+                tx.commit()
+            })();
             back.next = None;
             back.attempts = 0;
             back.single = false;
@@ -866,28 +810,47 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
             };
         }
         Ok(Reply {
-            code: 400 | 409 | 413 | 422,
+            code: code @ (400 | 409 | 410 | 413 | 422),
             ..
-        }) if !deleting && reg && !batch.is_empty() => {
+        }) if path == "raids" && !batch.is_empty() => {
             if batch.len() == 1 {
                 let (id, rev, _) = &batch[0];
-                let _ = a.db.execute(
-                    "UPDATE share_outbox SET poison=? WHERE id=? AND revision=?",
-                    params![rev, id, rev],
-                );
+                if matches!(code, 409 | 410) {
+                    // The entire rejected batch was rolled back. Only an individually
+                    // rejected event becomes local-only; other records can still upload.
+                    if a.db
+                        .execute(
+                            "INSERT OR IGNORE INTO share_blocked(id,reason) VALUES(?,?)",
+                            params![id, code],
+                        )
+                        .is_err()
+                    {
+                        a.sync = "error";
+                        return;
+                    }
+                } else {
+                    let _ = a.db.execute(
+                        "UPDATE share_outbox SET poison=? WHERE id=? AND revision=?",
+                        params![rev, id, rev],
+                    );
+                }
                 back.single = false;
             } else {
                 back.single = true;
             }
             back.next = Some(Instant::now() + Duration::from_secs(5));
-            a.sync = "error";
+            a.sync = if code == 410 && batch.len() == 1 {
+                queue_status(&a.db)
+            } else {
+                "error"
+            };
         }
         response => {
             let (code, retry) = response.map(|r| (r.code, r.retry)).unwrap_or((0, None));
-            if code == 401 && !deleting && reg {
+            if code == 401 && reg {
                 // A restored server may no longer know this installation. Only
                 // retry the SAME key; a revoked installation stays revoked.
-                let _ = a.db.execute("UPDATE share_v2 SET registered=0", []);
+                let _ = a.db.execute("UPDATE share_v3 SET registered=0", []);
             }
             back.attempts = (back.attempts + 1).min(8);
             let mut jitter = [0u8; 1];
@@ -896,14 +859,10 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
                 Instant::now()
                     + Duration::from_secs(retry_delay(code, retry, back.attempts, jitter[0])),
             );
-            a.sync = if deleting {
-                "withdraw_error"
-            } else {
-                match code {
-                    401 | 403 => "auth",
-                    404 | 405 => "unavailable",
-                    _ => "error",
-                }
+            a.sync = match code {
+                401 | 403 => "auth",
+                404 | 405 => "unavailable",
+                _ => "error",
             };
         }
     }
@@ -914,9 +873,17 @@ fn queue_status(db: &Connection) -> &'static str {
             .unwrap_or(true)
     };
     if exists(
+        "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE reason=409 AND id NOT IN (SELECT id FROM excluded_raids))",
+    ) {
+        "error"
+    } else if exists(
         "SELECT EXISTS(SELECT 1 FROM share_outbox WHERE revision>acked AND poison=revision AND id NOT IN(SELECT id FROM excluded_raids))",
     ) {
         "error"
+    } else if exists(
+        "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE reason=410 AND id NOT IN (SELECT id FROM excluded_raids))",
+    ) {
+        "expired"
     } else if exists(
         "SELECT EXISTS(SELECT 1 FROM share_skipped WHERE id NOT IN (SELECT id FROM excluded_raids))",
     ) {
@@ -929,52 +896,9 @@ fn queue_status(db: &Connection) -> &'static str {
         "ok"
     }
 }
-pub fn stats(shared: &Shared, mode: &str, map: Option<&str>) -> Option<Value> {
-    if !windows::APP_SERVICES_ENABLED || !windows::sync_enabled() {
-        return None;
-    }
-    let a = shared.lock().ok()?;
-    if a.demo
-        || !a
-            .db
-            .query_row(
-                "SELECT registered FROM share_v2 WHERE singleton=1",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .ok()?
-    {
-        return None;
-    }
-    let key = credential(&a.db)?;
-    drop(a);
-    let map = one(
-        map,
-        &[
-            "streets",
-            "customs",
-            "woods",
-            "factory",
-            "interchange",
-            "shoreline",
-            "reserve",
-            "lighthouse",
-            "ground-zero",
-            "labs",
-            "labyrinth",
-            "terminal",
-            "icebreaker",
-            "end-of-the-line",
-        ],
-    );
-    let path = match map {
-        Some(m) => format!("stats?mode={mode}&map={m}"),
-        None => format!("stats?mode={mode}"),
-    };
-    let r = request(&path, &token(&key), None).ok()?;
-    (r.code == 200)
-        .then(|| serde_json::from_str(&r.body).ok())
-        .flatten()
+// Community comparisons are not exposed by the upload-only v3 candidate.
+pub fn stats(_shared: &Shared, _mode: &str, _map: Option<&str>) -> Option<Value> {
+    None
 }
 
 #[cfg(test)]
@@ -1001,11 +925,7 @@ mod tests {
         .unwrap();
     }
     fn reply(code: u16) -> io::Result<Reply> {
-        Ok(Reply {
-            code,
-            body: String::new(),
-            retry: None,
-        })
+        Ok(Reply { code, retry: None })
     }
     #[test]
     fn preselection_and_legacy_queues_are_not_authority() {
@@ -1015,7 +935,7 @@ mod tests {
         {
             let a = app.lock().unwrap();
             a.db.execute(
-                "INSERT INTO share_v2(singleton,cutoff,credential,registered) VALUES(1,1,?,1)",
+                "INSERT INTO share_v3(singleton,cutoff,credential,registered) VALUES(1,1,?,1)",
                 [&blob],
             )
             .unwrap();
@@ -1086,7 +1006,7 @@ mod tests {
         tick_with(&app, &mut b, || true, |_, _, _| panic!("duplicate"));
     }
     #[test]
-    fn retry_and_withdraw_while_paused_survive_restart() {
+    fn retries_and_pause_survive_a_new_monitor_session() {
         let app = test_app();
         let mut b = Retry::default();
         let blob = crypt(&[21; 80], true).unwrap();
@@ -1101,7 +1021,7 @@ mod tests {
             || true,
             |p, _, body| {
                 assert_eq!(p, "register");
-                assert_eq!(body.unwrap(), json!({"version":2}));
+                assert_eq!(body.unwrap(), json!({"version":3}));
                 reply(204)
             },
         );
@@ -1132,42 +1052,24 @@ mod tests {
             a.db.execute("UPDATE share_choice SET state=0", []).unwrap();
         }
         tick_with(&app, &mut b, || false, |_, _, _| panic!("upload on pause"));
-        {
-            let a = app.lock().unwrap();
-            a.db.execute("UPDATE share_choice SET state=2", []).unwrap();
-        }
-        for code in [404, 401, 503, 204] {
-            let b = &mut Retry::default();
-            tick_with(
-                &app,
-                b,
-                || false,
-                |path, bearer, body| {
-                    assert_eq!(path, "delete");
-                    assert_eq!(bearer, token(&[21; 80]));
-                    assert_eq!(body.unwrap(), json!({"version":2}));
-                    reply(code)
-                },
-            );
-            assert_eq!(can_withdraw(&app), code != 204);
-            assert_eq!(
-                app.lock()
-                    .unwrap()
-                    .db
-                    .query_row("SELECT COUNT(*) FROM raids", [], |r| r.get::<_, u32>(0))
-                    .unwrap(),
-                1
-            );
-        }
+        schema(&app.lock().unwrap().db).unwrap();
         tick_with(
             &app,
-            &mut b,
+            &mut Retry::default(),
             || true,
-            |_, _, _| panic!("reused withdrawn credential"),
+            |_, _, _| panic!("paused state lost after restart"),
+        );
+        assert_eq!(
+            app.lock()
+                .unwrap()
+                .db
+                .query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            1
         );
     }
     #[test]
-    fn loopback_http_real_curl_register_retry_then_withdraw() {
+    fn loopback_http_real_curl_register_retry_then_pause() {
         use std::{
             io::{BufRead, BufReader, Read},
             net::{SocketAddr, TcpListener},
@@ -1190,7 +1092,7 @@ mod tests {
         server.set_nonblocking(false).unwrap();
         let recording = thread::spawn(move || {
             let mut messages = vec![];
-            for code in [204, 503, 204, 204] {
+            for code in [204, 503, 200, 204] {
                 let (mut stream, _) = server.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(8)))
@@ -1228,9 +1130,15 @@ mod tests {
                     authorization.unwrap(),
                     serde_json::from_slice::<Value>(&data).unwrap(),
                 ));
+                let body = if code == 200 {
+                    "<html>not an acknowledgement</html>"
+                } else {
+                    ""
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 {code} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 )
                 .unwrap();
             }
@@ -1243,35 +1151,35 @@ mod tests {
             begin_epoch(&mut a.db, ms("2026-01-01T00:00:00Z").unwrap(), Some(&blob)).unwrap();
             add(&a.db, "new", "woods", "2026-01-01T00:00:01Z");
         }
-        for _ in 0..3 {
+        for _ in 0..4 {
             back.next = None;
             tick_launch(&app, &mut back, || true, launch);
         }
         {
             let a = app.lock().unwrap();
             assert_eq!(a.sync, "ok");
-            a.db.execute("UPDATE share_choice SET state=2", []).unwrap();
+            a.db.execute("UPDATE share_choice SET state=0", []).unwrap();
         }
         tick_launch(&app, &mut back, || false, launch);
         let rec = recording.join().unwrap();
         assert_eq!(
             rec.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
             [
-                "POST /api/app/v2/register",
-                "POST /api/app/v2/raids",
-                "POST /api/app/v2/raids",
-                "POST /api/app/v2/delete"
+                "POST /api/app/v3/register",
+                "POST /api/app/v3/raids",
+                "POST /api/app/v3/raids",
+                "POST /api/app/v3/raids"
             ]
         );
         assert!(
             rec.iter()
                 .all(|m| m.1 == format!("Bearer {}", token(&[23; 80])))
         );
-        assert_eq!(rec[0].2, json!({"version":2}));
+        assert_eq!(rec[0].2, json!({"version":3}));
         assert_eq!(rec[1].2, rec[2].2);
+        assert_eq!(rec[1].2, rec[3].2);
         assert_eq!(rec[1].2["raids"].as_array().unwrap().len(), 1);
-        assert_eq!(rec[3].2, json!({"version":2}));
-        assert_eq!(app.lock().unwrap().sync, "withdrawn");
+        assert_eq!(app.lock().unwrap().sync, "off");
     }
     #[test]
     fn only_204_acknowledges_committed_operations() {
@@ -1283,14 +1191,7 @@ mod tests {
             begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
             add(&a.db, "new", "woods", "2026-12-30T06:00:00Z");
         }
-        for path in ["register", "raids", "delete"] {
-            if path == "delete" {
-                app.lock()
-                    .unwrap()
-                    .db
-                    .execute("UPDATE share_choice SET state=2", [])
-                    .unwrap();
-            }
+        for path in ["register", "raids"] {
             for code in [200, 301, 302, 307, 308, 204] {
                 b.next = None;
                 tick_with(
@@ -1299,64 +1200,12 @@ mod tests {
                     || true,
                     |actual, _, _| {
                         assert_eq!(actual, path);
-                        Ok(Reply {
-                            code,
-                            body: "<html>not an acknowledgement</html>".into(),
-                            retry: None,
-                        })
+                        Ok(Reply { code, retry: None })
                     },
                 );
             }
         }
-        assert!(!can_withdraw(&app));
-    }
-    #[test]
-    fn immediate_withdraw_is_local_and_unconfirmed_register_cannot_strand_user() {
-        let app = test_app();
-        let mut b = Retry::default();
-        for attempted in [false, true] {
-            {
-                let mut a = app.lock().unwrap();
-                let key = crypt(&[19; 80], true).unwrap();
-                begin_epoch(&mut a.db, 1, Some(&key)).unwrap();
-                assert!(effective(&a.db, true));
-            }
-            if attempted {
-                tick_with(
-                    &app,
-                    &mut b,
-                    || true,
-                    |p, _, _| {
-                        assert_eq!(p, "register");
-                        reply(503)
-                    },
-                );
-            }
-            {
-                let mut a = app.lock().unwrap();
-                assert!(begin_withdraw(&mut a));
-                assert!(!effective(&a.db, true));
-            }
-            if attempted {
-                tick_with(
-                    &app,
-                    &mut b,
-                    || false,
-                    |p, _, _| {
-                        assert_eq!(p, "delete");
-                        reply(401)
-                    },
-                );
-            }
-            tick_with(
-                &app,
-                &mut b,
-                || true,
-                |_, _, _| panic!("never-contacted installation sent an HTTP request"),
-            );
-            assert!(!can_withdraw(&app));
-            assert_eq!(app.lock().unwrap().sync, "never_shared");
-        }
+        assert_eq!(app.lock().unwrap().sync, "ok");
     }
     #[test]
     fn restored_server_reregisters_same_key_and_never_bypasses_revocation() {
@@ -1387,23 +1236,10 @@ mod tests {
                 },
             );
         }
-        let mut a = app.lock().unwrap();
-        assert_eq!(a.sync, "ok");
-        assert!(begin_withdraw(&mut a));
-        drop(a);
-        tick_with(
-            &app,
-            &mut b,
-            || false,
-            |p, _, _| {
-                assert_eq!(p, "delete");
-                reply(401)
-            },
-        );
-        assert!(can_withdraw(&app));
+        assert_eq!(app.lock().unwrap().sync, "ok");
     }
     #[test]
-    fn omitted_map_and_late_correction() {
+    fn unknown_map_and_late_correction() {
         let app = test_app();
         let mut b = Retry::default();
         let blob = crypt(&[15; 80], true).unwrap();
@@ -1426,11 +1262,17 @@ mod tests {
             &app,
             &mut b,
             || true,
-            |_, _, _| panic!("unsupported map sent"),
+            |path, _, body| {
+                assert_eq!(path, "raids");
+                let p = body.unwrap();
+                assert_eq!(p["raids"][0]["map"], "unknown");
+                assert!(!p.to_string().contains("NOT_TO_LEAVE_PC"));
+                reply(204)
+            },
         );
         {
             let a = app.lock().unwrap();
-            assert_eq!(a.sync, "partial");
+            assert_eq!(a.sync, "ok");
             a.db.execute("UPDATE raids SET map='woods' WHERE id='x'", [])
                 .unwrap();
         }
@@ -1445,6 +1287,240 @@ mod tests {
         );
         assert_eq!(app.lock().unwrap().sync, "ok");
     }
+
+    #[test]
+    fn old_draft_is_reset_once_without_touching_journal_or_allowing_network() {
+        let app = test_app();
+        {
+            let a = app.lock().unwrap();
+            let b = crypt(&[61; 80], true).unwrap();
+            a.db.execute_batch("DELETE FROM share_policy; UPDATE share_choice SET state=2;
+                CREATE TABLE share_v2(singleton INTEGER PRIMARY KEY,cutoff INTEGER,credential BLOB,registered INTEGER);
+                CREATE TABLE share_contact(singleton INTEGER PRIMARY KEY,phase INTEGER);
+                INSERT INTO share_contact VALUES(1,2);
+                INSERT INTO share_outbox VALUES('queued',4,'{}','digest',2,0);
+                INSERT INTO share_days VALUES('queued',10);
+                INSERT INTO share_activity VALUES(1,100);").unwrap();
+            a.db.execute("INSERT INTO share_v2 VALUES(1,1,?,1)", [&b])
+                .unwrap();
+            add(&a.db, "private-local", "woods", "2026-12-30T06:00:00Z");
+            initialize(&a.db).unwrap();
+            assert_eq!(state(&a.db).unwrap(), 0);
+            assert!(credential(&a.db).is_none());
+            assert!(pending(&a.db, 25).unwrap().is_empty());
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+            assert!(!a.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='share_v2' OR name='share_contact')",[],|r|r.get::<_,bool>(0)).unwrap());
+        }
+        tick_with(
+            &app,
+            &mut Retry::default(),
+            || true,
+            |_, _, _| panic!("legacy consent or pending deletion authorized transmission"),
+        );
+        let mut a = app.lock().unwrap();
+        let blob = crypt(&[62; 80], true).unwrap();
+        begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+        initialize(&a.db).unwrap();
+        assert_eq!(state(&a.db).unwrap(), 1);
+        assert_eq!(credential(&a.db).unwrap(), vec![62; 80]);
+    }
+
+    #[test]
+    fn activity_only_after_consent_and_ack_once_per_day() {
+        let app = test_app();
+        let mut back = Retry::default();
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("activity before consent"),
+        );
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&[63; 80], true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+        }
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "register");
+                assert_eq!(body.unwrap(), json!({"version":3}));
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("redundant heartbeat after successful registration"),
+        );
+        app.lock()
+            .unwrap()
+            .db
+            .execute("UPDATE share_activity SET day=day-1", [])
+            .unwrap();
+        for code in [200, 503, 204] {
+            back.next = None;
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    assert_eq!(path, "activity");
+                    assert_eq!(body.unwrap(), json!({"version":3}));
+                    reply(code)
+                },
+            );
+        }
+        schema(&app.lock().unwrap().db).unwrap();
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("redundant activity on restart"),
+        );
+        app.lock()
+            .unwrap()
+            .db
+            .execute("UPDATE share_activity SET day=day-1", [])
+            .unwrap();
+        tick_with(
+            &app,
+            &mut back,
+            || false,
+            |_, _, _| panic!("activity after pause"),
+        );
+    }
+
+    #[test]
+    fn rejected_batch_marks_only_single_expired_or_conflicting_event_and_never_acks_it() {
+        for status in [409, 410] {
+            let app = test_app();
+            let mut back = Retry::default();
+            {
+                let mut a = app.lock().unwrap();
+                let blob = crypt(&[64; 80], true).unwrap();
+                begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+                add(&a.db, "a-expired", "woods", "2026-12-30T23:59:58Z");
+                add(&a.db, "b-fresh", "customs", "2026-12-31T00:01:00Z");
+            }
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, _| {
+                    assert_eq!(path, "register");
+                    reply(204)
+                },
+            );
+            let old_day = ms("2026-12-30T00:00:00Z").unwrap().div_euclid(86_400_000);
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    assert_eq!(path, "raids");
+                    let p = body.unwrap();
+                    assert_eq!(p["raids"].as_array().unwrap().len(), 2);
+                    assert_eq!(p["raids"][0]["day"], old_day);
+                    reply(status)
+                },
+            );
+            {
+                let a = app.lock().unwrap();
+                assert_eq!(
+                    a.db.query_row("SELECT sum(acked) FROM share_outbox", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+                a.db.execute(
+                    "UPDATE raids SET started_at='2026-12-31T00:00:01Z' WHERE id='a-expired'",
+                    [],
+                )
+                .unwrap();
+            }
+            back.next = None;
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    assert_eq!(path, "raids");
+                    let p = body.unwrap();
+                    assert_eq!(p["raids"].as_array().unwrap().len(), 1);
+                    assert_eq!(p["raids"][0]["day"], old_day);
+                    reply(status)
+                },
+            );
+            back.next = None;
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    assert_eq!(path, "raids");
+                    let p = body.unwrap();
+                    assert_eq!(p["raids"].as_array().unwrap().len(), 1);
+                    assert_eq!(p["raids"][0]["map"], "customs");
+                    reply(204)
+                },
+            );
+            {
+                let a = app.lock().unwrap();
+                assert_eq!(
+                    a.db.query_row(
+                        "SELECT acked FROM share_outbox WHERE id='a-expired'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    a.db.query_row(
+                        "SELECT acked FROM share_outbox WHERE id='b-fresh'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    a.db.query_row(
+                        "SELECT reason FROM share_blocked WHERE id='a-expired'",
+                        [],
+                        |r| r.get::<_, u16>(0)
+                    )
+                    .unwrap(),
+                    status
+                );
+                a.db.execute(
+                    "INSERT INTO raid_combat VALUES('a-expired','{\"kills\":3}')",
+                    [],
+                )
+                .unwrap();
+                initialize(&a.db).unwrap();
+            }
+            tick_with(
+                &app,
+                &mut Retry::default(),
+                || true,
+                |_, _, _| panic!("terminal contribution replayed"),
+            );
+            assert_eq!(
+                app.lock().unwrap().sync,
+                if status == 409 { "error" } else { "expired" }
+            );
+        }
+    }
+
     #[test]
     fn quota_wait_and_transient_retries() {
         assert_eq!(retry_delay(429, Some(72000), 1, 0), 72000);
@@ -1574,7 +1650,12 @@ mod tests {
         .unwrap();
         snapshot(&mut d, &[42; 80], 0).unwrap();
         let v = pending(&d, 25).unwrap().remove(0).2;
-        assert_eq!(v["started_at"].as_i64().unwrap() % 60000, 0);
+        assert_eq!(
+            v["day"].as_i64().unwrap(),
+            ms("2026-12-29T00:00:00Z").unwrap().div_euclid(86_400_000)
+        );
+        assert_eq!(v["duration_seconds"], 123);
+        assert!(v.get("started_at").is_none());
         assert_eq!(v["quality"]["duration_source"], 1);
         assert_eq!(v["quality"]["capture"]["rows"], 1);
         assert_eq!(v["quality"]["capture"]["expected"], 3);

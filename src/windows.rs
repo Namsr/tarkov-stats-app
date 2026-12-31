@@ -173,7 +173,7 @@ pub fn save_automatic_updates(enabled: bool) -> bool {
 
 // A single record prevents a stale grant from being paired with a newer cutoff
 // (or a refused Setup choice) if installation is interrupted between writes.
-const SHARE_DECISION: *const u16 = w!("NewRaidExchangeV5");
+const SHARE_DECISION: *const u16 = w!("AggregateExchangeV6");
 #[derive(Debug, PartialEq, Eq)]
 pub enum ShareDecision {
     Local,

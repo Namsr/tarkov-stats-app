@@ -285,7 +285,6 @@ const ALL_DAYS: u16 = 109;
 const PROFILE: u16 = 110;
 const AUTOSTART: u16 = 111;
 const SYNC: u16 = 112;
-const WITHDRAW: u16 = 139;
 const LANGUAGE: u16 = 113;
 const UNINSTALL: u16 = 114;
 const QUIT: u16 = 115;
@@ -403,7 +402,6 @@ struct Journal {
     update_button: HWND,
     auto_update_button: HWND,
     manual_update_button: HWND,
-    withdraw_button: HWND,
     auto_updates: bool,
     updates: Updates,
     manual_check: bool,
@@ -1001,13 +999,9 @@ unsafe extern "system" fn toggle_style(
                 AUTOSTART => text("При входе", "At sign-in"),
                 AUTO_UPDATE => text("Проверка при запуске", "Check at startup"),
                 SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
-                    1 => text(
-                        "Для общей статистики · без имён и снимков",
-                        "Community statistics · no names or images",
-                    ),
-                    2 => text(
-                        "Для общей статистики · без имён и снимков",
-                        "Community statistics · no names or images",
+                    1 | 2 => text(
+                        "Для анонимной статистики · без имён и снимков",
+                        "For anonymous statistics · no names or images",
                     ),
                     3 => text("Ключ установки отклонён", "Installation key not accepted"),
                     4 => text("Нет ожидающих отправки", "Nothing queued"),
@@ -1017,8 +1011,11 @@ unsafe extern "system" fn toggle_style(
                     ),
                     6 => text("Сайт не принимает журнал", "Uploads unavailable"),
                     7 => text("Ошибка передачи данных", "Upload failed"),
-                    8 => text("Не все карты поддерживаются", "Some maps are unsupported"),
-                    9 => text("Ожидает удаления на сайте", "Website deletion pending"),
+                    8 => text("Некоторые данные только на ПК", "Some data stayed local"),
+                    9 => text(
+                        "Срок некоторых уточнений истёк",
+                        "Some contributions expired",
+                    ),
                     _ => text("Ожидает проверки", "Not checked yet"),
                 },
                 COMBAT if !crate::windows::combat_details_enabled() => text(
@@ -1368,7 +1365,6 @@ impl Journal {
         }
         let update_button = button(UPDATE, text("Проверить обновления", "Check for updates"));
         let auto_update_button = button(AUTO_UPDATE, text("Обновления", "Updates"));
-        let withdraw_button = button(WITHDRAW, text("Удалить вклад", "Delete contribution"));
         let manual_update_button = button(CHECK_UPDATE, text("Проверить сейчас", "Check now"));
         let extra = std::array::from_fn(|i| button(ROLE + i as u16, extra_label(i)));
         unsafe {
@@ -1464,12 +1460,7 @@ impl Journal {
         .chain(modes)
         .chain(extra)
         .chain(bars)
-        .chain([
-            update_button,
-            auto_update_button,
-            manual_update_button,
-            withdraw_button,
-        ])
+        .chain([update_button, auto_update_button, manual_update_button])
         .chain([kills_tab, stats_tab, english]);
         if controls.clone().any(|control| control.is_null()) {
             return Err(text(
@@ -1563,7 +1554,6 @@ impl Journal {
             update_button,
             auto_update_button,
             manual_update_button,
-            withdraw_button,
             auto_updates: demo || crate::windows::automatic_updates(),
             updates: Updates::default(),
             manual_check: false,
@@ -1725,16 +1715,6 @@ impl Journal {
             ShowWindow(
                 self.site,
                 if crate::windows::APP_SERVICES_ENABLED {
-                    SW_SHOWNA
-                } else {
-                    SW_HIDE
-                },
-            );
-            let can_delete =
-                self.settings_open && !self.demo && crate::sync::can_withdraw(&self.data);
-            ShowWindow(
-                self.withdraw_button,
-                if self.settings_open && can_delete {
                     SW_SHOWNA
                 } else {
                     SW_HIDE
@@ -1919,8 +1899,6 @@ impl Journal {
                 GWLP_USERDATA,
                 if self.demo {
                     1
-                } else if matches!(self.account, "withdraw_error" | "withdrawing") {
-                    9
                 } else if !self.sync {
                     2
                 } else {
@@ -1931,6 +1909,7 @@ impl Journal {
                         "unavailable" => 6,
                         "error" => 7,
                         "partial" => 8,
+                        "expired" => 9,
                         _ => 0,
                     }
                 },
@@ -1948,10 +1927,6 @@ impl Journal {
     }
     fn setting_labels(&self) {
         self.update_sync_hint();
-        set_caption(
-            self.withdraw_button,
-            text("Удалить вклад", "Delete contribution"),
-        );
         set_caption(self.auto_update_button, text("Обновления", "Updates"));
         unsafe {
             SendMessageW(
@@ -1977,10 +1952,7 @@ impl Journal {
             ),
             (
                 1,
-                text(
-                    "Отправлять новые рейды на Tarkov Stats",
-                    "Share new raids with Tarkov Stats",
-                ),
+                text("Делиться новыми рейдами", "Share new raids"),
                 self.sync,
             ),
             (
@@ -2177,19 +2149,13 @@ impl Journal {
                         "Sync failed. Records were saved.",
                     ),
                     (_, "partial") => text(
-                        "Неподдерживаемые карты остались только на ПК",
-                        "Unsupported maps stayed on this PC",
+                        "Некоторые сведения остались только на ПК",
+                        "Some data stayed on this PC",
                     ),
-                    (_, "withdraw_error" | "withdrawing") => text(
-                        "Удаление на сайте не подтверждено; отправка остановлена",
-                        "Website deletion pending; uploads stopped",
+                    (_, "expired") => text(
+                        "Некоторые сведения не отправлены: срок уточнения истёк",
+                        "Some data stayed local: its acceptance window expired",
                     ),
-                    (_, "never_shared") => {
-                        text("Сводки не отправлялись", "No raid summaries were sent")
-                    }
-                    (_, "withdrawn") => {
-                        text("Сайт подтвердил удаление", "Website deletion confirmed")
-                    }
                     (_, "off") => "",
                     (_, "local") => "",
                     (_, "waiting") => text("Подключение не проверено", "Connection not verified"),
@@ -2225,18 +2191,6 @@ impl Journal {
             if self.account != account {
                 self.account = account;
                 self.update_sync_hint();
-                if self.settings_open {
-                    unsafe {
-                        ShowWindow(
-                            self.withdraw_button,
-                            if !self.demo && crate::sync::can_withdraw(&self.data) {
-                                SW_SHOWNA
-                            } else {
-                                SW_HIDE
-                            },
-                        );
-                    }
-                }
             }
             if self.status != status {
                 if status == text("Предпросмотр · только чтение", "Read-only preview")
@@ -2853,25 +2807,6 @@ impl Journal {
                             self.setting_labels();
                             self.show_page();
                             self.sharing_save_error(window);
-                        }
-                    }
-                    (WITHDRAW, 0) if !self.demo && crate::sync::can_withdraw(&self.data) => {
-                        if show_message(
-                            window,
-                            text(
-                                "Удалить с сайта все сводки этой установки и прекратить отправку? Журнал на ПК сохранится. Для удаления нужно соединение с сайтом.",
-                                "Delete this installation’s contributions from the website and stop sharing? Your local journal stays intact. Deletion requires a connection to the website.",
-                            ),
-                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                        ) == IDYES
-                        {
-                            if crate::sync::withdraw(&self.data) {
-                                self.sync = false;
-                                self.setting_labels();
-                                self.refresh(window);
-                            } else {
-                                self.sharing_save_error(window);
-                            }
                         }
                     }
                     (LANGUAGE | ENGLISH, 0) => {
