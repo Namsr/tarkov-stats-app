@@ -8,7 +8,7 @@ from pathlib import Path
 assert os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
 assert not any(k in os.environ for k in ('GH_TOKEN','GITHUB_TOKEN','TARKOV_STATS_APP_TOKEN'))
 case=os.environ['QA_CASE']
-assert case in {'preflight','upgrade-standard','upgrade-separate','confirm','decline','decline-ru','pilot'}
+assert case in {'preflight','upgrade-standard','upgrade-separate','confirm','decline','decline-ru','pilot','policy-broken'}
 setup_ru=case=='decline-ru'
 root=Path(tempfile.mkdtemp(prefix='TarkovStatsSynthetic062-',dir=os.environ['RUNNER_TEMP']))
 candidate=Path(os.environ['RUNNER_TEMP'])/'candidate-062'
@@ -158,8 +158,12 @@ class Handler(socketserver.BaseRequestHandler):
                             assert set(payload)=={'version','case','purpose'}
                             assert re.fullmatch('[0-9a-f]{64}',payload['case'])
                             assert payload['purpose'] in {'review','correction','revoke'}
+                            if payload['purpose']=='revoke':
+                                with sqlite3.connect((data/'journal.db').as_uri()+'?mode=ro',uri=True) as db:
+                                    assert db.execute('SELECT state FROM share_choice').fetchone()[0]==0
+                                assert reg(KEY,V7,None)=='off'
                             mock.privacy.append((payload['case'],payload['purpose']))
-                            status=204 if payload['case']=='a'*64 else 410
+                            status=204 if payload['case'] in {'a'*64,'c'*64} else 410
                             response(secure,status);return
                         mock.app_requests.append(kind)
                         if kind=='register':
@@ -318,6 +322,23 @@ def setup_interactive(allow):
                 assert reg(KEY,V7,None) is None
                 assert_no_app_requests()
                 reviewed=True
+                if case=='policy-broken':
+                    # Exact setup package, disposable hosted VM only. Tamper
+                    # the extracted notice *after* initial visual disclosure,
+                    # before Allow; embedded original still exists in installer.
+                    tmp=Path(os.environ['TEMP'])
+                    original=(source/'PRIVACY.md').read_bytes()
+                    candidates=[p for p in tmp.glob('is-*/TarkovStats-Privacy-Notice.md') if p.is_file() and p.read_bytes()==original]
+                    assert len(candidates)==1,'expected one exact extracted test notice'
+                    candidates[0].write_bytes(original+b'\nSYNTHETIC_TAMPER_ONLY')
+                    click(positive)
+                    error=wait(lambda:next((h for h in windows() if h!=w and u.IsWindowVisible(h) and any('Could not open the included privacy notice' in label(c) for c in windows(h))),None),10,'privacy failure dialog')
+                    ok=wait(lambda:next((c for c in windows(error) if u.IsWindowVisible(c) and u.IsWindowEnabled(c) and label(c).strip()=='OK'),None),10,'policy failure acknowledgement')
+                    click(ok);wait(lambda:not u.IsWindowVisible(error),10,'failure modal closed')
+                    assert not u.IsWindowEnabled(positive) and u.IsWindowEnabled(negative)
+                    assert reg(KEY,V7,None) is None
+                    assert_no_app_requests()
+                    print('PASS exact extracted privacy hash tamper disables Allow and leaves Keep local; no grant/request.',flush=True)
                 click(positive if allow else negative)
                 print('PASS both explicit choices visible, generic Next hidden, default checked had no authority; chose', chooser_allow if allow else chooser_keep,flush=True)
                 time.sleep(.25)
@@ -386,7 +407,15 @@ def close_modal(modal):
     close=wait(lambda:control(modal,2),10,'close modal')
     click(close);wait(lambda:not u.IsWindowVisible(modal),10,'modal closed')
 
-def rights_ui(w,known,ru=False):
+def status_text(h):
+    # Status is inherently changing while the worker runs. Do not query
+    # its length and then expect the text to be the same length later.
+    b=C.create_unicode_buffer(1024);result=C.c_size_t()
+    if not u.SendMessageTimeoutW(h,0xD,len(b),C.addressof(b),2,500,C.byref(result)):
+        return ''
+    return b.value
+
+def rights_ui(w,known,ru=False,revoke=False):
     prior=mock.counts()
     notice=app_policy(w,ru)
     # Opening and reading policy must cause no verification request.
@@ -405,22 +434,29 @@ def rights_ui(w,known,ru=False):
         result=C.c_size_t();assert u.SendMessageTimeoutW(purpose,0x14E,idx,0,2,1000,C.byref(result))
         assert result.value==idx
     send_text('invalid');click(verify)
-    wait(lambda:'64' in read_long(status),10,'local malformed code refusal')
+    wait(lambda:'64' in status_text(status),10,'local malformed code refusal')
     with mock.lock:assert mock.privacy==before
-    send_text('a'*64);click(verify)
-    wait(lambda:'вид запроса' in read_long(status) if ru else 'Choose the request type' in read_long(status),10,'explicit purpose required')
+    code='c'*64 if revoke else 'a'*64
+    send_text(code);click(verify)
+    wait(lambda:'вид запроса' in status_text(status) if ru else 'Choose the request type' in status_text(status),10,'explicit purpose required')
     with mock.lock:assert mock.privacy==before
-    choose(2);click(verify)
+    choose(3 if revoke else 2)
+    if revoke:
+        # Native selection notifications normally come from a user's combo
+        # click. Send the exact notification after programmatic selection.
+        u.PostMessageW(dialog,0x111,146 | (1 << 16),purpose)
+        wait(lambda:'Stop sharing and verify' in label(verify),10,'explicit revoke action label')
+    click(verify)
     if known:
-        wait(lambda:'Request verified' in read_long(status),35,'direct scoped verification success')
-        with mock.lock:assert mock.privacy==before+[('a'*64,'correction')]
+        wait(lambda:'Request verified' in status_text(status),35,'direct scoped verification success')
+        with mock.lock:assert mock.privacy==before+[(code,'revoke' if revoke else 'correction')]
     else:
-        wait(lambda:'недоступен' in read_long(status) if ru else "key is unavailable" in read_long(status),35,'missing credential remains local')
+        wait(lambda:'недоступен' in status_text(status) if ru else "key is unavailable" in status_text(status),35,'missing credential remains local')
         with mock.lock:assert mock.privacy==before
     time.sleep(2);assert mock.counts()==prior
     assert sharing_state()==0
     close_modal(dialog);close_modal(notice)
-    print('PASS explicit case verification while sharing OFF:', 'exact scoped HTTPS request using existing key only, no register/raid/activity or automatic retry' if known else 'missing key produced zero requests, no new credential',flush=True)
+    print('PASS explicit revoke paused sharing before server proof.' if revoke else 'PASS explicit case verification while sharing OFF:', 'exact scoped HTTPS request using existing key only, no register/raid/activity or automatic retry' if known else 'missing key produced zero requests, no new credential',flush=True)
 
 
 def upgrade_case():
@@ -535,6 +571,13 @@ def consent_case(allow):
     rights_ui(w,True)
     now=mock.counts();assert now[0]==req and now[1]==pack and not now[3]
     assert len(journal_rows())==3
+    # Test the ordinary Settings opt-in, then explicit revoke while ON.
+    click(switch);wait(lambda:checkbox(switch)==1,10,'explicit settings grant')
+    wait(lambda:mock.counts()[0].count('register')==2,45,'new settings consent registers same key')
+    assert sharing_state()==1
+    rights_ui(w,True,revoke=True)
+    wait(lambda:checkbox(switch)==0,10,'revoke visible local state')
+    assert len(journal_rows())==3 and len(mock.counts()[1])==1
     print('PASS explicit Allow sharing grants consent, real MSVC transport over locally trusted HTTPS exports only new synthetic raid (0 kills preserved), old and paused stay local; no raw fields.',flush=True)
 
 try:
