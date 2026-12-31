@@ -191,8 +191,11 @@ pub fn apply_setup_choice(shared: &Shared) {
     match windows::share_decision() {
         windows::ShareDecision::SetupNew(at) => {
             let now = Utc::now().timestamp_millis();
-            // A missing/future setup timestamp must never reach into old history.
-            let cutoff = ms(&at).filter(|n| *n > 0 && *n <= now).unwrap_or(now);
+            // Fail closed on corrupted data or a clock rollback. The user can
+            // still explicitly turn sharing on in Settings against the new clock.
+            let Some(cutoff) = ms(&at).filter(|&n| n > 0 && n <= now) else {
+                return;
+            };
             if shared.lock().ok().and_then(|a| state(&a.db).ok()) == Some(2) {
                 let _ = windows::save_sync(false);
             } else {
