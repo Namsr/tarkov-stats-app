@@ -285,6 +285,7 @@ const ALL_DAYS: u16 = 109;
 const PROFILE: u16 = 110;
 const AUTOSTART: u16 = 111;
 const SYNC: u16 = 112;
+const WITHDRAW: u16 = 139;
 const LANGUAGE: u16 = 113;
 const UNINSTALL: u16 = 114;
 const QUIT: u16 = 115;
@@ -402,6 +403,7 @@ struct Journal {
     update_button: HWND,
     auto_update_button: HWND,
     manual_update_button: HWND,
+    withdraw_button: HWND,
     auto_updates: bool,
     updates: Updates,
     manual_check: bool,
@@ -520,21 +522,6 @@ pub fn run(
     keep_running: bool,
     demo: bool,
 ) -> Result<(), &'static str> {
-    if crate::windows::APP_SERVICES_ENABLED
-        && !demo
-        && visible
-        && crate::windows::sharing_prompt_pending()
-    {
-        let reply = show_message(
-            ptr::null_mut(),
-            sharing_terms(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        );
-        crate::windows::sharing_prompt_done();
-        if reply == IDYES {
-            let _ = crate::sync::enable(&data);
-        }
-    }
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let class_name = if demo { w!("TarkovStatsDemoV3") } else { CLASS };
@@ -1014,17 +1001,25 @@ unsafe extern "system" fn toggle_style(
                 AUTOSTART => text("При входе", "At sign-in"),
                 AUTO_UPDATE => text("Проверка при запуске", "Check at startup"),
                 SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
-                    1 => text("Предпросмотр без отправки данных", "Preview • no uploads"),
-                    2 => text("Передача данных отключена", "Uploads disabled"),
-                    3 => text("Нужна повторная авторизация", "Sign in again"),
-                    4 => text("Последняя отправка успешна", "Last upload succeeded"),
+                    1 => text(
+                        "Для общей статистики · без имён и снимков",
+                        "Community statistics · no names or images",
+                    ),
+                    2 => text(
+                        "Для общей статистики · без имён и снимков",
+                        "Community statistics · no names or images",
+                    ),
+                    3 => text("Ключ установки отклонён", "Installation key not accepted"),
+                    4 => text("Нет ожидающих отправки", "Nothing queued"),
                     5 => text(
                         "Подключение пока не проверено",
                         "Connection not verified yet",
                     ),
                     6 => text("Сайт не принимает журнал", "Uploads unavailable"),
                     7 => text("Ошибка передачи данных", "Upload failed"),
-                    _ => text("Аккаунт не подключён", "No account connected"),
+                    8 => text("Не все карты поддерживаются", "Some maps are unsupported"),
+                    9 => text("Ожидает удаления на сайте", "Website deletion pending"),
+                    _ => text("Ожидает проверки", "Not checked yet"),
                 },
                 COMBAT if !crate::windows::combat_details_enabled() => text(
                     "Без имён, оружия и дистанции",
@@ -1373,6 +1368,7 @@ impl Journal {
         }
         let update_button = button(UPDATE, text("Проверить обновления", "Check for updates"));
         let auto_update_button = button(AUTO_UPDATE, text("Обновления", "Updates"));
+        let withdraw_button = button(WITHDRAW, text("Удалить вклад", "Delete contribution"));
         let manual_update_button = button(CHECK_UPDATE, text("Проверить сейчас", "Check now"));
         let extra = std::array::from_fn(|i| button(ROLE + i as u16, extra_label(i)));
         unsafe {
@@ -1468,7 +1464,12 @@ impl Journal {
         .chain(modes)
         .chain(extra)
         .chain(bars)
-        .chain([update_button, auto_update_button, manual_update_button])
+        .chain([
+            update_button,
+            auto_update_button,
+            manual_update_button,
+            withdraw_button,
+        ])
         .chain([kills_tab, stats_tab, english]);
         if controls.clone().any(|control| control.is_null()) {
             return Err(text(
@@ -1561,6 +1562,7 @@ impl Journal {
             update_button,
             auto_update_button,
             manual_update_button,
+            withdraw_button,
             auto_updates: demo || crate::windows::automatic_updates(),
             updates: Updates::default(),
             manual_check: false,
@@ -1579,7 +1581,7 @@ impl Journal {
             profile,
             calendar,
             setting_buttons,
-            sync: crate::windows::sync_enabled(),
+            sync: !demo && crate::windows::sync_enabled(),
             ocr: crate::windows::ocr_enabled(),
             combat: crate::windows::combat_enabled(),
             background: crate::windows::background_enabled(),
@@ -1713,7 +1715,7 @@ impl Journal {
         unsafe {
             // Hidden features must not receive native focus or clicks (including
             // programmatic BM_CLICK); WM_COMMAND has its own independent guard.
-            for control in [self.site, self.profile, self.setting_buttons[1]] {
+            for control in [self.site, self.profile] {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                     control,
                     i32::from(crate::windows::APP_SERVICES_ENABLED),
@@ -1722,6 +1724,16 @@ impl Journal {
             ShowWindow(
                 self.site,
                 if crate::windows::APP_SERVICES_ENABLED {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+            let can_delete =
+                self.settings_open && !self.demo && crate::sync::can_withdraw(&self.data);
+            ShowWindow(
+                self.withdraw_button,
+                if self.settings_open && can_delete {
                     SW_SHOWNA
                 } else {
                     SW_HIDE
@@ -1873,11 +1885,7 @@ impl Journal {
             for control in self.setting_buttons {
                 ShowWindow(
                     control,
-                    if self.settings_open
-                        && !(self.demo && control == self.setting_buttons[3])
-                        && (crate::windows::APP_SERVICES_ENABLED
-                            || control != self.setting_buttons[1])
-                    {
+                    if self.settings_open && !(self.demo && control == self.setting_buttons[3]) {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
@@ -1889,6 +1897,16 @@ impl Journal {
         scroll::sync(self.maps, self.bars[1]);
     }
 
+    fn sharing_save_error(&self, window: HWND) {
+        show_message(
+            window,
+            text(
+                "Не удалось изменить настройку. Проверьте состояние обмена.",
+                "Couldn't change this setting. Check sharing status.",
+            ),
+            MB_ICONERROR,
+        );
+    }
     fn leaderboard(&self, window: HWND) {
         crate::ranking::show(window, self.mode, self.chosen.clone(), self.data.clone())
     }
@@ -1900,6 +1918,8 @@ impl Journal {
                 GWLP_USERDATA,
                 if self.demo {
                     1
+                } else if matches!(self.account, "withdraw_error" | "withdrawing") {
+                    9
                 } else if !self.sync {
                     2
                 } else {
@@ -1909,6 +1929,7 @@ impl Journal {
                         "waiting" => 5,
                         "unavailable" => 6,
                         "error" => 7,
+                        "partial" => 8,
                         _ => 0,
                     }
                 },
@@ -1926,6 +1947,10 @@ impl Journal {
     }
     fn setting_labels(&self) {
         self.update_sync_hint();
+        set_caption(
+            self.withdraw_button,
+            text("Удалить вклад", "Delete contribution"),
+        );
         set_caption(self.auto_update_button, text("Обновления", "Updates"));
         unsafe {
             SendMessageW(
@@ -1951,7 +1976,10 @@ impl Journal {
             ),
             (
                 1,
-                text("Делиться статистикой", "Share statistics"),
+                text(
+                    "Отправлять новые рейды на Tarkov Stats",
+                    "Share new raids with Tarkov Stats",
+                ),
                 self.sync,
             ),
             (
@@ -2136,8 +2164,8 @@ impl Journal {
                         "Logs folder not found. Select it in Setup.",
                     ),
                     (_, "auth") => text(
-                        "Требуется действующий токен сайта",
-                        "A valid website token is required",
+                        "Сайт не подтвердил ключ этой установки",
+                        "The website did not accept this installation’s key",
                     ),
                     (_, "unavailable") => text(
                         "Сайт пока не принимает журнал",
@@ -2147,6 +2175,17 @@ impl Journal {
                         "Ошибка синхронизации, записи сохранены",
                         "Sync failed. Records were saved.",
                     ),
+                    (_, "partial") => text(
+                        "Неподдерживаемые карты остались только на ПК",
+                        "Unsupported maps stayed on this PC",
+                    ),
+                    (_, "withdraw_error" | "withdrawing") => text(
+                        "Удаление на сайте не подтверждено; отправка остановлена",
+                        "Website deletion pending; uploads stopped",
+                    ),
+                    (_, "withdrawn") => {
+                        text("Сайт подтвердил удаление", "Website deletion confirmed")
+                    }
                     (_, "off") => "",
                     (_, "local") => "",
                     (_, "waiting") => text("Подключение не проверено", "Connection not verified"),
@@ -2182,6 +2221,18 @@ impl Journal {
             if self.account != account {
                 self.account = account;
                 self.update_sync_hint();
+                if self.settings_open {
+                    unsafe {
+                        ShowWindow(
+                            self.withdraw_button,
+                            if !self.demo && crate::sync::can_withdraw(&self.data) {
+                                SW_SHOWNA
+                            } else {
+                                SW_HIDE
+                            },
+                        );
+                    }
+                }
             }
             if self.status != status {
                 if status == text("Предпросмотр · только чтение", "Read-only preview")
@@ -2725,7 +2776,7 @@ impl Journal {
                     (QUIT, 0) => {
                         DestroyWindow(window);
                     }
-                    (SITE | PROFILE | SYNC, _) if !crate::windows::APP_SERVICES_ENABLED => {
+                    (SITE | PROFILE, _) if !crate::windows::APP_SERVICES_ENABLED => {
                         return Some(0);
                     }
                     (SITE, 0) if !self.demo => crate::app_auth::show(window),
@@ -2784,28 +2835,36 @@ impl Journal {
                     }
                     (SYNC, 0) => {
                         if self.demo
-                            || if self.sync {
+                            || (if self.sync {
                                 crate::sync::disable(&self.data)
                             } else {
-                                show_message(
-                                    window,
-                                    sharing_terms(),
-                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                                ) == IDYES
-                                    && crate::sync::enable(&self.data)
-                            }
+                                crate::sync::enable(&self.data)
+                            })
                         {
                             self.sync = !self.sync;
                             self.setting_labels();
+                            self.show_page();
                         } else {
-                            show_message(
-                                window,
-                                text(
-                                    "Не удалось сохранить настройку синхронизации.",
-                                    "Could not save the sync setting.",
-                                ),
-                                MB_ICONERROR,
-                            );
+                            self.sharing_save_error(window);
+                        }
+                    }
+                    (WITHDRAW, 0) if !self.demo && crate::sync::can_withdraw(&self.data) => {
+                        if show_message(
+                            window,
+                            text(
+                                "Удалить с сайта все сводки этой установки и прекратить отправку? Журнал на ПК сохранится. Для удаления нужно соединение с сайтом.",
+                                "Delete this installation’s contributions from the website and stop sharing? Your local journal stays intact. Deletion requires a connection to the website.",
+                            ),
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                        ) == IDYES
+                        {
+                            if crate::sync::withdraw(&self.data) {
+                                self.sync = false;
+                                self.setting_labels();
+                                self.refresh(window);
+                            } else {
+                                self.sharing_save_error(window);
+                            }
                         }
                     }
                     (LANGUAGE | ENGLISH, 0) => {
@@ -4188,11 +4247,4 @@ mod dashboard_tests {
         });
         assert_eq!(duration_label(&row), "01:25");
     }
-}
-
-fn sharing_terms() -> &'static str {
-    text(
-        "Включить обмен для новых рейдов?\n\nСайт хранит отправленные записи бессрочно. Удалить их через приложение или API нельзя. Отключение обмена остановит дальнейшую отправку. При повторном включении ранее согласованная очередь может отправиться. Рейды за время паузы останутся на ПК.\n\nПередаются карта, время, режим, роль, соло или группа, исход, общий и боевой опыт, уровень ЧВК, боевые показатели без имён, версии приложения и OCR, полнота распознавания. Для личного рейтинга используется случайный ID установки.",
-        "Share new raids?\n\nThe website keeps submitted records indefinitely. You cannot delete them through the app or API. Turning off sharing stops further uploads. If you turn it back on, previously approved queued raids may be sent. Raids played while sharing was off stay on this PC.\n\nShared data includes map, time, mode, role, solo or party, outcome, total and combat XP, PMC level, combat metrics without names, app and OCR versions and recognition coverage. A random installation ID enables your private ranking.",
-    )
 }

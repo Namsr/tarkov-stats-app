@@ -96,7 +96,7 @@ fn error() -> io::Error {
     io::Error::other("desktop authentication unavailable")
 }
 fn online() -> bool {
-    crate::windows::sync_enabled()
+    crate::windows::APP_SERVICES_ENABLED && crate::windows::sync_enabled()
 }
 fn set_display(text: String) {
     if let Ok(mut s) = DISPLAY.lock() {

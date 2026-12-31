@@ -90,7 +90,11 @@ fn load(data: &Shared, mode: &str, map: Option<&str>) -> Option<String> {
     Some(body)
 }
 pub fn show(_window: HWND, index: usize, map: Option<String>, data: Shared) {
-    if !windows::sync_enabled() || index >= 4 || BUSY.swap(true, Ordering::AcqRel) {
+    if !windows::APP_SERVICES_ENABLED
+        || !windows::sync_enabled()
+        || index >= 4
+        || BUSY.swap(true, Ordering::AcqRel)
+    {
         return;
     }
     std::thread::spawn(move || {
