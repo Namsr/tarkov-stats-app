@@ -22,6 +22,38 @@ The full map notice, source URLs and CC BY-NC-SA 4.0 legal text are in
 [assets/map-thumbnails/LICENSE.md](assets/map-thumbnails/LICENSE.md)
 (installed as Map-Thumbnails-License.md).
 
+## NPC reference catalog
+
+`src/killer_names.tsv` contains normalized NPC aliases, transliterations and
+faction/group identifiers. Its sources include bot-name and locale tables from
+[Single Player Tushonka, commit 731d7a2](https://github.com/SP-Tushonka/server-csharp/tree/731d7a2a4418865c37141862ec5ad2451525f7f8/Libraries/SPTushonka.Server.Assets/SPT_Data/database)
+(Archangel; modified from Single Player Tarkov), cross-checks against community
+lists and observations of NPCs in raid results.
+
+The pinned source publishes a [CC BY-NC-SA 4.0 license](https://github.com/SP-Tushonka/server-csharp/blob/731d7a2a4418865c37141862ec5ad2451525f7f8/LICENSE).
+The source-derived adaptations retain that license to the extent it grants
+rights in the materials. The MIT grant does not cover them. The license text
+is also included in the map notice linked above. This does not establish that
+the source had authority to relicense underlying game content or data from
+other parties.
+
+Community reference pages consulted:
+
+- [Glukhar](https://wikiwiki.jp/eft/Glukhar)
+- [Shturman](https://wikiwiki.jp/eft/Shturman)
+- [Reshala](https://wikiwiki.jp/eft/Reshala)
+- [Sanitar](https://wikiwiki.jp/eft/Sanitar)
+- [Kollontay](https://wikiwiki.jp/eft/Kollontay)
+- [Kaban](https://wikiwiki.jp/eft/Kaban)
+- [Raiders](https://wikiwiki.jp/eft/SCAV%E3%83%AC%E3%82%A4%E3%83%80%E3%83%BC)
+- [Rogues](https://wikiwiki.jp/eft/%E3%83%AD%E3%83%BC%E3%82%B0USEC)
+- [Black Division](https://wikiwiki.jp/eft/BLACK%20DIVISION)
+- [RUAF](https://wikiwiki.jp/eft/RUAF)
+
+The [WIKIWIKI terms](https://wikiwiki.jp/pp/policies) do not establish a general
+reuse license for outside parties. Listing the references documents provenance,
+not blanket permission to redistribute their databases or other content.
+
 ## Other third-party material
 
 Reference catalogs and artwork are not relicensed by the project's MIT grant.
