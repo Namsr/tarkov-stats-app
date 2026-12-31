@@ -105,14 +105,31 @@ const FIXTURE: &str = r#"
 using System;
 using System.IO;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 class Entry {
+    [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetLongPathName(string path, StringBuilder full, uint size);
+    static string LongPath(string path) {
+        var b=new StringBuilder(32768);
+        uint n=GetLongPathName(Path.GetFullPath(path),b,(uint)b.Capacity);
+        return (n>0 && n<b.Capacity) ? b.ToString() : null;
+    }
     static int Main(string[] args) {
         string root = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
         if (!File.Exists(Path.Combine(root, "fixture-only"))) return 90;
         if (args.Length != 0) {
-            if (Array.IndexOf(args, "/APPUPDATE=1") < 0 ||
-                Array.IndexOf(args, "/DIR=" + root) < 0 ||
-                Array.IndexOf(args, "/VERYSILENT") < 0) return 91;
+            if (Array.IndexOf(args, "/APPUPDATE=1") < 0) return 91;
+            if (Array.IndexOf(args, "/VERYSILENT") < 0) return 92;
+            var dest=Array.FindAll(args,a=>a.StartsWith("/DIR=",StringComparison.Ordinal));
+            if (dest.Length!=1) return 93;
+            string received=dest[0].Substring(5);
+            if (!Path.IsPathRooted(received)) return 94;
+            string actual=LongPath(received), expected=LongPath(root);
+            if (actual==null || expected==null || !String.Equals(actual,expected,StringComparison.OrdinalIgnoreCase)) return 95;
+            // Report only the kind of spelling difference, never a private path.
+            File.WriteAllText(Path.Combine(root,"path-kind"),received==root?"exact":
+                String.Equals(received,root,StringComparison.OrdinalIgnoreCase)?"case":"long/short alias");
             File.WriteAllText(Path.Combine(root, "setup-started"), "yes");
             if (File.Exists(Path.Combine(root, "deny-install"))) return 5;
             File.Copy(Path.Combine(root, "new-journal.exe"), Path.Combine(root, "test journal.exe"), true);
@@ -185,6 +202,7 @@ fn windows_handoff_verifies_installs_and_restarts_the_right_version() {
             fs::write(dir.join("deny-install"), []).unwrap();
         }
         let d = Download {
+            pins: Pins::directories(&dir, false).unwrap(),
             path: setup.clone(),
             hash: if case == "bad hash" {
                 "0".repeat(64)
@@ -205,7 +223,7 @@ fn windows_handoff_verifies_installs_and_restarts_the_right_version() {
         let mut helper = handoff_command(&d, &app, pid, HandoffMode::Probe).unwrap();
         let receipt = dir.join("receipt");
         helper.env("TS_TEST_CODE", &receipt);
-        let mut helper = helper.spawn().unwrap();
+        let mut helper = start_handoff(&d, &mut helper, &app).unwrap();
         let deadline = Instant::now() + Duration::from_secs(18);
         let status = loop {
             if let Some(status) = helper.try_wait().unwrap() {
@@ -229,6 +247,13 @@ fn windows_handoff_verifies_installs_and_restarts_the_right_version() {
         assert_eq!(fs::read_to_string(dir.join("opened")).unwrap(), expected);
         assert_eq!(dir.join("setup-started").exists(), case != "bad hash");
         assert!(!setup.exists());
+        if case != "bad hash" {
+            println!(
+                "Windows /DIR identity: {}",
+                fs::read_to_string(dir.join("path-kind")).unwrap()
+            );
+        }
+        drop(d);
         assert_eq!(fs::read(dir.join("journal-sentinel")).unwrap(), b"keep me");
     }
     // Fixtures exit just after writing the marker; Windows may still pin one PE briefly.
@@ -237,4 +262,51 @@ fn windows_handoff_verifies_installs_and_restarts_the_right_version() {
         assert!(Instant::now() < deadline, "fixture cleanup: {e}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn ordinary_path_pins_allow_neighbouring_work_and_reject_links() {
+    let dir = env::temp_dir().join(format!(
+        "tarkov-pins-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let update = dir.join("owned updates");
+    let pins = Pins::directories(&update, true).unwrap();
+    let sibling = dir.join("ordinary folder");
+    fs::create_dir(&sibling).unwrap();
+    let x = sibling.join("a");
+    fs::write(&x, b"normal user work").unwrap();
+    fs::rename(&x, sibling.join("b")).unwrap();
+    assert_eq!(fs::read(sibling.join("b")).unwrap(), b"normal user work");
+    assert!(Pins::directories(&sibling.join("b"), false).is_err());
+    let partial = update.join("one-new.part");
+    {
+        let mut f = partial_file(&partial).unwrap();
+        f.write_all(b"partial bytes").unwrap();
+    }
+    assert!(!partial.exists());
+    fs::write(&partial, b"do not replace").unwrap();
+    assert!(partial_file(&partial).is_err());
+    assert_eq!(fs::read(&partial).unwrap(), b"do not replace");
+    // Pure allowlist check: an intentionally configured directory alias is
+    // unsupported even when it points only at an ordinary empty test folder.
+    let target = dir.join("empty");
+    fs::create_dir(&target).unwrap();
+    let link = dir.join("alias");
+    let res = Command::new(system().unwrap().join("cmd.exe"))
+        .args(["/d", "/c", "mklink", "/j"])
+        .arg(&link)
+        .arg(&target)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    assert!(Pins::directories(&link, false).is_err());
+    assert!(Pins::directories(Path::new(r"\\localhost\unsupported"), false).is_err());
+    assert!(Pins::directories(Path::new(r"relative\folder"), false).is_err());
+    fs::remove_dir(&link).unwrap();
+    drop(pins);
+    fs::remove_dir_all(&dir).unwrap();
 }
