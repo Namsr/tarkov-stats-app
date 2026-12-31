@@ -12,11 +12,7 @@ pub(super) struct SettingsLayout {
 
 impl SettingsLayout {
     fn app_rows() -> i32 {
-        if crate::windows::APP_SERVICES_ENABLED {
-            4
-        } else {
-            3
-        }
+        4
     }
 
     pub(super) fn new(width: i32, height: i32) -> Self {
@@ -115,9 +111,7 @@ impl Journal {
         place(b[13], right - 148, tools, 148, 30);
         place(b[0], left + 10, app + 1, half - 18, row - 2);
         place(b[9], left + half + 6, app + 1, half - 16, row - 2);
-        if crate::windows::APP_SERVICES_ENABLED {
-            place(b[1], left + 10, app + row + 1, width - 20, row - 2);
-        }
+        place(b[1], left + 10, app + row + 1, width - 20, row - 2);
         let updates = app + (SettingsLayout::app_rows() - 2) * row;
         place(
             self.auto_update_button,
@@ -149,7 +143,7 @@ impl Journal {
         place(b[10], left + 10, bottom - row + 1, width - 182, row - 2);
         place(b[11], right - 152, sound - 10, 42, 21);
         place(b[12], right - 80, sound - 16, 62, 32);
-        let footer = bottom + 31;
+        let footer = bottom + 16;
         place(b[3], left, footer, 183, 34);
         place(self.extra[5], (left + right - 48) / 2, footer, 48, 34);
         place(b[4], right - 182, footer, 182, 34);
@@ -162,7 +156,7 @@ impl Journal {
             app,
             raids,
             row,
-            bottom,
+            bottom: _,
         } = layout;
         let width = right - left;
         let draw = |v: &str, x, y, f, c, w| draw_text(dc, v, x, y, f, c, w);
@@ -258,18 +252,6 @@ impl Journal {
             9,
         );
         draw("%", right - 108, y - 9, self.small, MUTED, 17);
-        let note = if self.demo {
-            text(
-                "В предпросмотре настройки не сохраняются.",
-                "Preview changes apply only to this window.",
-            )
-        } else {
-            text(
-                "При удалении можно сохранить журнал.",
-                "You can keep your journal when uninstalling.",
-            )
-        };
-        draw(note, left, bottom + 7, self.small, MUTED, width);
     }
 }
 
@@ -295,7 +277,7 @@ mod tests {
     fn settings_fit_small_windows_and_expand_with_height() {
         for height in 642..=1000 {
             let layout = SettingsLayout::new(442, height);
-            assert!(layout.bottom + 65 <= height);
+            assert!(layout.bottom + 50 <= height);
             assert!(layout.raids - (layout.app + SettingsLayout::app_rows() * layout.row) >= 38);
         }
     }

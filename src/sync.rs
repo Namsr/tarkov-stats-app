@@ -1,17 +1,22 @@
 use crate::{RaidRow, Shared, TOKEN_ENV, windows};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Write},
-    os::windows::process::CommandExt,
+    io::{self, Read, Write},
+    os::windows::{ffi::OsStringExt, process::CommandExt},
     process::{Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
 };
-const BASE: &str = "https://tarkovstats.ru/api/app/v2";
-const VERSION: u32 = 2;
+const BASE: &str = "https://tarkovstats.ru/api/app/v3";
+const VERSION: u32 = 3;
+const DAY_MS: i64 = 86_400_000;
+const CORRECTION_DAYS: i64 = 30;
+const MAX_REQUEST: usize = 512 * 1024;
+const MAX_RESPONSE: u64 = 262_144;
+
 #[repr(C)]
 struct Blob {
     size: u32,
@@ -45,6 +50,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GetSystemDirectoryW(path: *mut u16, size: u32) -> u32;
 }
 pub(crate) fn random(out: &mut [u8]) -> io::Result<()> {
     if unsafe { BCryptGenRandom(std::ptr::null_mut(), out.as_mut_ptr(), out.len() as u32, 2) } == 0
@@ -113,119 +119,45 @@ const SHARE_TABLES: [&str; 8] = [
 const SHARE_EVENTS: [(&str, &str); 3] = [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")];
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    if windows::APP_SERVICES_ENABLED {
-        schema(db)
-    } else {
-        // Old installations have persistent triggers even though this release
-        // does not send anything. Remove only our change-tracking triggers, not
-        // queued rows, credentials, or the user's journal. Run before workers.
-        let tx = db.unchecked_transaction()?;
-        for table in SHARE_TABLES {
-            for (event, _) in SHARE_EVENTS {
-                tx.execute_batch(&format!("DROP TRIGGER IF EXISTS share_{table}_{event};"))?;
-            }
-        }
-        tx.commit()
-    }
+    schema(db)
 }
 
 pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS share_changed(id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS share_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);")?;
-    reduce_legacy_queue(db)?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS share_changed(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS share_v3(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cutoff INTEGER NOT NULL,credential BLOB NOT NULL,registered INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS share_choice(singleton INTEGER PRIMARY KEY CHECK(singleton=1),state INTEGER NOT NULL CHECK(state IN (0,1,2)));
+        INSERT OR IGNORE INTO share_choice VALUES(1,0);
+        CREATE TABLE IF NOT EXISTS share_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS share_skipped(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS share_predating(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS share_days(id TEXT PRIMARY KEY,day INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS share_activity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),day INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS share_local_window(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (400,410)));
+        CREATE TABLE IF NOT EXISTS share_blocked(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (409,410)));")?;
+    // The superseded v2 sharing draft never shipped to users. Its old consent, keys,
+    // queued payloads and pending withdrawal state must not authorize the aggregate protocol.
+    if tx
+        .query_row(
+            "SELECT version FROM share_policy WHERE singleton=1",
+            [],
+            |r| r.get::<_, u8>(0),
+        )
+        .optional()?
+        != Some(6)
+    {
+        tx.execute_batch("DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
+            DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; DELETE FROM share_activity; DELETE FROM share_v3; DROP TABLE IF EXISTS share_v2;
+            UPDATE share_choice SET state=0; DROP TABLE IF EXISTS share_contact;
+            INSERT INTO share_policy VALUES(1,6) ON CONFLICT(singleton) DO UPDATE SET version=6;")?;
+    }
     for table in SHARE_TABLES {
         for (event, reference) in SHARE_EVENTS {
-            db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS share_{table}_{event} AFTER {event} ON {table} BEGIN INSERT INTO share_changed(id) VALUES ({reference}.id) ON CONFLICT(id) DO NOTHING; END;"))?;
-        }
-    }
-    Ok(())
-}
-// A previously consented, unsent snapshot must not reintroduce retired fields.
-// Reduce only the queued copy, never pull newer local data across a consent boundary.
-fn reduce_legacy_queue(db: &Connection) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
-    {
-        let mut query=tx.prepare("SELECT id,payload FROM share_outbox WHERE revision>acked AND payload<>'' AND json_valid(payload) AND json_type(payload,'$.quality') IS NULL")?;
-        let rows = query
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, raw) in rows {
-            let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let Some(start) = v["started_at"].as_i64() else {
-                continue;
-            };
-            let mut duration = None;
-            for (i, key) in ["screen_seconds", "seconds", "ended_at", "estimated_end"]
-                .into_iter()
-                .enumerate()
-            {
-                let n = if i == 1 {
-                    v["stats"][key].as_i64()
-                } else {
-                    v[key].as_i64()
-                };
-                if let Some(seconds) = n
-                    .and_then(|n| {
-                        if i < 2 {
-                            Some(n)
-                        } else {
-                            n.checked_sub(start).filter(|n| *n >= 0).map(|n| n / 1000)
-                        }
-                    })
-                    .filter(|n| (0..=86400).contains(n))
-                {
-                    duration = Some((i + 1, seconds));
-                    break;
-                }
-            }
-            let Some(obj) = v.as_object_mut() else {
-                continue;
-            };
-            obj.retain(|k, _| {
-                matches!(
-                    k.as_str(),
-                    "id" | "map" | "mode" | "in_party" | "role" | "stats" | "outcome"
-                )
-            });
-            v["started_at"] = json!(start.div_euclid(60000) * 60000);
-            // No version or capture metadata was recorded by these clients.
-            v["quality"] = json!({"schema":1,"app":[0,0,0],"duration_source":duration.map_or(0,|p|p.0),"duration_seconds":duration.map(|p|p.1),"capture":null});
-            if let Some(stats) = v.get_mut("stats").and_then(Value::as_object_mut) {
-                stats.retain(|k, _| {
-                    matches!(
-                        k.as_str(),
-                        "kills"
-                            | "shots"
-                            | "hits"
-                            | "damage"
-                            | "armor_damage"
-                            | "accuracy_bp"
-                            | "fatal_hits"
-                            | "meters"
-                            | "xp"
-                            | "xp_parts"
-                            | "pmc_level"
-                            | "headshots"
-                            | "fatal_hit"
-                            | "victims"
-                            | "details"
-                    )
-                });
-                if let Some(parts) = stats.get_mut("xp_parts").and_then(Value::as_object_mut) {
-                    parts.retain(|k, _| k == "combat");
-                }
-                if let Some(rows) = stats.get_mut("details").and_then(Value::as_array_mut) {
-                    for d in rows.iter_mut().filter_map(Value::as_object_mut) {
-                        d.retain(|k, _| {
-                            matches!(k.as_str(), "index" | "weapon" | "hit" | "distance_dm")
-                        });
-                    }
-                }
-            }
-            let payload = v.to_string();
-            let digest = hex(&Sha256::digest(payload.as_bytes()));
-            tx.execute("UPDATE share_outbox SET revision=revision+1,poison=0,payload=?1,digest=?2 WHERE id=?3",params![payload,digest,id])?;
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS share_{table}_{event};
+                CREATE TRIGGER IF NOT EXISTS new_only_{table}_{event} AFTER {event} ON {table}
+                WHEN (SELECT state FROM share_choice WHERE singleton=1)=1
+                BEGIN INSERT INTO share_changed(id) VALUES ({reference}.id) ON CONFLICT(id) DO NOTHING; END;"))?;
         }
     }
     tx.commit()
@@ -233,7 +165,7 @@ fn reduce_legacy_queue(db: &Connection) -> rusqlite::Result<()> {
 fn credential(db: &Connection) -> Option<Vec<u8>> {
     let b: Vec<u8> = db
         .query_row(
-            "SELECT credential FROM share_v2 WHERE singleton=1",
+            "SELECT credential FROM share_v3 WHERE singleton=1",
             [],
             |r| r.get(0),
         )
@@ -244,50 +176,116 @@ fn credential(db: &Connection) -> Option<Vec<u8>> {
 fn token(key: &[u8]) -> String {
     format!("{}.{}", hex(&key[..16]), hex(&key[16..48]))
 }
+fn state(db: &Connection) -> rusqlite::Result<u8> {
+    db.query_row(
+        "SELECT state FROM share_choice WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )
+}
+
+fn begin_epoch(db: &mut Connection, cutoff: i64, new_blob: Option<&[u8]>) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    // Never replay pre-consent or paused snapshots (including queues from old versions).
+    tx.execute_batch(
+        "DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
+        DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; INSERT INTO share_predating SELECT id FROM raids;",
+    )?;
+    if let Some(blob) = new_blob {
+        tx.execute(
+            "INSERT INTO share_v3(singleton,cutoff,credential) VALUES(1,?,?)",
+            params![cutoff, blob],
+        )?;
+    } else if tx.execute(
+        "UPDATE share_v3 SET cutoff=?,registered=0 WHERE singleton=1",
+        [cutoff],
+    )? != 1
+    {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.execute("UPDATE share_choice SET state=1 WHERE singleton=1", [])?;
+    tx.commit()
+}
+
+pub fn apply_setup_choice(shared: &Shared) {
+    // Interactive Setup records the user's selection, not simply the default.
+    match windows::share_decision() {
+        windows::ShareDecision::SetupNew(at) => {
+            let now = Utc::now().timestamp_millis();
+            // Fail closed on corrupted data or a clock rollback. The user can
+            // still explicitly turn sharing on in Settings against the new clock.
+            let Some(cutoff) = ms(&at).filter(|&n| n > 0 && n <= now) else {
+                return;
+            };
+            let _ = enable_at(shared, cutoff);
+        }
+        windows::ShareDecision::SetupLocal => {
+            let _ = disable(shared);
+        }
+        _ => {}
+    }
+}
 pub fn enable(shared: &Shared) -> bool {
-    if !windows::APP_SERVICES_ENABLED {
+    enable_at(shared, Utc::now().timestamp_millis())
+}
+fn enable_at(shared: &Shared, cutoff: i64) -> bool {
+    let Ok(mut a) = shared.lock() else {
+        return false;
+    };
+    if a.demo {
         return false;
     }
-    let Ok(app) = shared.lock() else { return false };
-    if app.demo {
-        return false;
-    }
-    let cutoff = Utc::now().timestamp_millis();
-    let result = if credential(&app.db).is_some() {
-        app.db
-            .execute("UPDATE share_v2 SET cutoff=? WHERE singleton=1", [cutoff])
-    } else {
-        // Fail closed on an unreadable existing credential rather than silently changing identity.
-        if app
-            .db
-            .query_row("SELECT count(*) FROM share_v2", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(1)
-            != 0
-        {
+    let exists =
+        a.db.query_row("SELECT EXISTS(SELECT 1 FROM share_v3)", [], |r| {
+            r.get::<_, bool>(0)
+        })
+        .unwrap_or(true);
+    let blob = if exists {
+        if credential(&a.db).is_none() {
             return false;
         }
-        let mut key = [0u8; 80];
+        None
+    } else {
+        let mut key = [0; 80];
         if random(&mut key).is_err() {
             return false;
         }
-        let Ok(blob) = crypt(&key, true) else {
-            return false;
-        };
+        let encrypted = crypt(&key, true);
         key.fill(0);
-        app.db.execute(
-            "INSERT INTO share_v2(singleton,cutoff,credential) VALUES(1,?,?)",
-            params![cutoff, blob],
-        )
+        let Ok(blob) = encrypted else { return false };
+        Some(blob)
     };
-    result.is_ok()
-        && app.db.execute("DELETE FROM share_changed", []).is_ok()
-        && windows::save_sync(true)
-}
-pub fn disable(_shared: &Shared) -> bool {
-    if !windows::APP_SERVICES_ENABLED {
+    if begin_epoch(&mut a.db, cutoff, blob.as_deref()).is_err() {
         return false;
     }
+    if !windows::save_sync(true) {
+        let _ = a.db.execute("UPDATE share_choice SET state=0", []);
+        return false;
+    }
+    a.sync = "waiting";
+    true
+}
+pub fn disable(shared: &Shared) -> bool {
+    let Ok(mut a) = shared.lock() else {
+        return false;
+    };
+    if a.demo {
+        return false;
+    }
+    if a.db.execute("UPDATE share_choice SET state=0", []).is_err() {
+        return false;
+    }
+    a.sync = "off";
     windows::save_sync(false)
+}
+pub fn effective_enabled(shared: &Shared) -> bool {
+    shared
+        .lock()
+        .ok()
+        .is_some_and(|a| !a.demo && effective(&a.db, windows::sync_enabled()))
+}
+fn effective(db: &Connection, preference: bool) -> bool {
+    preference && state(db).ok() == Some(1)
 }
 fn ms(s: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(s)
@@ -358,7 +356,7 @@ fn weapon(s: Option<&str>) -> Option<String> {
 fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
     let start = ms(&r.started_at)?;
     let mut hasher = Sha256::new();
-    hasher.update(b"tarkov-app-raid-v2\0");
+    hasher.update(b"tarkov-app-raid-v3\0");
     hasher.update(&key[48..80]);
     hasher.update(r.id.as_bytes());
     const FACTIONS: &[&str] = &[
@@ -476,7 +474,8 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
             "icebreaker",
             "end-of-the-line",
         ],
-    )?;
+    )
+    .unwrap_or("unknown");
     let mode = match r.mode.as_deref() {
         Some("Regular") => Some("regular"),
         Some("Pve") => Some("pve"),
@@ -484,7 +483,7 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
         _ => None,
     };
     let mut payload = json!({"id":hex(&hasher.finalize()),"map":map,"mode":mode,
-        "started_at":start.div_euclid(60000)*60000,"quality":quality,
+        "day":start.div_euclid(DAY_MS),"duration_seconds":seconds,"cycle_id":null,"quality":quality,
         "outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),
         "role":one(r.role.as_deref(),&["pmc","scav"]),"stats":stats});
     if let Some(v) = r.in_party {
@@ -501,10 +500,45 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
     let rows = crate::rows_selected(db, false, true)?;
     let tx = db.transaction()?;
     for r in rows {
-        if !ms(&r.started_at).is_some_and(|x| x >= cutoff) {
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_predating WHERE id=?)",
+            [&r.id],
+            |r| r.get::<_, bool>(0),
+        )? {
             continue;
         }
-        let Some(p) = payload(&r, key) else { continue };
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE id=?)",
+            [&r.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let Some(start) = ms(&r.started_at) else {
+            tx.execute("INSERT OR IGNORE INTO share_skipped(id) VALUES(?)", [&r.id])?;
+            tx.execute("DELETE FROM share_outbox WHERE id=? AND acked=0", [&r.id])?;
+            continue;
+        };
+        if start < cutoff {
+            tx.execute("DELETE FROM share_outbox WHERE id=? AND acked=0", [&r.id])?;
+            continue;
+        }
+        let Some(mut p) = payload(&r, key) else {
+            tx.execute("INSERT OR IGNORE INTO share_skipped(id) VALUES(?)", [&r.id])?;
+            tx.execute("DELETE FROM share_outbox WHERE id=? AND acked=0", [&r.id])?;
+            continue;
+        };
+        // Fix the UTC epoch-day on first snapshot; a replay or late OCR may never move
+        // a raid across the server's deduplication/correction day boundary.
+        tx.execute(
+            "INSERT OR IGNORE INTO share_days(id,day) VALUES(?,?)",
+            params![r.id, start.div_euclid(DAY_MS)],
+        )?;
+        let day: i64 = tx.query_row("SELECT day FROM share_days WHERE id=?", [&r.id], |r| {
+            r.get(0)
+        })?;
+        p["day"] = json!(day);
+        tx.execute("DELETE FROM share_skipped WHERE id=?", [&r.id])?;
         let canonical = p.to_string();
         let digest = hex(&Sha256::digest(canonical.as_bytes()));
         tx.execute("INSERT INTO share_outbox(id,revision,payload,digest) VALUES(?,1,?,?) ON CONFLICT(id) DO UPDATE SET revision=revision+1,payload=excluded.payload,digest=excluded.digest,poison=0 WHERE digest<>excluded.digest",params![r.id,canonical,digest])?;
@@ -514,8 +548,24 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
     }
     tx.commit()
 }
+fn expire_local(db: &Connection, today: i64) -> rusqlite::Result<()> {
+    // Match the server's UTC epoch-day contract: exactly today−30 is accepted.
+    // Avoid transmitting out-of-window reports. Keep a separate local-clock
+    // decision from a final server rejection: a corrected clock can make it eligible.
+    let tx = db.unchecked_transaction()?;
+    tx.execute("DELETE FROM share_local_window WHERE id IN (SELECT id FROM share_days WHERE day BETWEEN ? AND ?)",
+        params![today-CORRECTION_DAYS,today])?;
+    tx.execute(
+        "INSERT INTO share_local_window(id,reason)
+         SELECT o.id,CASE WHEN d.day<? THEN 410 ELSE 400 END FROM share_outbox o JOIN share_days d USING(id)
+         WHERE o.revision>o.acked AND (d.day<? OR d.day>?)
+         ON CONFLICT(id) DO UPDATE SET reason=excluded.reason",
+         params![today-CORRECTION_DAYS,today-CORRECTION_DAYS,today]
+    )?;
+    tx.commit()
+}
 fn pending(db: &Connection, limit: u32) -> rusqlite::Result<Vec<(String, i64, Value)>> {
-    let mut s=db.prepare("SELECT id,revision,payload FROM share_outbox WHERE revision>acked AND poison<>revision AND id NOT IN (SELECT id FROM excluded_raids) ORDER BY id LIMIT ?")?;
+    let mut s=db.prepare("SELECT id,revision,payload FROM share_outbox WHERE revision>acked AND poison<>revision AND id NOT IN (SELECT id FROM excluded_raids) AND id NOT IN (SELECT id FROM share_skipped) AND id NOT IN(SELECT id FROM share_blocked) AND id NOT IN(SELECT id FROM share_local_window) ORDER BY id LIMIT ?")?;
     s.query_map([limit], |r| {
         let id = r.get(0)?;
         let rev = r.get::<_, i64>(1)?;
@@ -529,24 +579,100 @@ fn pending(db: &Connection, limit: u32) -> rusqlite::Result<Vec<(String, i64, Va
 }
 struct Reply {
     code: u16,
-    body: String,
     retry: Option<u64>,
 }
-static SEND: Mutex<()> = Mutex::new(());
-fn request(path: &str, token: &str, body: Option<Value>) -> io::Result<Reply> {
-    let _guard = SEND.lock().map_err(|_| io::Error::other("busy"))?;
-    if !windows::sync_enabled() {
-        return Err(io::Error::other("offline"));
+
+fn start_request(
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> io::Result<impl FnOnce() -> io::Result<Reply> + use<>> {
+    start_on(Endpoint::Production, path, token, body)
+}
+enum Endpoint {
+    Production,
+    #[cfg(test)]
+    Local(std::net::SocketAddrV4),
+}
+fn request_body(path: &str, bearer: &str, body: Option<Value>) -> io::Result<String> {
+    let lowerhex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !matches!(path, "register" | "raids" | "activity")
+        || !bearer.split_once('.').is_some_and(|(id, key)| {
+            id.len() == 32 && key.len() == 64 && lowerhex(id) && lowerhex(key)
+        })
+    {
+        return Err(io::Error::other(
+            "invalid endpoint or installation credential",
+        ));
     }
-    let exe = std::path::PathBuf::from(
-        std::env::var_os("SystemRoot").ok_or(io::Error::other("Windows"))?,
-    )
-    .join("System32/curl.exe");
+    let body = body
+        .ok_or(io::Error::other("missing JSON payload"))?
+        .to_string();
+    if body.len() > MAX_REQUEST {
+        return Err(io::Error::other("request exceeds allowed size"));
+    }
+    Ok(body)
+}
+fn parse_reply(raw: &[u8]) -> io::Result<Reply> {
+    let raw = String::from_utf8_lossy(raw);
+    let mut parts = raw.rsplitn(3, '\n');
+    let retry = parts.next().and_then(|x| x.trim().parse::<u64>().ok());
+    let code = parts
+        .next()
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|x| x.parse::<u16>().ok())
+        .filter(|n| (100..=599).contains(n))
+        .ok_or(io::Error::other("invalid HTTP status"))?;
+    if parts.next().is_none() {
+        return Err(io::Error::other("missing HTTP response separator"));
+    }
+    Ok(Reply { code, retry })
+}
+fn endpoint_base(endpoint: &Endpoint) -> io::Result<(String, &'static str)> {
+    match endpoint {
+        Endpoint::Production => Ok((BASE.to_string(), "=https")),
+        #[cfg(test)]
+        Endpoint::Local(addr) if addr.ip().is_loopback() => {
+            Ok((format!("http://{addr}/api/app/v3"), "=http"))
+        }
+        #[cfg(test)]
+        Endpoint::Local(_) => Err(io::Error::other("test server must be local")),
+    }
+}
+fn system_curl() -> io::Result<std::path::PathBuf> {
+    let mut buffer = vec![0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(io::Error::other("Windows system directory unavailable"));
+    }
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
+    if !path.is_absolute() {
+        return Err(io::Error::other("invalid system directory"));
+    }
+    Ok(path.join("curl.exe"))
+}
+fn start_on(
+    endpoint: Endpoint,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> io::Result<impl FnOnce() -> io::Result<Reply> + use<>> {
+    let body = request_body(path, token, body)?;
+    let (base, proto) = endpoint_base(&endpoint)?;
+    let exe = system_curl()?;
     let mut c = Command::new(exe);
     c.args([
         "-q",
         "--proto",
-        "=https",
+        proto,
+        "--proto-redir",
+        proto,
+        "--max-redirs",
+        "0",
+        "--tlsv1.2",
         "--connect-timeout",
         "8",
         "--max-time",
@@ -561,36 +687,52 @@ fn request(path: &str, token: &str, body: Option<Value>) -> io::Result<Reply> {
     ])
     .creation_flags(0x08000000)
     .env_remove(TOKEN_ENV)
+    .env_remove("SSLKEYLOGFILE")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
     let mut config =
-        format!("url = \"{BASE}/{path}\"\nheader = \"Authorization: Bearer {token}\"\n");
-    if let Some(b) = body {
-        let escaped = b.to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        config.push_str(&format!(
-            "header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n"
-        ));
+        format!("url = \"{base}/{path}\"\nheader = \"Authorization: Bearer {token}\"\n");
+    let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+    config.push_str(&format!(
+        "header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n"
+    ));
+    #[cfg(test)]
+    if matches!(endpoint, Endpoint::Local(_)) {
+        c.args(["--noproxy", "*"]);
     }
     let mut child = c.spawn()?;
-    child
+    let written = child
         .stdin
         .take()
-        .ok_or(io::Error::other("stdin"))?
-        .write_all(config.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("transport"));
+        .ok_or(io::Error::other("stdin"))
+        .and_then(|mut pipe| pipe.write_all(config.as_bytes()));
+    if let Err(e) = written {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let mut parts = raw.rsplitn(3, '\n');
-    let retry = parts.next().and_then(|x| x.trim().parse::<u64>().ok());
-    let code = parts
-        .next()
-        .and_then(|x| x.trim().parse().ok())
-        .ok_or(io::Error::other("status"))?;
-    let body = parts.next().unwrap_or("").to_string();
-    Ok(Reply { code, body, retry })
+    Ok(move || {
+        // curl's max-filesize is a first guard; independently bound response memory,
+        // including chunked/unknown-length bodies and the appended status trailer.
+        let mut raw = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .ok_or(io::Error::other("stdout"))
+            .and_then(|pipe| pipe.take(MAX_RESPONSE + 129).read_to_end(&mut raw));
+        if read.is_err() || raw.len() as u64 > MAX_RESPONSE + 128 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "response exceeds allowed size or transport failed",
+            ));
+        }
+        if !child.wait()?.success() {
+            return Err(io::Error::other("transport"));
+        }
+        parse_reply(&raw)
+    })
 }
 // Daily upload quotas reset at UTC midnight. Spread simultaneous retries.
 fn retry_delay(code: u16, retry: Option<u64>, attempt: u32, jitter: u8) -> u64 {
@@ -599,118 +741,236 @@ fn retry_delay(code: u16, retry: Option<u64>, attempt: u32, jitter: u8) -> u64 {
     let spread = if wait > 3600 { 120 } else { 5 };
     (5u64 << attempt.min(8)).max(wait) + u64::from(jitter % spread)
 }
-static BACKOFF: Mutex<(Option<Instant>, u32, bool)> = Mutex::new((None, 0, false));
+#[derive(Default)]
+struct Retry {
+    next: Option<Instant>,
+    attempts: u32,
+    single: bool,
+    epoch: Option<i64>,
+}
+static BACKOFF: Mutex<Retry> = Mutex::new(Retry {
+    next: None,
+    attempts: 0,
+    single: false,
+    epoch: None,
+});
 pub fn tick(shared: &Shared) {
-    if !windows::sync_enabled() {
-        if let Ok(mut a) = shared.lock() {
-            a.sync = "off";
-        }
-        return;
+    if let Ok(mut back) = BACKOFF.try_lock() {
+        tick_launch(shared, &mut back, windows::sync_enabled, start_request);
     }
-    let Ok(mut back) = BACKOFF.lock() else { return };
-    if back.0.is_some_and(|next| Instant::now() < next) {
-        return;
-    }
+}
+#[cfg(test)]
+fn tick_with(
+    shared: &Shared,
+    back: &mut Retry,
+    enabled: impl Fn() -> bool,
+    send: impl Fn(&str, &str, Option<Value>) -> io::Result<Reply>,
+) {
+    tick_launch_at(
+        shared,
+        back,
+        enabled,
+        |p, k, v| {
+            let r = send(p, k, v);
+            Ok(move || r)
+        },
+        ms("2026-12-31T12:00:00Z").unwrap().div_euclid(DAY_MS),
+    );
+}
+fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
+    shared: &Shared,
+    back: &mut Retry,
+    enabled: impl Fn() -> bool,
+    launch: impl Fn(&str, &str, Option<Value>) -> io::Result<T>,
+) {
+    tick_launch_at(
+        shared,
+        back,
+        enabled,
+        launch,
+        Utc::now().timestamp_millis().div_euclid(DAY_MS),
+    )
+}
+fn tick_launch_at<T: FnOnce() -> io::Result<Reply>>(
+    shared: &Shared,
+    back: &mut Retry,
+    enabled: impl Fn() -> bool,
+    launch: impl Fn(&str, &str, Option<Value>) -> io::Result<T>,
+    today: i64,
+) {
     let Ok(mut a) = shared.lock() else { return };
     if a.demo {
+        return;
+    }
+    let choice = match state(&a.db) {
+        Ok(n) => n,
+        Err(_) => {
+            a.sync = "error";
+            return;
+        }
+    };
+    if choice != 1 || !enabled() {
+        a.sync = "off";
+        return;
+    }
+    let Ok((cutoff, reg)) = a.db.query_row(
+        "SELECT cutoff,registered FROM share_v3 WHERE singleton=1",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+    ) else {
+        a.sync = "auth";
+        return;
+    };
+    if back.epoch != Some(cutoff) {
+        *back = Retry {
+            epoch: Some(cutoff),
+            ..Default::default()
+        };
+    }
+    if back.next.is_some_and(|next| Instant::now() < next) {
         return;
     }
     let Some(key) = credential(&a.db) else {
         a.sync = "auth";
         return;
     };
-    let Ok((cutoff, reg)) = a.db.query_row(
-        "SELECT cutoff,registered FROM share_v2 WHERE singleton=1",
-        [],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
-    ) else {
-        return;
-    };
     if snapshot(&mut a.db, &key, cutoff).is_err() {
         a.sync = "error";
         return;
     }
-    let Ok(batch) = pending(&a.db, if back.2 { 1 } else { 25 }) else {
+    if expire_local(&a.db, today).is_err() {
+        a.sync = "error";
+        return;
+    }
+    let Ok(batch) = pending(&a.db, if back.single { 1 } else { 25 }) else {
         a.sync = "error";
         return;
     };
-    drop(a);
-    let bearer = token(&key);
-    let response = if !reg {
-        request("register", &bearer, Some(json!({"version":VERSION})))
+    let active_today =
+        a.db.query_row(
+            "SELECT day=? FROM share_activity WHERE singleton=1",
+            [today],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(false);
+    let (path, body) = if !reg {
+        ("register", json!({"version":VERSION}))
     } else if batch.is_empty() {
-        if let Ok(mut a) = shared.lock() {
-            let poisoned=a.db.query_row("SELECT EXISTS(SELECT 1 FROM share_outbox WHERE poison=revision AND revision>acked)",[],|r|r.get::<_,bool>(0)).unwrap_or(true);
-            a.sync = if poisoned { "error" } else { "ok" };
+        // Registration and accepted raid uploads count active installs too.
+        // On days without them, send only one small activity message.
+        if active_today {
+            a.sync = queue_status(&a.db);
+            return;
         }
-        return;
+        ("activity", json!({"version":VERSION}))
     } else {
-        request(
+        (
             "raids",
-            &bearer,
-            Some(
-                json!({"version":VERSION,"raids":batch.iter().map(|(_,_,v)|v).collect::<Vec<_>>()}),
-            ),
+            json!({"version":VERSION,"raids":batch.iter().map(|(_,_,v)|v).collect::<Vec<_>>()}),
         )
     };
+    // Acquire the decision and snapshot under the same application mutex. A request
+    // already started can finish after pause; no subsequent upload may start.
+    if !enabled() {
+        a.sync = "off";
+        return;
+    }
+    let started = launch(path, &token(&key), Some(body)); // Serialize request start with pause.
+    drop(a); // Slow network waits never hold the application/UI mutex.
+    let response = started.and_then(|complete| complete());
     let Ok(mut a) = shared.lock() else { return };
-    // A reply from an old installation must never acknowledge a new one
-    // created after a reset.
-    if !credential(&a.db).is_some_and(|current| current[..48] == key[..48]) {
+    if state(&a.db).ok() != Some(choice)
+        || !enabled()
+        || !a
+            .db
+            .query_row(
+                "SELECT cutoff=? FROM share_v3 WHERE singleton=1",
+                [cutoff],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        || !credential(&a.db).is_some_and(|current| current[..48] == key[..48])
+    {
         return;
     }
     match response {
-        Ok(Reply {
-            code: 200 | 204, ..
-        }) => {
-            let ack = if !reg {
-                a.db.execute("UPDATE share_v2 SET registered=1", [])
-                    .map(|_| ())
-            } else {
-                (|| -> rusqlite::Result<()> {
-                    let tx = a.db.transaction()?;
+        Ok(Reply { code: 204, .. }) => {
+            let ack = (|| -> rusqlite::Result<()> {
+                let tx = a.db.transaction()?;
+                if !reg {
+                    tx.execute("UPDATE share_v3 SET registered=1", [])?;
+                } else if path == "raids" {
                     for (id, rev, _) in &batch {
-                        tx.execute(
-                            "UPDATE share_outbox SET acked=max(acked,?), payload=CASE WHEN revision=? THEN '' ELSE payload END WHERE id=?",
-                            params![rev,rev,id],
-                        )?;
+                        tx.execute("UPDATE share_outbox SET acked=max(acked,?),payload=CASE WHEN revision=? THEN '' ELSE payload END WHERE id=?",
+                            params![rev,rev,id])?;
                     }
-                    tx.commit()
-                })()
+                }
+                // Compare client-side request-start day; if midnight passed in flight,
+                // the next day's harmless idempotent activity can still be counted.
+                tx.execute("INSERT INTO share_activity VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET day=excluded.day",[today])?;
+                tx.commit()
+            })();
+            back.next = None;
+            back.attempts = 0;
+            back.single = false;
+            a.sync = if ack.is_err() {
+                "error"
+            } else {
+                queue_status(&a.db)
             };
-            if ack.is_err() {
-                a.sync = "error";
-                return;
-            }
-            back.0 = None;
-            back.1 = 0;
-            back.2 = false;
-            a.sync = "ok";
         }
         Ok(Reply {
-            code: 400 | 409 | 413 | 422,
+            code: code @ (400 | 409 | 410 | 413 | 422),
             ..
-        }) if reg && !batch.is_empty() => {
+        }) if path == "raids" && !batch.is_empty() => {
             if batch.len() == 1 {
                 let (id, rev, _) = &batch[0];
-                let _ = a.db.execute(
-                    "UPDATE share_outbox SET poison=? WHERE id=? AND revision=?",
-                    params![rev, id, rev],
-                );
-                back.2 = false;
+                if matches!(code, 409 | 410) {
+                    // The entire rejected batch was rolled back. Only an individually
+                    // rejected event becomes local-only; other records can still upload.
+                    if a.db
+                        .execute(
+                            "INSERT OR IGNORE INTO share_blocked(id,reason) VALUES(?,?)",
+                            params![id, code],
+                        )
+                        .is_err()
+                    {
+                        a.sync = "error";
+                        return;
+                    }
+                } else {
+                    let _ = a.db.execute(
+                        "UPDATE share_outbox SET poison=? WHERE id=? AND revision=?",
+                        params![rev, id, rev],
+                    );
+                }
+                back.single = false;
             } else {
-                back.2 = true;
+                back.single = true;
             }
-            back.0 = Some(Instant::now() + Duration::from_secs(5));
-            a.sync = "error";
+            back.next = Some(Instant::now() + Duration::from_secs(5));
+            a.sync = if code == 410 && batch.len() == 1 {
+                queue_status(&a.db)
+            } else {
+                "error"
+            };
         }
         response => {
             let (code, retry) = response.map(|r| (r.code, r.retry)).unwrap_or((0, None));
-            back.1 = (back.1 + 1).min(8);
+            if code == 401 && reg {
+                // A restored server may no longer know this installation. Only
+                // retry the SAME key; a revoked installation stays revoked.
+                let _ = a.db.execute("UPDATE share_v3 SET registered=0", []);
+            }
+            back.attempts = (back.attempts + 1).min(8);
             let mut jitter = [0u8; 1];
             let _ = random(&mut jitter);
-            let delay = retry_delay(code, retry, back.1, jitter[0]);
-            back.0 = Some(Instant::now() + Duration::from_secs(delay));
+            back.next = Some(
+                Instant::now()
+                    + Duration::from_secs(retry_delay(code, retry, back.attempts, jitter[0])),
+            );
             a.sync = match code {
                 401 | 403 => "auth",
                 404 | 405 => "unavailable",
@@ -719,176 +979,947 @@ pub fn tick(shared: &Shared) {
         }
     }
 }
-pub fn stats(shared: &Shared, mode: &str, map: Option<&str>) -> Option<Value> {
-    if !windows::sync_enabled() {
-        return None;
-    }
-    let a = shared.lock().ok()?;
-    if a.demo
-        || !a
-            .db
-            .query_row(
-                "SELECT registered FROM share_v2 WHERE singleton=1",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .ok()?
-    {
-        return None;
-    }
-    let key = credential(&a.db)?;
-    drop(a);
-    let map = one(
-        map,
-        &[
-            "streets",
-            "customs",
-            "woods",
-            "factory",
-            "interchange",
-            "shoreline",
-            "reserve",
-            "lighthouse",
-            "ground-zero",
-            "labs",
-            "labyrinth",
-            "terminal",
-            "icebreaker",
-            "end-of-the-line",
-        ],
-    );
-    let path = match map {
-        Some(m) => format!("stats?mode={mode}&map={m}"),
-        None => format!("stats?mode={mode}"),
+fn queue_status(db: &Connection) -> &'static str {
+    let exists = |sql| {
+        db.query_row(sql, [], |r| r.get::<_, bool>(0))
+            .unwrap_or(true)
     };
-    let r = request(&path, &token(&key), None).ok()?;
-    (r.code == 200)
-        .then(|| serde_json::from_str(&r.body).ok())
-        .flatten()
+    if exists(
+        "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE reason=409 AND id NOT IN (SELECT id FROM excluded_raids))",
+    ) {
+        "error"
+    } else if exists(
+        "SELECT EXISTS(SELECT 1 FROM share_outbox WHERE revision>acked AND poison=revision AND id NOT IN(SELECT id FROM excluded_raids))",
+    ) {
+        "error"
+    } else if exists(
+        "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE reason=410 AND id NOT IN (SELECT id FROM excluded_raids) UNION ALL SELECT 1 FROM share_local_window WHERE reason=410 AND id NOT IN (SELECT id FROM excluded_raids))",
+    ) {
+        "expired"
+    } else if exists(
+        "SELECT EXISTS(SELECT 1 FROM share_skipped WHERE id NOT IN (SELECT id FROM excluded_raids))",
+    ) {
+        "partial"
+    } else if exists(
+        "SELECT EXISTS(SELECT 1 FROM share_changed UNION ALL SELECT 1 FROM share_outbox WHERE revision>acked AND id NOT IN (SELECT id FROM excluded_raids))",
+    ) {
+        "waiting"
+    } else {
+        "ok"
+    }
+}
+// Community comparisons are not exposed by the upload-only v3 candidate.
+pub fn stats(_shared: &Shared, _mode: &str, _map: Option<&str>) -> Option<Value> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn paused_services_keep_local_queue_and_credentials_unchanged() {
-        assert!(!windows::APP_SERVICES_ENABLED);
-        let fresh = Connection::open_in_memory().unwrap();
-        initialize(&fresh).unwrap();
-        assert_eq!(
-            fresh
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name LIKE 'share_%'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-            0
-        );
+    fn test_app() -> Shared {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(crate::SCHEMA).unwrap();
-        schema(&db).unwrap();
-        // An older payload would be reduced by the enabled startup migration.
-        // Paused startup must not touch it or the installation credential.
-        let raw = r#"{"started_at":123456789,"ended_at":123466789,"stats":{"kills":1}}"#;
-        db.execute("INSERT INTO share_outbox(id,revision,payload,digest,acked,poison) VALUES ('old',7,?1,'digest',3,2)", [raw]).unwrap();
-        db.execute("INSERT INTO share_v2(singleton,cutoff,credential,registered) VALUES(1,123,x'010203',1)", []).unwrap();
-        db.execute("INSERT INTO share_changed(id) VALUES('pending')", [])
-            .unwrap();
-        let trigger_count = |db: &Connection| {
-            db.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'share_%'",
-                [],
-                |row| row.get::<_, u32>(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(
-            trigger_count(&db),
-            (SHARE_TABLES.len() * SHARE_EVENTS.len()) as u32
-        );
-        // Existing journal data and an unrelated trigger must also survive.
-        db.execute_batch("CREATE TABLE unrelated(n INTEGER); CREATE TRIGGER unrelated_insert AFTER INSERT ON raids BEGIN INSERT INTO unrelated VALUES(1); END;").unwrap();
         initialize(&db).unwrap();
-        initialize(&db).unwrap();
-        assert_eq!(trigger_count(&db), 0);
-        // All three events used to enqueue an id. Exercise new local writes,
-        // corrections and deletions as an upgraded journal continues recording.
-        db.execute("INSERT INTO raids VALUES ('paused-raid','woods','2026-12-29T05:10:00+00:00',NULL,0,0,1)", []).unwrap();
-        db.execute("UPDATE raids SET reconnects=1 WHERE id='paused-raid'", [])
-            .unwrap();
-        db.execute("INSERT INTO raid_combat VALUES ('paused-raid','{}')", [])
-            .unwrap();
-        db.execute(
-            "UPDATE raid_combat SET data='{\"kills\":0}' WHERE id='paused-raid'",
-            [],
-        )
-        .unwrap();
-        db.execute("DELETE FROM raid_combat WHERE id='paused-raid'", [])
-            .unwrap();
-        assert_eq!(
-            db.query_row(
-                "SELECT reconnects FROM raids WHERE id='paused-raid'",
-                [],
-                |r| r.get::<_, u32>(0)
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM unrelated", [], |r| r.get::<_, u32>(0))
-                .unwrap(),
-            1
-        );
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(crate::App {
+        std::sync::Arc::new(std::sync::Mutex::new(crate::App {
             arena: Vec::new(),
             db,
             demo: false,
             state: "ready",
             sync: "off",
-        }));
-        assert!(!enable(&shared));
-        assert!(!disable(&shared));
-        tick(&shared);
-        assert!(stats(&shared, "regular", None).is_none());
-        assert!(request("register", "not-a-real-credential", None).is_err());
-        let a = shared.lock().unwrap();
-        let existing: (i64, String, String, i64, i64) =
-            a.db.query_row(
-                "SELECT revision,payload,digest,acked,poison FROM share_outbox WHERE id='old'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        }))
+    }
+    fn add(db: &Connection, id: &str, map: &str, start: &str) {
+        db.execute(
+            "INSERT INTO raids VALUES(?,?,?,NULL,0,0,1)",
+            params![id, map, start],
+        )
+        .unwrap();
+    }
+    fn reply(code: u16) -> io::Result<Reply> {
+        Ok(Reply { code, retry: None })
+    }
+    #[test]
+    fn preselection_and_legacy_queues_are_not_authority() {
+        let app = test_app();
+        let mut b = Retry::default();
+        let blob = crypt(&[31; 80], true).unwrap();
+        {
+            let a = app.lock().unwrap();
+            a.db.execute(
+                "INSERT INTO share_v3(singleton,cutoff,credential,registered) VALUES(1,1,?,1)",
+                [&blob],
             )
             .unwrap();
-        assert_eq!(existing, (7, raw.into(), "digest".into(), 3, 2));
-        let identity: (i64, Vec<u8>, i64) =
-            a.db.query_row(
-                "SELECT cutoff,credential,registered FROM share_v2 WHERE singleton=1",
+            a.db.execute(
+                "INSERT INTO share_outbox VALUES('queued',4,'{}','digest',2,0)",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(identity, (123, vec![1, 2, 3], 1));
+            add(&a.db, "pre-existing", "woods", "2026-12-30T06:00:00Z");
+        }
+        for flag in [true, false] {
+            tick_with(
+                &app,
+                &mut b,
+                || flag,
+                |_, _, _| panic!("traffic before consent"),
+            );
+        }
+        let cut = ms("2026-12-30T05:10:23.456Z").unwrap();
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, cut, None).unwrap();
+            a.db.execute("UPDATE raids SET reconnects=2", []).unwrap();
+            add(&a.db, "old-backfilled", "woods", "2026-12-30T05:10:23.455Z");
+            add(&a.db, "new", "woods", "2026-12-30T05:10:23.457Z");
+        }
+        tick_with(&app, &mut b, || false, |_, _, _| panic!("declined upload"));
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |path, k, _| {
+                assert_eq!(path, "register");
+                assert_eq!(k, token(&[31; 80]));
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "raids");
+                let p = body.unwrap();
+                assert_eq!(p["raids"].as_array().unwrap().len(), 1);
+                assert!(p["raids"][0]["stats"].is_null());
+                reply(204)
+            },
+        );
+        {
+            let a = app.lock().unwrap();
+            a.db.execute("INSERT INTO raid_combat VALUES('new','{\"victims\":[],\"kills\":0}'),('old-backfilled','{\"victims\":[],\"kills\":5}')",[]).unwrap();
+        }
+        let sent_zero = std::cell::Cell::new(false);
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |p, _, body| {
+                sent_zero.set(true);
+                assert_eq!(p, "raids");
+                let v = body.unwrap();
+                let rows = v["raids"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["revision"], 2);
+                assert_eq!(rows[0]["stats"]["kills"], 0);
+                reply(204)
+            },
+        );
+        assert!(
+            sent_zero.get(),
+            "known OCR zero must actually reach the transport"
+        );
+        tick_with(&app, &mut b, || true, |_, _, _| panic!("duplicate"));
+    }
+    #[test]
+    fn retries_and_pause_survive_a_new_monitor_session() {
+        let app = test_app();
+        let mut b = Retry::default();
+        let blob = crypt(&[21; 80], true).unwrap();
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "new", "woods", "2026-12-30T06:00:00Z");
+        }
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |p, _, body| {
+                assert_eq!(p, "register");
+                assert_eq!(body.unwrap(), json!({"version":3}));
+                reply(204)
+            },
+        );
+        assert!(
+            app.lock()
+                .unwrap()
+                .db
+                .query_row("SELECT registered FROM share_v3", [], |r| r
+                    .get::<_, bool>(0))
+                .unwrap()
+        );
+        let sent = std::cell::RefCell::new(None);
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |p, _, body| {
+                assert_eq!(p, "raids");
+                *sent.borrow_mut() = body;
+                reply(503)
+            },
+        );
+        assert!(
+            sent.borrow().is_some(),
+            "retry fixture must have attempted upload"
+        );
+        tick_with(&app, &mut b, || true, |_, _, _| panic!("backoff ignored"));
+        b.next = None;
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |_, _, body| {
+                assert_eq!(sent.borrow().as_ref(), body.as_ref());
+                reply(204)
+            },
+        );
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(
+                a.db.query_row("SELECT acked FROM share_outbox WHERE id='new'", [], |r| r
+                    .get::<_, u32>(
+                    0
+                ))
+                .unwrap(),
+                1
+            );
+            a.db.execute("UPDATE share_choice SET state=0", []).unwrap();
+        }
+        tick_with(&app, &mut b, || false, |_, _, _| panic!("upload on pause"));
+        schema(&app.lock().unwrap().db).unwrap();
+        tick_with(
+            &app,
+            &mut Retry::default(),
+            || true,
+            |_, _, _| panic!("paused state lost after restart"),
+        );
         assert_eq!(
-            a.db.query_row("SELECT count(*) FROM share_changed", [], |r| r
-                .get::<_, u32>(0))
+            app.lock()
+                .unwrap()
+                .db
+                .query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
             1
         );
+    }
+    #[test]
+    fn loopback_http_real_curl_register_retry_then_pause() {
+        use std::{
+            io::{BufRead, BufReader, Read},
+            net::{SocketAddr, TcpListener},
+            thread,
+        };
+        let app = test_app();
+        let mut back = Retry::default();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = server.local_addr().unwrap() else {
+            panic!()
+        };
+        let launch = |p: &str, k: &str, v: Option<Value>| start_on(Endpoint::Local(addr), p, k, v);
+        // Testing starts before any consent: a nonblocking accept sees no traffic.
+        tick_launch(&app, &mut back, || true, launch);
+        server.set_nonblocking(true).unwrap();
         assert_eq!(
-            a.db.query_row("SELECT id FROM share_changed", [], |r| r
-                .get::<_, String>(0))
-                .unwrap(),
-            "pending"
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
+        server.set_nonblocking(false).unwrap();
+        let recording = thread::spawn(move || {
+            let mut messages = vec![];
+            for code in [204, 503, 200, 204] {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = None;
+                let mut authorization = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':') {
+                        if n.eq_ignore_ascii_case("content-length") {
+                            length = Some(v.trim().parse::<usize>().unwrap());
+                        }
+                        if n.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                let n = length.unwrap();
+                assert!(n < 510_000);
+                let mut data = vec![0; n];
+                reader.read_exact(&mut data).unwrap();
+                messages.push((
+                    first
+                        .split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    authorization.unwrap(),
+                    serde_json::from_slice::<Value>(&data).unwrap(),
+                ));
+                let body = if code == 200 {
+                    "<html>not an acknowledgement</html>"
+                } else {
+                    ""
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            messages
+        });
+        {
+            let mut a = app.lock().unwrap();
+            add(&a.db, "old", "woods", "2025-01-01T00:00:00Z");
+            let blob = crypt(&[23; 80], true).unwrap();
+            begin_epoch(
+                &mut a.db,
+                Utc::now().timestamp_millis() - DAY_MS,
+                Some(&blob),
+            )
+            .unwrap();
+            add(&a.db, "new", "woods", &Utc::now().to_rfc3339());
+        }
+        for _ in 0..4 {
+            back.next = None;
+            tick_launch(&app, &mut back, || true, launch);
+        }
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, "ok");
+            a.db.execute("UPDATE share_choice SET state=0", []).unwrap();
+        }
+        tick_launch(&app, &mut back, || false, launch);
+        let rec = recording.join().unwrap();
         assert_eq!(
-            a.db.query_row("SELECT count(*) FROM share_outbox", [], |r| r
+            rec.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+            [
+                "POST /api/app/v3/register",
+                "POST /api/app/v3/raids",
+                "POST /api/app/v3/raids",
+                "POST /api/app/v3/raids"
+            ]
+        );
+        assert!(
+            rec.iter()
+                .all(|m| m.1 == format!("Bearer {}", token(&[23; 80])))
+        );
+        assert_eq!(rec[0].2, json!({"version":3}));
+        assert_eq!(rec[1].2, rec[2].2);
+        assert_eq!(rec[1].2, rec[3].2);
+        assert_eq!(rec[1].2["raids"].as_array().unwrap().len(), 1);
+        assert_eq!(app.lock().unwrap().sync, "off");
+    }
+    #[test]
+    fn only_204_acknowledges_committed_operations() {
+        let app = test_app();
+        let mut b = Retry::default();
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&[29; 80], true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "new", "woods", "2026-12-30T06:00:00Z");
+        }
+        for path in ["register", "raids"] {
+            for code in [200, 301, 302, 307, 308, 204] {
+                b.next = None;
+                let called = std::cell::Cell::new(false);
+                tick_with(
+                    &app,
+                    &mut b,
+                    || true,
+                    |actual, _, _| {
+                        called.set(true);
+                        assert_eq!(actual, path);
+                        Ok(Reply { code, retry: None })
+                    },
+                );
+                assert!(called.get(), "expected HTTP attempt {path} {code}");
+                let a = app.lock().unwrap();
+                let reg: bool =
+                    a.db.query_row("SELECT registered FROM share_v3", [], |r| r.get(0))
+                        .unwrap();
+                assert_eq!(reg, path == "raids" || code == 204);
+                let acked: u32 =
+                    a.db.query_row("SELECT acked FROM share_outbox WHERE id='new'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(acked, u32::from(path == "raids" && code == 204));
+            }
+        }
+        assert_eq!(app.lock().unwrap().sync, "ok");
+    }
+    #[test]
+    fn restored_server_reregisters_same_key_and_never_bypasses_revocation() {
+        let app = test_app();
+        let mut b = Retry::default();
+        let blob = crypt(&[17; 80], true).unwrap();
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "new", "woods", "2026-12-30T02:05:00Z");
+        }
+        for (path, code) in [
+            ("register", 204),
+            ("raids", 401),
+            ("register", 401),
+            ("register", 204),
+            ("raids", 204),
+        ] {
+            b.next = None;
+            let called = std::cell::Cell::new(false);
+            tick_with(
+                &app,
+                &mut b,
+                || true,
+                |p, k, _| {
+                    called.set(true);
+                    assert_eq!(p, path);
+                    assert_eq!(k, token(&[17; 80]));
+                    reply(code)
+                },
+            );
+            assert!(called.get(), "expected same-key re-registration step");
+        }
+        assert_eq!(app.lock().unwrap().sync, "ok");
+    }
+    #[test]
+    fn unknown_map_and_late_correction() {
+        let app = test_app();
+        let mut b = Retry::default();
+        let blob = crypt(&[15; 80], true).unwrap();
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "x", "NOT_TO_LEAVE_PC", "2026-12-30T06:00:00Z");
+        }
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |p, _, v| {
+                assert_eq!(p, "register");
+                assert!(!v.unwrap().to_string().contains("NOT_TO_LEAVE_PC"));
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "raids");
+                let p = body.unwrap();
+                assert_eq!(p["raids"][0]["map"], "unknown");
+                assert!(!p.to_string().contains("NOT_TO_LEAVE_PC"));
+                reply(204)
+            },
+        );
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, "ok");
+            a.db.execute("UPDATE raids SET map='woods' WHERE id='x'", [])
+                .unwrap();
+        }
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |_, _, v| {
+                assert_eq!(v.unwrap()["raids"][0]["map"], "woods");
+                reply(204)
+            },
+        );
+        let a = app.lock().unwrap();
+        assert_eq!(a.sync, "ok");
+        assert_eq!(
+            a.db.query_row("SELECT acked FROM share_outbox WHERE id='x'", [], |r| r
                 .get::<_, u32>(0))
                 .unwrap(),
-            1
+            2
         );
-        assert_eq!(a.sync, "off");
+    }
+
+    #[test]
+    fn old_draft_is_reset_once_without_touching_journal_or_allowing_network() {
+        let app = test_app();
+        {
+            let a = app.lock().unwrap();
+            let b = crypt(&[61; 80], true).unwrap();
+            a.db.execute_batch("DELETE FROM share_policy; UPDATE share_choice SET state=2;
+                CREATE TABLE share_v2(singleton INTEGER PRIMARY KEY,cutoff INTEGER,credential BLOB,registered INTEGER);
+                CREATE TABLE share_contact(singleton INTEGER PRIMARY KEY,phase INTEGER);
+                INSERT INTO share_contact VALUES(1,2);
+                INSERT INTO share_outbox VALUES('queued',4,'{}','digest',2,0);
+                INSERT INTO share_days VALUES('queued',10);
+                INSERT INTO share_activity VALUES(1,100);").unwrap();
+            a.db.execute("INSERT INTO share_v2 VALUES(1,1,?,1)", [&b])
+                .unwrap();
+            add(&a.db, "private-local", "woods", "2026-12-30T06:00:00Z");
+            initialize(&a.db).unwrap();
+            assert_eq!(state(&a.db).unwrap(), 0);
+            assert!(credential(&a.db).is_none());
+            assert!(pending(&a.db, 25).unwrap().is_empty());
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+            assert!(!a.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='share_v2' OR name='share_contact')",[],|r|r.get::<_,bool>(0)).unwrap());
+        }
+        tick_with(
+            &app,
+            &mut Retry::default(),
+            || true,
+            |_, _, _| panic!("legacy consent or pending deletion authorized transmission"),
+        );
+        let mut a = app.lock().unwrap();
+        let blob = crypt(&[62; 80], true).unwrap();
+        begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+        initialize(&a.db).unwrap();
+        assert_eq!(state(&a.db).unwrap(), 1);
+        assert_eq!(credential(&a.db).unwrap(), vec![62; 80]);
+    }
+
+    #[test]
+    fn activity_only_after_consent_and_ack_once_per_day() {
+        let app = test_app();
+        let mut back = Retry::default();
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("activity before consent"),
+        );
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&[63; 80], true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+        }
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "register");
+                assert_eq!(body.unwrap(), json!({"version":3}));
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("redundant heartbeat after successful registration"),
+        );
+        app.lock()
+            .unwrap()
+            .db
+            .execute("UPDATE share_activity SET day=day-1", [])
+            .unwrap();
+        for code in [200, 503, 204] {
+            back.next = None;
+            let called = std::cell::Cell::new(false);
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    called.set(true);
+                    assert_eq!(path, "activity");
+                    assert_eq!(body.unwrap(), json!({"version":3}));
+                    reply(code)
+                },
+            );
+            assert!(called.get(), "daily activity attempt expected");
+            let day: i64 = app
+                .lock()
+                .unwrap()
+                .db
+                .query_row("SELECT day FROM share_activity", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                day,
+                ms("2026-12-31T12:00:00Z").unwrap().div_euclid(DAY_MS) - i64::from(code != 204)
+            );
+        }
+        schema(&app.lock().unwrap().db).unwrap();
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("redundant activity on restart"),
+        );
+        app.lock()
+            .unwrap()
+            .db
+            .execute("UPDATE share_activity SET day=day-1", [])
+            .unwrap();
+        tick_with(
+            &app,
+            &mut back,
+            || false,
+            |_, _, _| panic!("activity after pause"),
+        );
+    }
+
+    #[test]
+    fn rejected_batch_marks_only_single_expired_or_conflicting_event_and_never_acks_it() {
+        for status in [409, 410] {
+            let app = test_app();
+            let mut back = Retry::default();
+            {
+                let mut a = app.lock().unwrap();
+                let blob = crypt(&[64; 80], true).unwrap();
+                begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+                add(&a.db, "a-expired", "woods", "2026-12-30T23:59:58Z");
+                add(&a.db, "b-fresh", "customs", "2026-12-31T00:01:00Z");
+            }
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, _| {
+                    assert_eq!(path, "register");
+                    reply(204)
+                },
+            );
+            let old_day = ms("2026-12-30T00:00:00Z").unwrap().div_euclid(86_400_000);
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    assert_eq!(path, "raids");
+                    let p = body.unwrap();
+                    assert_eq!(p["raids"].as_array().unwrap().len(), 2);
+                    assert_eq!(p["raids"][0]["day"], old_day);
+                    reply(status)
+                },
+            );
+            {
+                let a = app.lock().unwrap();
+                assert_eq!(
+                    a.db.query_row("SELECT sum(acked) FROM share_outbox", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+                a.db.execute(
+                    "UPDATE raids SET started_at='2026-12-31T00:00:01Z' WHERE id='a-expired'",
+                    [],
+                )
+                .unwrap();
+            }
+            back.next = None;
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    assert_eq!(path, "raids");
+                    let p = body.unwrap();
+                    assert_eq!(p["raids"].as_array().unwrap().len(), 1);
+                    assert_eq!(p["raids"][0]["day"], old_day);
+                    reply(status)
+                },
+            );
+            back.next = None;
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, _, body| {
+                    assert_eq!(path, "raids");
+                    let p = body.unwrap();
+                    assert_eq!(p["raids"].as_array().unwrap().len(), 1);
+                    assert_eq!(p["raids"][0]["map"], "customs");
+                    reply(204)
+                },
+            );
+            {
+                let a = app.lock().unwrap();
+                assert_eq!(
+                    a.db.query_row(
+                        "SELECT acked FROM share_outbox WHERE id='a-expired'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    a.db.query_row(
+                        "SELECT acked FROM share_outbox WHERE id='b-fresh'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    a.db.query_row(
+                        "SELECT reason FROM share_blocked WHERE id='a-expired'",
+                        [],
+                        |r| r.get::<_, u16>(0)
+                    )
+                    .unwrap(),
+                    status
+                );
+                a.db.execute(
+                    "INSERT INTO raid_combat VALUES('a-expired','{\"victims\":[],\"kills\":3}')",
+                    [],
+                )
+                .unwrap();
+                initialize(&a.db).unwrap();
+            }
+            tick_with(
+                &app,
+                &mut Retry::default(),
+                || true,
+                |_, _, _| panic!("terminal contribution replayed"),
+            );
+            assert_eq!(
+                app.lock().unwrap().sync,
+                if status == 409 { "error" } else { "expired" }
+            );
+        }
+    }
+
+    #[test]
+    fn local_window_rejects_stale_or_future_before_wire_and_keeps_boundary() {
+        let app = test_app();
+        let mut back = Retry::default();
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&[65; 80], true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "a-stale", "woods", "2026-11-30T12:00:00Z");
+            add(&a.db, "b-boundary", "customs", "2026-12-01T12:00:00Z");
+            add(&a.db, "c-future", "labs", "2027-01-01T12:00:00Z");
+        }
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, _, _| {
+                assert_eq!(path, "register");
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, _, v| {
+                assert_eq!(path, "raids");
+                let body = v.unwrap();
+                let rows = body["raids"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["map"], "customs");
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("out-of-window raid left the PC"),
+        );
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, "expired");
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                3
+            );
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM share_local_window", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                a.db.query_row("SELECT sum(acked) FROM share_outbox", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            // Corrected local clock: old day becomes eligible again. No server rejection
+            // was claimed locally, unlike actual HTTP 410.
+            expire_local(
+                &a.db,
+                ms("2026-12-30T12:00:00Z").unwrap().div_euclid(DAY_MS),
+            )
+            .unwrap();
+            let batch = pending(&a.db, 25).unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].0, "a-stale");
+        }
+    }
+
+    #[test]
+    fn private_installation_credentials_are_protected_and_wire_paths_are_fixed() {
+        let mut a = [0u8; 80];
+        let mut b = [0u8; 80];
+        random(&mut a).unwrap();
+        random(&mut b).unwrap();
+        assert_ne!(a, b);
+        let mut encrypted = crypt(&a, true).unwrap();
+        assert_ne!(encrypted.as_slice(), &a);
+        assert_eq!(crypt(&encrypted, false).unwrap(), a);
+        let middle = encrypted.len() / 2;
+        encrypted[middle] ^= 0x80;
+        assert!(crypt(&encrypted, false).is_err());
+        let bearer = token(&a);
+        assert_eq!(bearer.len(), 97);
+        let path = system_curl().unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(path.file_name().unwrap(), "curl.exe");
+        assert_eq!(
+            endpoint_base(&Endpoint::Production).unwrap(),
+            ("https://tarkovstats.ru/api/app/v3".into(), "=https")
+        );
+        assert!(endpoint_base(&Endpoint::Local("192.0.2.1:1234".parse().unwrap())).is_err());
+        for path in [
+            "delete",
+            "stats",
+            "https://example.test",
+            "raids\nheader = injected",
+        ] {
+            assert!(request_body(path, &bearer, Some(json!({"version":3}))).is_err());
+        }
+        for key in ["bogus", "abc.def", "abc\nAuthorization: injected"] {
+            assert!(request_body("register", key, Some(json!({"version":3}))).is_err());
+        }
+        assert!(
+            request_body("raids", &bearer, Some(json!({"x":"A".repeat(MAX_REQUEST)}))).is_err()
+        );
+        assert!(request_body("register", &bearer, None).is_err());
+        assert_eq!(
+            request_body("register", &bearer, Some(json!({"version":3}))).unwrap(),
+            "{\"version\":3}"
+        );
+        for malformed in [
+            b"204\n".as_slice(),
+            b"text\n000\n",
+            b"text\nx04\n",
+            b"text\n204extra\n",
+            b"text\n601\n",
+        ] {
+            assert!(parse_reply(malformed).is_err());
+        }
+        assert_eq!(parse_reply(b"fake body\n204\n\n200\n").unwrap().code, 200);
+        assert_eq!(parse_reply(b"\n429\n120").unwrap().retry, Some(120));
+    }
+
+    #[test]
+    fn curl_does_not_follow_redirect_or_accept_oversized_response() {
+        use std::{
+            io::{BufRead, BufReader, Read},
+            net::{SocketAddr, TcpListener},
+            thread,
+        };
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = server.local_addr().unwrap() else {
+            panic!()
+        };
+        let destination = target.local_addr().unwrap();
+        let key = token(&[66; 80]);
+        let worker = thread::spawn(move || {
+            // Consume only the test request. Return a 302 to a second isolated
+            // localhost listener, then a response larger than the maximum.
+            for code in [302, 200, 201] {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':') {
+                        if n.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap()
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if code == 302 {
+                    write!(stream,"HTTP/1.1 302 Found\r\nLocation: http://{destination}/should-not-contact\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else if code == 200 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_RESPONSE + 8192
+                    )
+                    .unwrap();
+                    let _ = stream.write_all(&vec![b'X'; (MAX_RESPONSE + 8192) as usize]);
+                } else {
+                    // Unknown-length response: a bounded reader is still needed
+                    // independently of Content-Length.
+                    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                    let _ = stream.write_all(&vec![b'X'; (MAX_RESPONSE + 8192) as usize]);
+                }
+            }
+        });
+        let result = start_on(
+            Endpoint::Local(addr),
+            "register",
+            &key,
+            Some(json!({"version":3})),
+        )
+        .unwrap()()
+        .unwrap();
+        assert_eq!(result.code, 302);
+        target.set_nonblocking(true).unwrap();
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(
+            start_on(
+                Endpoint::Local(addr),
+                "register",
+                &key,
+                Some(json!({"version":3}))
+            )
+            .unwrap()()
+            .is_err()
+        );
+        assert!(
+            start_on(
+                Endpoint::Local(addr),
+                "register",
+                &key,
+                Some(json!({"version":3}))
+            )
+            .unwrap()()
+            .is_err()
+        );
+        worker.join().unwrap();
     }
 
     #[test]
@@ -903,6 +1934,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(crate::SCHEMA).unwrap();
         schema(&db).unwrap();
+        db.execute("UPDATE share_choice SET state=1", []).unwrap();
         db
     }
     #[test]
@@ -1000,23 +2032,6 @@ mod tests {
         assert_eq!((legacy.xp, legacy.pmc_level), (Some(0), None));
     }
     #[test]
-    fn old_queue_is_reduced_once_without_importing_history() {
-        let d = db();
-        let data = json!({"started_at":123456789,"ended_at":123466789,"preparation":50,"stats":{"health_centi":250,"xp_parts":{"combat":30,"search":66},"details":[{"index":1,"elapsed":9}]}});
-        d.execute("INSERT INTO share_outbox(id,revision,payload,digest,poison) VALUES ('old',1,?,'old',1)",[data.to_string()]).unwrap();
-        schema(&d).unwrap();
-        schema(&d).unwrap();
-        let (_, rev, v) = pending(&d, 25).unwrap().remove(0);
-        assert_eq!(rev, 2);
-        assert_eq!(v["quality"]["duration_seconds"], 10);
-        assert_eq!(v["started_at"], 123420000);
-        assert_eq!(
-            v["stats"],
-            json!({"xp_parts":{"combat":30},"details":[{"index":1}]})
-        );
-        assert!(v.get("preparation").is_none());
-    }
-    #[test]
     fn quality_packet_is_numeric_and_minimal() {
         let mut d = db();
         d.execute(
@@ -1036,7 +2051,12 @@ mod tests {
         .unwrap();
         snapshot(&mut d, &[42; 80], 0).unwrap();
         let v = pending(&d, 25).unwrap().remove(0).2;
-        assert_eq!(v["started_at"].as_i64().unwrap() % 60000, 0);
+        assert_eq!(
+            v["day"].as_i64().unwrap(),
+            ms("2026-12-29T00:00:00Z").unwrap().div_euclid(86_400_000)
+        );
+        assert_eq!(v["duration_seconds"], 123);
+        assert!(v.get("started_at").is_none());
         assert_eq!(v["quality"]["duration_source"], 1);
         assert_eq!(v["quality"]["capture"]["rows"], 1);
         assert_eq!(v["quality"]["capture"]["expected"], 3);
@@ -1053,7 +2073,6 @@ mod tests {
         ] {
             assert!(!v.to_string().contains(key));
         }
-        println!("synthetic-packet={v}");
     }
     #[test]
     fn historical_and_excluded_not_sent() {

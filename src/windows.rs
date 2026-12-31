@@ -155,9 +155,7 @@ pub fn watch_preference() -> Option<bool> {
     setting_flag(w!("WatchGame"))
 }
 
-// The production APP endpoints are not enabled for this release. Keep the
-// implementation and existing queue/credentials, but require a new explicit
-// consent version before any future reactivation.
+// Account login and online comparisons are not part of this upload-only candidate.
 pub(crate) const APP_SERVICES_ENABLED: bool = false;
 
 // Independent from sharing consent. Missing preference means check at startup.
@@ -173,28 +171,85 @@ pub fn save_automatic_updates(enabled: bool) -> bool {
     write_flag(w!("AutoUpdateChecks"), enabled)
 }
 
-pub fn sync_enabled() -> bool {
-    APP_SERVICES_ENABLED && setting_flag(w!("SyncConsentV4")).unwrap_or(false)
+// A single record prevents a stale grant from being paired with a newer cutoff
+// (or a refused Setup choice) if installation is interrupted between writes.
+const SHARE_DECISION: *const u16 = w!("AggregateExchangeV6");
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShareDecision {
+    Local,
+    Active,
+    SetupLocal,
+    SetupNew(String),
 }
-
-pub fn sharing_prompt_pending() -> bool {
-    APP_SERVICES_ENABLED
-        && (setting_flag(w!("SyncEnabled")).unwrap_or(false)
-            || setting_flag(w!("SyncConsentV3")).unwrap_or(false))
-        && !setting_flag(w!("SyncPromptedV4")).unwrap_or(false)
-        && !sync_enabled()
-}
-
-pub fn sharing_prompt_done() {
-    if APP_SERVICES_ENABLED {
-        write_flag(w!("SyncPromptedV4"), true);
+fn parse_share_decision(raw: Option<&str>) -> ShareDecision {
+    match raw {
+        Some("on") => ShareDecision::Active,
+        Some("decline") => ShareDecision::SetupLocal,
+        Some(v) if v.starts_with("accept:") => {
+            let at = &v[7..];
+            // Accept only the exact UTC millisecond form emitted by interactive Setup.
+            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(at)
+                && t.timestamp_millis() > 0
+                && t.with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    == at
+            {
+                ShareDecision::SetupNew(at.to_string())
+            } else {
+                ShareDecision::Local
+            }
+        }
+        _ => ShareDecision::Local,
     }
 }
-
-pub fn save_sync(enabled: bool) -> bool {
-    APP_SERVICES_ENABLED && write_flag(w!("SyncConsentV4"), enabled)
+pub fn share_decision() -> ShareDecision {
+    let v = setting_string(SHARE_DECISION).and_then(|v| v.into_string().ok());
+    parse_share_decision(v.as_deref())
 }
-
+pub fn sync_enabled() -> bool {
+    share_decision() == ShareDecision::Active
+}
+pub fn save_sync(enabled: bool) -> bool {
+    let (ptr, bytes) = if enabled {
+        (w!("on"), 6)
+    } else {
+        (w!("off"), 8)
+    };
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS,
+            SHARE_DECISION,
+            REG_SZ,
+            ptr.cast(),
+            bytes,
+        ) == 0
+    }
+}
+#[cfg(test)]
+#[test]
+fn setup_decision_is_atomic_and_legacy_preferences_do_not_authorize() {
+    for v in [
+        None,
+        Some("1"),
+        Some("true"),
+        Some(""),
+        Some("accept:"),
+        Some("accept:invalid"),
+        Some("accept:2026-99-42T10:00:00.000Z"),
+        Some("off"),
+    ] {
+        assert_eq!(parse_share_decision(v), ShareDecision::Local);
+    }
+    assert_eq!(
+        parse_share_decision(Some("decline")),
+        ShareDecision::SetupLocal
+    );
+    assert_eq!(
+        parse_share_decision(Some("accept:2026-01-03T02:05:00.001Z")),
+        ShareDecision::SetupNew("2026-01-03T02:05:00.001Z".into())
+    );
+}
 pub fn save_language(english: bool) -> bool {
     let lang = if english { w!("en") } else { w!("ru") };
     unsafe {
