@@ -3,6 +3,8 @@ name = "tarkov-stats-app"
 version = "0.6.0"
 edition = "2024"
 publish = false
+# Project-authored code only; third-party materials have their own terms.
+license = "MIT"
 
 [dependencies]
 chrono = { version = "0.4.45", features = ["serde"] }
