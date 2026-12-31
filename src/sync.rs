@@ -653,7 +653,7 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
     tx.commit()
 }
 fn expire_local(db: &Connection, today: i64) -> rusqlite::Result<()> {
-    // Match the server's UTC epoch-day contract: exactly today−30 is accepted.
+    // Match the server's UTC epoch-day contract: exactly today−14 is accepted.
     // Avoid transmitting out-of-window reports. Keep a separate local-clock
     // decision from a final server rejection: a corrected clock can make it eligible.
     let tx = db.unchecked_transaction()?;
