@@ -32,3 +32,13 @@ respective owners; Tarkov Stats is an independent community project.
 
 The MIT license is not an assertion that the complete distribution is
 licensed wholly under MIT.
+
+## Notices in the Windows installation
+
+The installation directory includes the project MIT license (`LICENSE`), this
+notice, `Map-Thumbnails-License.md`, the crate inventory with upstream texts
+(`licenses/Rust-Crates.txt`), and the build toolchain's Rust standard-library
+notices (`licenses/COPYRIGHT-library.html`). The inventory also lists build
+tools for completeness. The bundled SQLite engine is
+[public domain](https://sqlite.org/copyright.html). The installer is built
+with [Inno Setup](https://jrsoftware.org/isinfo.php).

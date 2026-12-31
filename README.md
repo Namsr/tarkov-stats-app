@@ -102,8 +102,10 @@ API v2: `POST /api/app/v2/register` регистрирует случайную 
 
 Понадобятся Rust, системный компилятор C для SQLite и Inno Setup 6.7.
 
+Для упаковки требуются Python 3.10+ и компонент документации используемого Rust (`rustup component add rust-docs`). Скрипт собирает EXE и готовит уведомления о лицензиях для той же сборки.
+
 ```powershell
-cargo build --release --locked
+python installer/prepare-notices.py
 ISCC.exe installer/setup.iss
 ```
 
