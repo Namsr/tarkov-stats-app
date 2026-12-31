@@ -301,6 +301,8 @@ const NOTIFY_SAVED: u16 = 135;
 const VOLUME: u16 = 136;
 const TEST_SOUND: u16 = 137;
 const VOLUME_LABEL: u16 = 138;
+const SHARE_POLICY: u16 = 141;
+const SHARE_DISCLOSURE: u16 = 142;
 const BACK: u16 = 119;
 const RAID_TAB: u16 = 995;
 const PREV: u16 = 120;
@@ -424,7 +426,7 @@ struct Journal {
     all_days: HWND,
     profile: HWND,
     calendar: Vec<HWND>,
-    setting_buttons: [HWND; 15],
+    setting_buttons: [HWND; 17],
     english: HWND,
     kills_tab: HWND,
     stats_tab: HWND,
@@ -828,9 +830,12 @@ unsafe extern "system" fn handle_message(
     ) {
         unsafe {
             let dc = wp as HDC;
-            SetTextColor(dc, TEXT);
-            SetBkColor(dc, INPUT);
-            SetDCBrushColor(dc, INPUT);
+            let share_notice =
+                message == WM_CTLCOLORSTATIC && GetDlgCtrlID(lp as HWND) == SHARE_DISCLOSURE as i32;
+            let bg = if share_notice { PANEL } else { INPUT };
+            SetTextColor(dc, if share_notice { MUTED } else { TEXT });
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
             return GetStockObject(DC_BRUSH) as LRESULT;
         }
     }
@@ -1011,8 +1016,8 @@ unsafe extern "system" fn toggle_style(
                 AUTO_UPDATE => text("Проверка при запуске", "Check at startup"),
                 SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
                     1 | 2 => text(
-                        "Для общей анонимной статистики",
-                        "For anonymous community statistics",
+                        "Для общей статистики Tarkov Stats",
+                        "For Tarkov Stats community statistics",
                     ),
                     3 => text("Ключ установки отклонён", "Installation key not accepted"),
                     4 => text("Нет ожидающих отправки", "Nothing queued"),
@@ -1027,6 +1032,8 @@ unsafe extern "system" fn toggle_style(
                         "Срок некоторых уточнений истёк",
                         "Some contributions expired",
                     ),
+                    10 => text("Приём ограничен · ожидание", "Intake limited · queued"),
+                    11 => text("Пилот закрыт · только на ПК", "Pilot closed · local only"),
                     _ => text("Ожидает проверки", "Not checked yet"),
                 },
                 COMBAT if !crate::windows::combat_details_enabled() => text(
@@ -1420,6 +1427,8 @@ impl Journal {
             button(TEST_SOUND, ""),
             button(RESET_LAYOUT, ""),
             button(SUPPORT, ""),
+            button(SHARE_POLICY, ""),
+            child(window, instance, w!("STATIC"), "", SHARE_DISCLOSURE, 0),
         ];
         let history = child(
             window,
@@ -1485,6 +1494,11 @@ impl Journal {
         }
         unsafe {
             SetWindowSubclass(auto_update_button, Some(toggle_style), 1, 0);
+            SetWindowLongW(
+                setting_buttons[16],
+                GWL_STYLE,
+                GetWindowLongW(setting_buttons[16], GWL_STYLE) & !(WS_TABSTOP as i32),
+            );
             SendMessageW(setting_buttons[11], EM_SETLIMITTEXT, 3, 0);
             for i in [0, 1, 5, 6, 7, 8, 9, 10] {
                 SetWindowSubclass(setting_buttons[i], Some(toggle_style), 1, 0);
@@ -1922,6 +1936,8 @@ impl Journal {
                         "error" => 7,
                         "partial" => 8,
                         "expired" => 9,
+                        "limited" => 10,
+                        "pilot_closed" => 11,
                         _ => 0,
                     }
                 },
@@ -2004,6 +2020,18 @@ impl Journal {
             text("Сброс калибровки", "Reset calibration"),
         );
         set_caption(self.setting_buttons[14], text("Диагностика", "Diagnostics"));
+        set_caption(
+            self.setting_buttons[15],
+            text("Приватность…", "Privacy notice…"),
+        );
+        set_caption(
+            self.setting_buttons[16],
+            text(
+                "Временный ID установки\r\nАктивность ежедневно, и без рейдов",
+                "Temporary installation ID\r\nDaily activity, even without raids",
+            ),
+        );
+        set_font(self.setting_buttons[16], self.small);
         unsafe {
             let label = GetDlgItem(GetParent(self.setting_buttons[11]), VOLUME_LABEL as i32);
             set_caption(
@@ -2174,6 +2202,14 @@ impl Journal {
                     (_, "off") => "",
                     (_, "local") => "",
                     (_, "waiting") => text("Подключение не проверено", "Connection not verified"),
+                    (_, "limited") => text(
+                        "Приём ограничен, данные сохранены",
+                        "Intake limited; records saved",
+                    ),
+                    (_, "pilot_closed") => text(
+                        "Пилот закрыт: журнал остаётся на ПК",
+                        "Pilot closed: journal stays local",
+                    ),
                     _ => text("Синхронизация включена", "Sync enabled"),
                 }
             };
@@ -2823,7 +2859,12 @@ impl Journal {
                             );
                         }
                     }
-                    (SYNC, 0) => {
+                    (SHARE_POLICY, 0) if self.settings_open => {
+                        settings::show_privacy(self.data.clone(), window)
+                    }
+                    (SYNC, 0)
+                        if self.settings_open && IsWindowVisible(self.setting_buttons[1]) != 0 =>
+                    {
                         if self.demo
                             || (if self.sync {
                                 crate::sync::disable(&self.data)
@@ -3333,10 +3374,15 @@ impl Journal {
                     };
                     let font = match id {
                         SITE => self.heading,
-                        HOME | PROFILE | TEST_SOUND | SUPPORT | RESET_LAYOUT => self.small,
+                        HOME | PROFILE | TEST_SOUND | SUPPORT | RESET_LAYOUT | SHARE_POLICY => {
+                            self.small
+                        }
                         _ => self.font,
                     };
-                    if matches!(id, TEST_SOUND | SUPPORT | RESET_LAYOUT | QUIT | UNINSTALL) {
+                    if matches!(
+                        id,
+                        TEST_SOUND | SUPPORT | RESET_LAYOUT | QUIT | UNINSTALL | SHARE_POLICY
+                    ) {
                         canvas.text(&value, bounds, font, color, true);
                     } else {
                         draw_text(
