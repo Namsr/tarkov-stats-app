@@ -44,13 +44,17 @@ Tarkov Stats — бесплатный локальный журнал рейдо
 
 ## Скачать приложение
 
-Откройте раздел [Releases](https://github.com/Namsr/tarkov-stats-app/releases), выберите опубликованную версию и скачайте **`TarkovStatsSetup.exe`** для 64-битной Windows 10 или 11.
+1. Откройте раздел [**Releases**](https://github.com/Namsr/tarkov-stats-app/releases).
 
-![Файлы релиза GitHub: установщик и контрольная сумма](docs/screenshots/release-assets.png)
+   ![Ссылка Releases на главной странице репозитория](docs/screenshots/releases-link.png)
+
+2. Скачайте **`TarkovStatsSetup.exe`** из опубликованной версии.
+
+   ![Ссылка на установщик в списке файлов релиза GitHub](docs/screenshots/release-assets.png)
 
 *Для примера показаны файлы закрытого тестового черновика v0.6.1; опубликованные версии могут отличаться.*
 
-При установке подтвердите папку Logs игры Escape from Tarkov. Новый журнал начнёт собирать новые рейды.
+Windows 10 или 11 (64-битная). При установке подтвердите папку Logs игры Escape from Tarkov. Новый журнал начнёт собирать новые рейды.
 
 <details>
 <summary>Сборка из исходного кода</summary>
