@@ -8,7 +8,7 @@ from pathlib import Path
 assert os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
 assert not any(k in os.environ for k in ('GH_TOKEN','GITHUB_TOKEN','TARKOV_STATS_APP_TOKEN'))
 case=os.environ['QA_CASE']
-assert case in {'upgrade-standard','upgrade-separate','confirm','decline'}
+assert case in {'preflight','upgrade-standard','upgrade-separate','confirm','decline'}
 root=Path(tempfile.mkdtemp(prefix='TarkovStatsSynthetic062-',dir=os.environ['RUNNER_TEMP']))
 candidate=Path(os.environ['RUNNER_TEMP'])/'candidate-062'
 next_dir=Path(os.environ['RUNNER_TEMP'])/'synthetic-next-063'
@@ -52,8 +52,8 @@ try:
 except FileNotFoundError:pass
 
 candidate_setup=candidate/SETUP
-candidate_sha=digest(candidate_setup)
-candidate_binary=digest(candidate/'tarkov-stats-app.exe')
+candidate_sha=digest(candidate_setup) if case!='preflight' else None
+candidate_binary=digest(candidate/'tarkov-stats-app.exe') if case!='preflight' else None
 next_setup=next_dir/SETUP
 next_sha=digest(next_setup) if upgrade else None
 next_binary=digest(next_dir/'tarkov-stats-app.exe') if upgrade else None
@@ -193,8 +193,9 @@ def blocked_app_setup():
     print('Disposable runner LocalMachine trust installed (removed in finally).',flush=True)
     # Block the exact system curl binary's non-loopback routes on this disposable
     # VM. Only this process-scoped proxy can serve synthetic HTTPS; no hosts/DNS changes.
-    ps("$ErrorActionPreference='Stop'; New-NetFirewallRule -DisplayName '"+fw_name+"' -Direction Outbound -Action Block -Program '"+str(system_curl)+"' -RemoteAddress @('0.0.0.0/2','64.0.0.0/3','96.0.0.0/4','112.0.0.0/5','120.0.0.0/6','124.0.0.0/7','126.0.0.0/8','128.0.0.0/1','::/0') -Profile Any | Out-Null")
+    ps("$ErrorActionPreference='Stop'; New-NetFirewallRule -DisplayName '"+fw_name+"' -Direction Outbound -Action Block -Program '"+str(system_curl)+"' -RemoteAddress Internet -Profile Any | Out-Null")
     fw_installed=True
+    ps("$r=Get-NetFirewallRule -DisplayName '"+fw_name+"' -ErrorAction Stop; if ($r.Enabled -ne 'True' -or $r.Action -ne 'Block') { throw 'Synthetic curl block not active' }")
     out=subprocess.check_output([str(system_curl),'-q','--silent','--show-error','--fail','--proto','=https','--max-time','15',API],env=env,timeout=25)
     assert json.loads(out)==mock.meta,'HTTPS endpoint not locally trusted/served'
     print('PASS exact system curl verified local synthetic HTTPS using ephemeral runner-only CA (no insecure flags).',flush=True)
@@ -429,9 +430,12 @@ def consent_case(allow):
 
 try:
     blocked_app_setup()
-    upgrade_case() if upgrade else consent_case(case=='confirm')
-    print('PASS disposable case',case,'source',os.environ['APP_REVISION'],'tree',os.environ['APP_TREE'],
-          'candidate installer SHA256',candidate_sha,'candidate EXE SHA256',candidate_binary,flush=True)
+    if case=='preflight':
+        print('PASS disposable TLS/firewall preflight; no app installed or launched.',flush=True)
+    else:
+        upgrade_case() if upgrade else consent_case(case=='confirm')
+        print('PASS disposable case',case,'source',os.environ['APP_REVISION'],'tree',os.environ['APP_TREE'],
+              'candidate installer SHA256',candidate_sha,'candidate EXE SHA256',candidate_binary,flush=True)
 finally:
     try:stop_apps()
     finally:server.shutdown();server.server_close()

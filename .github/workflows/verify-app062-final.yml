@@ -9,7 +9,31 @@ concurrency:
   group: app062-final-verification
   cancel-in-progress: true
 jobs:
+  preflight:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    env:
+      QA_CASE: preflight
+      APP_REVISION: 3c4c2872c819e6227f269d94ee61fab01704f09d
+      APP_TREE: 18141b08bc6bae0ee6229611c95870ba36d7a3d2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+          sparse-checkout: .github/verification
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          ref: ${{ env.APP_REVISION }}
+          persist-credentials: false
+      - name: Verify disposable TLS trust and system curl before expensive builds
+        shell: pwsh
+        run: |
+          python harness/.github/verification/candidate-smoke.py
+          if ($LASTEXITCODE -ne 0) { throw 'Disposable local TLS preflight failed' }
   verify:
+    needs: preflight
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
