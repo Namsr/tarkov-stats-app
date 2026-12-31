@@ -4,14 +4,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Write},
-    os::windows::process::CommandExt,
+    io::{self, Read, Write},
+    os::windows::{ffi::OsStringExt, process::CommandExt},
     process::{Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
 };
 const BASE: &str = "https://tarkovstats.ru/api/app/v3";
 const VERSION: u32 = 3;
+const DAY_MS: i64 = 86_400_000;
+const CORRECTION_DAYS: i64 = 30;
+const MAX_REQUEST: usize = 512 * 1024;
+const MAX_RESPONSE: u64 = 262_144;
+
 #[repr(C)]
 struct Blob {
     size: u32,
@@ -45,6 +50,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GetSystemDirectoryW(path: *mut u16, size: u32) -> u32;
 }
 pub(crate) fn random(out: &mut [u8]) -> io::Result<()> {
     if unsafe { BCryptGenRandom(std::ptr::null_mut(), out.as_mut_ptr(), out.len() as u32, 2) } == 0
@@ -128,6 +134,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS share_predating(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS share_days(id TEXT PRIMARY KEY,day INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS share_activity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),day INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS share_local_window(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (400,410)));
         CREATE TABLE IF NOT EXISTS share_blocked(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (409,410)));")?;
     // The superseded v2 sharing draft never shipped to users. Its old consent, keys,
     // queued payloads and pending withdrawal state must not authorize the aggregate protocol.
@@ -141,7 +148,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         != Some(6)
     {
         tx.execute_batch("DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
-            DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_blocked; DELETE FROM share_activity; DELETE FROM share_v3; DROP TABLE IF EXISTS share_v2;
+            DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; DELETE FROM share_activity; DELETE FROM share_v3; DROP TABLE IF EXISTS share_v2;
             UPDATE share_choice SET state=0; DROP TABLE IF EXISTS share_contact;
             INSERT INTO share_policy VALUES(1,6) ON CONFLICT(singleton) DO UPDATE SET version=6;")?;
     }
@@ -182,7 +189,7 @@ fn begin_epoch(db: &mut Connection, cutoff: i64, new_blob: Option<&[u8]>) -> rus
     // Never replay pre-consent or paused snapshots (including queues from old versions).
     tx.execute_batch(
         "DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
-        DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_blocked; INSERT INTO share_predating SELECT id FROM raids;",
+        DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; INSERT INTO share_predating SELECT id FROM raids;",
     )?;
     if let Some(blob) = new_blob {
         tx.execute(
@@ -476,7 +483,7 @@ fn payload(r: &RaidRow, key: &[u8]) -> Option<Value> {
         _ => None,
     };
     let mut payload = json!({"id":hex(&hasher.finalize()),"map":map,"mode":mode,
-        "day":start.div_euclid(86_400_000),"duration_seconds":seconds,"cycle_id":null,"quality":quality,
+        "day":start.div_euclid(DAY_MS),"duration_seconds":seconds,"cycle_id":null,"quality":quality,
         "outcome":one(r.outcome.as_deref(),&["survived","killed","runner","left","missing"]),
         "role":one(r.role.as_deref(),&["pmc","scav"]),"stats":stats});
     if let Some(v) = r.in_party {
@@ -525,7 +532,7 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
         // a raid across the server's deduplication/correction day boundary.
         tx.execute(
             "INSERT OR IGNORE INTO share_days(id,day) VALUES(?,?)",
-            params![r.id, start.div_euclid(86_400_000)],
+            params![r.id, start.div_euclid(DAY_MS)],
         )?;
         let day: i64 = tx.query_row("SELECT day FROM share_days WHERE id=?", [&r.id], |r| {
             r.get(0)
@@ -541,8 +548,24 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
     }
     tx.commit()
 }
+fn expire_local(db: &Connection, today: i64) -> rusqlite::Result<()> {
+    // Match the server's UTC epoch-day contract: exactly today−30 is accepted.
+    // Avoid transmitting out-of-window reports. Keep a separate local-clock
+    // decision from a final server rejection: a corrected clock can make it eligible.
+    let tx = db.unchecked_transaction()?;
+    tx.execute("DELETE FROM share_local_window WHERE id IN (SELECT id FROM share_days WHERE day BETWEEN ? AND ?)",
+        params![today-CORRECTION_DAYS,today])?;
+    tx.execute(
+        "INSERT INTO share_local_window(id,reason)
+         SELECT o.id,CASE WHEN d.day<? THEN 410 ELSE 400 END FROM share_outbox o JOIN share_days d USING(id)
+         WHERE o.revision>o.acked AND (d.day<? OR d.day>?)
+         ON CONFLICT(id) DO UPDATE SET reason=excluded.reason",
+         params![today-CORRECTION_DAYS,today-CORRECTION_DAYS,today]
+    )?;
+    tx.commit()
+}
 fn pending(db: &Connection, limit: u32) -> rusqlite::Result<Vec<(String, i64, Value)>> {
-    let mut s=db.prepare("SELECT id,revision,payload FROM share_outbox WHERE revision>acked AND poison<>revision AND id NOT IN (SELECT id FROM excluded_raids) AND id NOT IN (SELECT id FROM share_skipped) AND id NOT IN(SELECT id FROM share_blocked) ORDER BY id LIMIT ?")?;
+    let mut s=db.prepare("SELECT id,revision,payload FROM share_outbox WHERE revision>acked AND poison<>revision AND id NOT IN (SELECT id FROM excluded_raids) AND id NOT IN (SELECT id FROM share_skipped) AND id NOT IN(SELECT id FROM share_blocked) AND id NOT IN(SELECT id FROM share_local_window) ORDER BY id LIMIT ?")?;
     s.query_map([limit], |r| {
         let id = r.get(0)?;
         let rev = r.get::<_, i64>(1)?;
@@ -571,30 +594,85 @@ enum Endpoint {
     #[cfg(test)]
     Local(std::net::SocketAddrV4),
 }
+fn request_body(path: &str, bearer: &str, body: Option<Value>) -> io::Result<String> {
+    let lowerhex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !matches!(path, "register" | "raids" | "activity")
+        || !bearer.split_once('.').is_some_and(|(id, key)| {
+            id.len() == 32 && key.len() == 64 && lowerhex(id) && lowerhex(key)
+        })
+    {
+        return Err(io::Error::other(
+            "invalid endpoint or installation credential",
+        ));
+    }
+    let body = body
+        .ok_or(io::Error::other("missing JSON payload"))?
+        .to_string();
+    if body.len() > MAX_REQUEST {
+        return Err(io::Error::other("request exceeds allowed size"));
+    }
+    Ok(body)
+}
+fn parse_reply(raw: &[u8]) -> io::Result<Reply> {
+    let raw = String::from_utf8_lossy(raw);
+    let mut parts = raw.rsplitn(3, '\n');
+    let retry = parts.next().and_then(|x| x.trim().parse::<u64>().ok());
+    let code = parts
+        .next()
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|x| x.parse::<u16>().ok())
+        .filter(|n| (100..=599).contains(n))
+        .ok_or(io::Error::other("invalid HTTP status"))?;
+    if parts.next().is_none() {
+        return Err(io::Error::other("missing HTTP response separator"));
+    }
+    Ok(Reply { code, retry })
+}
+fn endpoint_base(endpoint: &Endpoint) -> io::Result<(String, &'static str)> {
+    match endpoint {
+        Endpoint::Production => Ok((BASE.to_string(), "=https")),
+        #[cfg(test)]
+        Endpoint::Local(addr) if addr.ip().is_loopback() => {
+            Ok((format!("http://{addr}/api/app/v3"), "=http"))
+        }
+        #[cfg(test)]
+        Endpoint::Local(_) => Err(io::Error::other("test server must be local")),
+    }
+}
+fn system_curl() -> io::Result<std::path::PathBuf> {
+    let mut buffer = vec![0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(io::Error::other("Windows system directory unavailable"));
+    }
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
+    if !path.is_absolute() {
+        return Err(io::Error::other("invalid system directory"));
+    }
+    Ok(path.join("curl.exe"))
+}
 fn start_on(
     endpoint: Endpoint,
     path: &str,
     token: &str,
     body: Option<Value>,
 ) -> io::Result<impl FnOnce() -> io::Result<Reply> + use<>> {
-    let (base, proto) = match endpoint {
-        Endpoint::Production => (BASE.to_string(), "=https"),
-        #[cfg(test)]
-        Endpoint::Local(addr) if addr.ip().is_loopback() => {
-            (format!("http://{addr}/api/app/v3"), "=http")
-        }
-        #[cfg(test)]
-        Endpoint::Local(_) => return Err(io::Error::other("test server must be local")),
-    };
-    let exe = std::path::PathBuf::from(
-        std::env::var_os("SystemRoot").ok_or(io::Error::other("Windows"))?,
-    )
-    .join("System32/curl.exe");
+    let body = request_body(path, token, body)?;
+    let (base, proto) = endpoint_base(&endpoint)?;
+    let exe = system_curl()?;
     let mut c = Command::new(exe);
     c.args([
         "-q",
         "--proto",
         proto,
+        "--proto-redir",
+        proto,
+        "--max-redirs",
+        "0",
+        "--tlsv1.2",
         "--connect-timeout",
         "8",
         "--max-time",
@@ -609,41 +687,51 @@ fn start_on(
     ])
     .creation_flags(0x08000000)
     .env_remove(TOKEN_ENV)
+    .env_remove("SSLKEYLOGFILE")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
     let mut config =
         format!("url = \"{base}/{path}\"\nheader = \"Authorization: Bearer {token}\"\n");
-    if let Some(b) = body {
-        let escaped = b.to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        config.push_str(&format!(
-            "header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n"
-        ));
-    }
+    let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+    config.push_str(&format!(
+        "header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n"
+    ));
     #[cfg(test)]
     if matches!(endpoint, Endpoint::Local(_)) {
         c.args(["--noproxy", "*"]);
     }
     let mut child = c.spawn()?;
-    child
+    let written = child
         .stdin
         .take()
-        .ok_or(io::Error::other("stdin"))?
-        .write_all(config.as_bytes())?;
+        .ok_or(io::Error::other("stdin"))
+        .and_then(|mut pipe| pipe.write_all(config.as_bytes()));
+    if let Err(e) = written {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
     Ok(move || {
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
+        // curl's max-filesize is a first guard; independently bound response memory,
+        // including chunked/unknown-length bodies and the appended status trailer.
+        let mut raw = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .ok_or(io::Error::other("stdout"))
+            .and_then(|pipe| pipe.take(MAX_RESPONSE + 129).read_to_end(&mut raw));
+        if read.is_err() || raw.len() as u64 > MAX_RESPONSE + 128 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "response exceeds allowed size or transport failed",
+            ));
+        }
+        if !child.wait()?.success() {
             return Err(io::Error::other("transport"));
         }
-        let raw = String::from_utf8_lossy(&out.stdout);
-        let mut parts = raw.rsplitn(3, '\n');
-        let retry = parts.next().and_then(|x| x.trim().parse::<u64>().ok());
-        let code = parts
-            .next()
-            .and_then(|x| x.trim().parse().ok())
-            .ok_or(io::Error::other("status"))?;
-        // The response body is not an acknowledgement; only the HTTP status is.
-        Ok(Reply { code, retry })
+        parse_reply(&raw)
     })
 }
 // Daily upload quotas reset at UTC midnight. Spread simultaneous retries.
@@ -678,16 +766,37 @@ fn tick_with(
     enabled: impl Fn() -> bool,
     send: impl Fn(&str, &str, Option<Value>) -> io::Result<Reply>,
 ) {
-    tick_launch(shared, back, enabled, |p, k, v| {
-        let r = send(p, k, v);
-        Ok(move || r)
-    });
+    tick_launch_at(
+        shared,
+        back,
+        enabled,
+        |p, k, v| {
+            let r = send(p, k, v);
+            Ok(move || r)
+        },
+        ms("2026-12-31T12:00:00Z").unwrap().div_euclid(DAY_MS),
+    );
 }
 fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
     shared: &Shared,
     back: &mut Retry,
     enabled: impl Fn() -> bool,
     launch: impl Fn(&str, &str, Option<Value>) -> io::Result<T>,
+) {
+    tick_launch_at(
+        shared,
+        back,
+        enabled,
+        launch,
+        Utc::now().timestamp_millis().div_euclid(DAY_MS),
+    )
+}
+fn tick_launch_at<T: FnOnce() -> io::Result<Reply>>(
+    shared: &Shared,
+    back: &mut Retry,
+    enabled: impl Fn() -> bool,
+    launch: impl Fn(&str, &str, Option<Value>) -> io::Result<T>,
+    today: i64,
 ) {
     let Ok(mut a) = shared.lock() else { return };
     if a.demo {
@@ -729,11 +838,14 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
         a.sync = "error";
         return;
     }
+    if expire_local(&a.db, today).is_err() {
+        a.sync = "error";
+        return;
+    }
     let Ok(batch) = pending(&a.db, if back.single { 1 } else { 25 }) else {
         a.sync = "error";
         return;
     };
-    let today = Utc::now().timestamp_millis().div_euclid(86_400_000);
     let active_today =
         a.db.query_row(
             "SELECT day=? FROM share_activity WHERE singleton=1",
@@ -881,7 +993,7 @@ fn queue_status(db: &Connection) -> &'static str {
     ) {
         "error"
     } else if exists(
-        "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE reason=410 AND id NOT IN (SELECT id FROM excluded_raids))",
+        "SELECT EXISTS(SELECT 1 FROM share_blocked WHERE reason=410 AND id NOT IN (SELECT id FROM excluded_raids) UNION ALL SELECT 1 FROM share_local_window WHERE reason=410 AND id NOT IN (SELECT id FROM excluded_raids))",
     ) {
         "expired"
     } else if exists(
@@ -1148,8 +1260,13 @@ mod tests {
             let mut a = app.lock().unwrap();
             add(&a.db, "old", "woods", "2025-01-01T00:00:00Z");
             let blob = crypt(&[23; 80], true).unwrap();
-            begin_epoch(&mut a.db, ms("2026-01-01T00:00:00Z").unwrap(), Some(&blob)).unwrap();
-            add(&a.db, "new", "woods", "2026-01-01T00:00:01Z");
+            begin_epoch(
+                &mut a.db,
+                Utc::now().timestamp_millis() - DAY_MS,
+                Some(&blob),
+            )
+            .unwrap();
+            add(&a.db, "new", "woods", &Utc::now().to_rfc3339());
         }
         for _ in 0..4 {
             back.next = None;
@@ -1215,7 +1332,7 @@ mod tests {
         {
             let mut a = app.lock().unwrap();
             begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
-            add(&a.db, "new", "woods", "2026-01-03T02:05:00Z");
+            add(&a.db, "new", "woods", "2026-12-30T02:05:00Z");
         }
         for (path, code) in [
             ("register", 204),
@@ -1522,6 +1639,227 @@ mod tests {
     }
 
     #[test]
+    fn local_window_rejects_stale_or_future_before_wire_and_keeps_boundary() {
+        let app = test_app();
+        let mut back = Retry::default();
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&[65; 80], true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "a-stale", "woods", "2026-11-30T12:00:00Z");
+            add(&a.db, "b-boundary", "customs", "2026-12-01T12:00:00Z");
+            add(&a.db, "c-future", "labs", "2027-01-01T12:00:00Z");
+        }
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, _, _| {
+                assert_eq!(path, "register");
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, _, v| {
+                assert_eq!(path, "raids");
+                let body = v.unwrap();
+                let rows = body["raids"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["map"], "customs");
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("out-of-window raid left the PC"),
+        );
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, "expired");
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                3
+            );
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM share_local_window", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                a.db.query_row("SELECT sum(acked) FROM share_outbox", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            // Corrected local clock: old day becomes eligible again. No server rejection
+            // was claimed locally, unlike actual HTTP 410.
+            expire_local(
+                &a.db,
+                ms("2026-12-30T12:00:00Z").unwrap().div_euclid(DAY_MS),
+            )
+            .unwrap();
+            let batch = pending(&a.db, 25).unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].0, "a-stale");
+        }
+    }
+
+    #[test]
+    fn private_installation_credentials_are_protected_and_wire_paths_are_fixed() {
+        let mut a = [0u8; 80];
+        let mut b = [0u8; 80];
+        random(&mut a).unwrap();
+        random(&mut b).unwrap();
+        assert_ne!(a, b);
+        let mut encrypted = crypt(&a, true).unwrap();
+        assert_ne!(encrypted.as_slice(), &a);
+        assert_eq!(crypt(&encrypted, false).unwrap(), a);
+        let middle = encrypted.len() / 2;
+        encrypted[middle] ^= 0x80;
+        assert!(crypt(&encrypted, false).is_err());
+        let bearer = token(&a);
+        assert_eq!(bearer.len(), 97);
+        let path = system_curl().unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(path.file_name().unwrap(), "curl.exe");
+        assert_eq!(
+            endpoint_base(&Endpoint::Production).unwrap(),
+            ("https://tarkovstats.ru/api/app/v3".into(), "=https")
+        );
+        assert!(endpoint_base(&Endpoint::Local("192.0.2.1:1234".parse().unwrap())).is_err());
+        for path in [
+            "delete",
+            "stats",
+            "https://example.test",
+            "raids\nheader = injected",
+        ] {
+            assert!(request_body(path, &bearer, Some(json!({"version":3}))).is_err());
+        }
+        for key in ["bogus", "abc.def", "abc\nAuthorization: injected"] {
+            assert!(request_body("register", key, Some(json!({"version":3}))).is_err());
+        }
+        assert!(
+            request_body("raids", &bearer, Some(json!({"x":"A".repeat(MAX_REQUEST)}))).is_err()
+        );
+        assert!(request_body("register", &bearer, None).is_err());
+        assert_eq!(
+            request_body("register", &bearer, Some(json!({"version":3}))).unwrap(),
+            "{\"version\":3}"
+        );
+        for malformed in [
+            b"204\n".as_slice(),
+            b"text\n000\n",
+            b"text\nx04\n",
+            b"text\n204extra\n",
+            b"text\n601\n",
+        ] {
+            assert!(parse_reply(malformed).is_err());
+        }
+        assert_eq!(parse_reply(b"fake body\n204\n\n200\n").unwrap().code, 200);
+        assert_eq!(parse_reply(b"\n429\n120").unwrap().retry, Some(120));
+    }
+
+    #[test]
+    fn curl_does_not_follow_redirect_or_accept_oversized_response() {
+        use std::{
+            io::{BufRead, BufReader, Read},
+            net::{SocketAddr, TcpListener},
+            thread,
+        };
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = server.local_addr().unwrap() else {
+            panic!()
+        };
+        let destination = target.local_addr().unwrap();
+        let key = token(&[66; 80]);
+        let worker = thread::spawn(move || {
+            // Consume only the test request. Return a 302 to a second isolated
+            // localhost listener, then a response larger than the maximum.
+            for code in [302, 200, 201] {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':') {
+                        if n.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap()
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if code == 302 {
+                    write!(stream,"HTTP/1.1 302 Found\r\nLocation: http://{destination}/should-not-contact\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else if code == 200 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_RESPONSE + 8192
+                    )
+                    .unwrap();
+                    let _ = stream.write_all(&vec![b'X'; (MAX_RESPONSE + 8192) as usize]);
+                } else {
+                    // Unknown-length response: a bounded reader is still needed
+                    // independently of Content-Length.
+                    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                    let _ = stream.write_all(&vec![b'X'; (MAX_RESPONSE + 8192) as usize]);
+                }
+            }
+        });
+        let result = start_on(
+            Endpoint::Local(addr),
+            "register",
+            &key,
+            Some(json!({"version":3})),
+        )
+        .unwrap()()
+        .unwrap();
+        assert_eq!(result.code, 302);
+        target.set_nonblocking(true).unwrap();
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(
+            start_on(
+                Endpoint::Local(addr),
+                "register",
+                &key,
+                Some(json!({"version":3}))
+            )
+            .unwrap()()
+            .is_err()
+        );
+        assert!(
+            start_on(
+                Endpoint::Local(addr),
+                "register",
+                &key,
+                Some(json!({"version":3}))
+            )
+            .unwrap()()
+            .is_err()
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn quota_wait_and_transient_retries() {
         assert_eq!(retry_delay(429, Some(72000), 1, 0), 72000);
         assert_eq!(retry_delay(429, Some(u64::MAX), 1, 119), 86520);
@@ -1672,7 +2010,6 @@ mod tests {
         ] {
             assert!(!v.to_string().contains(key));
         }
-        println!("synthetic-packet={v}");
     }
     #[test]
     fn historical_and_excluded_not_sent() {

@@ -1,4 +1,4 @@
-#include "..\target\notices\lock-sha.iss"
+﻿#include "..\target\notices\lock-sha.iss"
 #if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\Cargo.lock")) != NoticeLockSHA
 #error Package input changed. Run python installer/prepare-notices.py before packaging.
 #endif
@@ -95,8 +95,11 @@ russian.Capture=Захват окна игры до 90 секунд после �
 english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
 russian.ShareNew=Участвовать в общей статистике новых рейдов
 english.ShareNew=Contribute new raids to community statistics
-russian.Local=С галочкой «Далее» разрешает отправлять новые рейды для анонимной статистики: карту, день, исход и боевые показатели. Без имён, снимков и логов. Случайные ID нужны для учёта активных установок и защиты от дублей. Сводные итоги хранятся бессрочно. Снимите галочку для локального режима.
-english.Local=With sharing checked, Next allows new raids to contribute to anonymous statistics: map, day, outcome and combat figures. No names, images or logs. Random IDs count active installations and prevent duplicates. Anonymous totals are kept indefinitely. Uncheck to stay local.
+russian.Local=С галочкой «Далее» разрешает отправлять новые рейды (день, карта, исход, показатели) и ежедневный сигнал активности даже без рейдов. Без имён, снимков и логов. Случайные ID нужны для учёта и защиты от дублей. Итоги бессрочны, отдельный вклад из них не удалить. Снимите галочку, чтобы не отправлять данные.
+english.Local=With sharing checked, Next allows new raid summaries (day, map, outcome, figures) and daily activity messages even without raids. No names, images or logs. Random IDs count installs and prevent duplicates. Anonymous totals are kept indefinitely and individual contributions cannot be isolated. Uncheck to stay local.
+
+russian.SharePolicy=Политика приватности…
+english.SharePolicy=Privacy notice…
 
 russian.ClearData=Удалить с этого ПК журнал рейдов, настройки, калибровку, тестовые снимки и логи Tarkov Stats?%n%nОтменить это действие нельзя. Логи игры, отдельные резервные копии и уже отправленные данные сохранятся.%n%nНажмите «Нет», чтобы оставить журнал на ПК.
 english.ClearData=Delete the local journal, preferences, calibration, test captures and Tarkov Stats logs?%n%nThis cannot be undone. Game logs, separate backups and previously shared data will be kept.%n%nChoose No to keep the journal on this PC.
@@ -144,7 +147,7 @@ Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: 
 [Code]
 var
   LogsPage: TInputDirWizardPage;
-  StartupHelp: TNewButton;
+  StartupHelp, SharePolicy: TNewButton;
   Prefs: TWizardPage;
   Recognition, Details, ShareNew: TNewCheckBox;
   IncludeDetails, ShareReviewed: Boolean;
@@ -217,6 +220,13 @@ begin
   LabelText.Width := Prefs.SurfaceWidth - LabelText.Left;
   LabelText.Height := ScaleY(H);
   LabelText.Caption := CustomMessage(Key);
+end;
+
+procedure ShowSharePolicy(Sender: TObject);
+var ErrorCode: Integer;
+begin
+  if not ShellExec('open', 'https://github.com/Namsr/tarkov-stats-app/blob/main/PRIVACY.md', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    MsgBox('https://github.com/Namsr/tarkov-stats-app/blob/main/PRIVACY.md', mbInformation, MB_OK);
 end;
 
 procedure ShowStartupHelp(Sender: TObject);
@@ -398,6 +408,14 @@ begin
     ShareNew.Checked := (ExistingShare = 'on') or (Pos('accept:', ExistingShare) = 1)
   else ShareNew.Checked := True;
   Note('Local', 127, 85);
+  SharePolicy := TNewButton.Create(Prefs);
+  SharePolicy.Parent := Prefs.Surface;
+  SharePolicy.Left := ScaleX(20);
+  SharePolicy.Top := ScaleY(213);
+  SharePolicy.Width := ScaleX(180);
+  SharePolicy.Height := ScaleY(23);
+  SharePolicy.Caption := CustomMessage('SharePolicy');
+  SharePolicy.OnClick := @ShowSharePolicy;
   Recognition.OnClick := @UpdateOptions;
   Details.OnClick := @UpdateOptions;
   UpdateOptions(nil);
