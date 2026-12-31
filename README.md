@@ -104,6 +104,7 @@ API v2: `POST /api/app/v2/register` регистрирует случайную 
 
 ```powershell
 cargo build --release --locked
+python installer/prepare-notices.py
 ISCC.exe installer/setup.iss
 ```
 
