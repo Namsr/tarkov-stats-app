@@ -358,8 +358,8 @@ unsafe extern "system" fn case_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 inst,
                 w!("STATIC"),
                 text(
-                    "Введите одноразовый код из частного канала и выберите вид запроса.\r\nПри отзыве обмен остановится до подтверждения. Секретный ключ вводить не нужно.",
-                    "Enter the one-time code from the private contact and choose the request type.\r\nRevocation stops sharing before verification. Do not enter your installation secret.",
+                    "Введите одноразовый код из частного канала, не секретный ключ.\r\nПри отзыве или запросе удаления обмен остановится до подтверждения.",
+                    "Enter the one-time case code from the private contact, not your secret key.\r\nRevocation or a deletion request stops sharing before verification.",
                 ),
                 149,
                 0,
@@ -426,6 +426,10 @@ unsafe extern "system" fn case_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 text("Доступ / проверка", "Access / review"),
                 text("Исправление", "Correction"),
                 text("Отзыв временных данных", "Revoke temporary records"),
+                text(
+                    "Запрос на удаление временных данных",
+                    "Temporary-data deletion request",
+                ),
             ] {
                 SendMessageW(purpose, CB_ADDSTRING, 0, wide(item).as_ptr() as LPARAM);
             }
@@ -464,11 +468,13 @@ unsafe extern "system" fn case_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_COMMAND
                 if wp as u16 == CASE_PURPOSE && (wp >> 16) as u16 == CBN_SELCHANGE as u16 =>
             {
-                let revoke =
-                    SendMessageW(GetDlgItem(hwnd, CASE_PURPOSE as i32), CB_GETCURSEL, 0, 0) == 3;
+                let stop_sharing = matches!(
+                    SendMessageW(GetDlgItem(hwnd, CASE_PURPOSE as i32), CB_GETCURSEL, 0, 0),
+                    3 | 4
+                );
                 set_caption(
                     GetDlgItem(hwnd, CASE_VERIFY as i32),
-                    if revoke {
+                    if stop_sharing {
                         text("Остановить обмен и подтвердить", "Stop sharing and verify")
                     } else {
                         text("Подтвердить", "Verify request")
@@ -500,6 +506,7 @@ unsafe extern "system" fn case_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         1 => crate::sync::PrivacyPurpose::Review,
                         2 => crate::sync::PrivacyPurpose::Correction,
                         3 => crate::sync::PrivacyPurpose::Revoke,
+                        4 => crate::sync::PrivacyPurpose::Erase,
                         _ => {
                             set_caption(
                                 status,

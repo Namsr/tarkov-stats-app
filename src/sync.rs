@@ -190,6 +190,7 @@ pub(crate) enum PrivacyPurpose {
     Review,
     Correction,
     Revoke,
+    Erase,
 }
 impl PrivacyPurpose {
     fn wire(self) -> &'static str {
@@ -197,6 +198,7 @@ impl PrivacyPurpose {
             Self::Review => "review",
             Self::Correction => "correction",
             Self::Revoke => "revoke",
+            Self::Erase => "erase",
         }
     }
 }
@@ -238,10 +240,10 @@ fn verify_privacy_with(
     if !valid_privacy_case(case) {
         return InvalidCase;
     }
-    // A user explicitly confirming revocation asks to stop future sharing.
+    // A user explicitly confirming revocation or erasure asks to stop future sharing.
     // Do so before authenticating the case; keep the existing DPAPI key and
     // journal. No successful verification is claimed if local pause fails.
-    if purpose == PrivacyPurpose::Revoke && !pause(shared) {
+    if matches!(purpose, PrivacyPurpose::Revoke | PrivacyPurpose::Erase) && !pause(shared) {
         return PauseFailed;
     }
     let Some(mut key) = shared
@@ -722,7 +724,7 @@ fn request_body(path: &str, bearer: &str, body: Option<Value>) -> io::Result<Str
                     .is_some_and(valid_privacy_case)
                 && matches!(
                     o.get("purpose").and_then(Value::as_str),
-                    Some("review" | "correction" | "revoke")
+                    Some("review" | "correction" | "revoke" | "erase")
                 )
         })
     {
@@ -2278,7 +2280,16 @@ mod tests {
     }
 
     #[test]
-    fn explicit_revoke_pauses_before_verification_or_sends_nothing() {
+    fn explicit_revoke_or_erase_pauses_before_verification_or_sends_nothing() {
+        for (purpose, scope) in [
+            (PrivacyPurpose::Revoke, "revoke"),
+            (PrivacyPurpose::Erase, "erase"),
+        ] {
+            assert_pause_before_privacy_proof(purpose, scope);
+        }
+    }
+
+    fn assert_pause_before_privacy_proof(purpose: PrivacyPurpose, scope: &str) {
         let app = test_app();
         let key = [73; 80];
         {
@@ -2292,7 +2303,7 @@ mod tests {
             verify_privacy_with(
                 &app,
                 &case,
-                PrivacyPurpose::Revoke,
+                purpose,
                 |s| disable_with(s, |enabled| {
                     assert!(!enabled);
                     false
@@ -2315,7 +2326,7 @@ mod tests {
             verify_privacy_with(
                 &app,
                 &case,
-                PrivacyPurpose::Revoke,
+                purpose,
                 |shared| disable_with(shared, |enabled| {
                     assert!(!enabled);
                     true
@@ -2325,7 +2336,7 @@ mod tests {
                     assert_eq!(state(&a.db).unwrap(), 0);
                     assert_eq!(path, "privacy/confirm");
                     assert_eq!(bearer, token(&key));
-                    assert_eq!(body, json!({"version":3,"case":case,"purpose":"revoke"}));
+                    assert_eq!(body, json!({"version":3,"case":case,"purpose":scope}));
                     reply(204)
                 }
             ),
@@ -2338,6 +2349,89 @@ mod tests {
             a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn erase_proof_is_scoped_and_never_implicitly_erases_or_restarts() {
+        use PrivacyVerification::*;
+        let app = test_app();
+        let key = [93; 80];
+        let case = "e".repeat(64);
+        let purpose = PrivacyPurpose::Erase;
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |s| disable_with(s, |_| true),
+                |_, _, _| panic!("missing key sent request")
+            ),
+            MissingCredential
+        );
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&key, true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "local", "woods", "2026-12-30T06:00:00Z");
+        }
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                "bad",
+                purpose,
+                |_| panic!("invalid case paused"),
+                |_, _, _| panic!("invalid case sent")
+            ),
+            InvalidCase
+        );
+        for (code, expected) in [
+            (200, Failed),
+            (410, Expired),
+            (429, Temporary),
+            (503, Temporary),
+            (204, Verified),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let result = verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |s| {
+                    disable_with(s, |enabled| {
+                        assert!(!enabled);
+                        true
+                    })
+                },
+                |path, bearer, body| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(state(&app.lock().unwrap().db).unwrap(), 0);
+                    assert_eq!(path, "privacy/confirm");
+                    assert_eq!(bearer, token(&key));
+                    assert_eq!(body, json!({"version":3,"case":case,"purpose":"erase"}));
+                    assert!(request_body(path, bearer, Some(body)).is_ok());
+                    reply(code)
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(calls.get(), 1);
+        }
+        assert!(!effective_enabled(&app));
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(credential(&a.db).unwrap(), key);
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+        }
+        let mut back = Retry::default();
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("erase verification resumed sharing"),
         );
     }
 
