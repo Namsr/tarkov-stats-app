@@ -6,7 +6,7 @@
 
 ## See it in action
 
-[![Tarkov Stats product tour - Track your progress](docs/screenshots/promo-preview.jpg)](/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b)
+[![Tarkov Stats product tour - Track your progress](docs/screenshots/promo-preview.jpg)](https://www.github.com/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b)
 
 <details>
 <summary>Watch the 23-second tour (1080p60)</summary>
@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b
 
 </details>
 
-*Preview of the 23-second product tour, recorded with the actual v0.6.0 app in demo mode.*
+*Recorded with the actual v0.6.0 app in demo mode.*
 
 ## What is Tarkov Stats?
 

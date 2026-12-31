@@ -6,7 +6,7 @@
 
 ## В действии
 
-[![Проморолик Tarkov Stats: Track your progress](docs/screenshots/promo-preview.jpg)](/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b)
+[![Проморолик Tarkov Stats: Track your progress](docs/screenshots/promo-preview.jpg)](https://www.github.com/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b)
 
 <details>
 <summary>Смотреть 23-секундный ролик (1080p60)</summary>
@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b
 
 </details>
 
-*Кадр из 23-секундного проморолика, записанного в настоящем приложении v0.6.0 в деморежиме.*
+*Записано в настоящем приложении v0.6.0 в деморежиме.*
 
 ## Что такое Tarkov Stats?
 
