@@ -93,10 +93,10 @@ russian.Combat=Распознавать имена, оружие и дистан
 english.Combat=Read names, weapons and kill distances
 russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. Windows может запросить разрешение скрыть рамку.
 english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
-russian.ShareNew=Участвовать в общей статистике новых рейдов
-english.ShareNew=Contribute new raids to community statistics
-russian.Local=С галочкой «Далее» разрешает отправлять новые рейды (день, карта, исход, показатели) и ежедневный сигнал активности даже без рейдов. Без имён, снимков и логов. Случайные ID нужны для учёта и защиты от дублей. Итоги бессрочны, отдельный вклад из них не удалить. Снимите галочку, чтобы не отправлять данные.
-english.Local=With sharing checked, Next allows new raid summaries (day, map, outcome, figures) and daily activity messages even without raids. No names, images or logs. Random IDs count installs and prevent duplicates. Anonymous totals are kept indefinitely and individual contributions cannot be isolated. Uncheck to stay local.
+russian.ShareNew=Делиться статистикой рейдов и активности
+english.ShareNew=Share raid and activity statistics
+russian.Local=Для общей анонимной статистики Tarkov Stats. «Далее» подтверждает выбор.
+english.Local=For anonymous Tarkov Stats community statistics. Next confirms your choice.
 
 russian.SharePolicy=Политика приватности…
 english.SharePolicy=Privacy notice…
@@ -465,11 +465,11 @@ begin
   if RegQueryStringValue(HKCU, '{#SettingsKey}', 'AggregateExchangeV6', ExistingShare) then
     ShareNew.Checked := (ExistingShare = 'on') or (Pos('accept:', ExistingShare) = 1)
   else ShareNew.Checked := True;
-  Note('Local', 127, 85);
+  Note('Local', 127, 34);
   SharePolicy := TNewButton.Create(Prefs);
   SharePolicy.Parent := Prefs.Surface;
   SharePolicy.Left := ScaleX(20);
-  SharePolicy.Top := ScaleY(213);
+  SharePolicy.Top := ScaleY(164);
   SharePolicy.Width := ScaleX(180);
   SharePolicy.Height := ScaleY(23);
   SharePolicy.Caption := CustomMessage('SharePolicy');

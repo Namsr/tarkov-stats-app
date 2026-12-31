@@ -1011,8 +1011,8 @@ unsafe extern "system" fn toggle_style(
                 AUTO_UPDATE => text("Проверка при запуске", "Check at startup"),
                 SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
                     1 | 2 => text(
-                        "Для анонимной статистики · без имён и снимков",
-                        "For anonymous statistics · no names or images",
+                        "Для общей анонимной статистики",
+                        "For anonymous community statistics",
                     ),
                     3 => text("Ключ установки отклонён", "Installation key not accepted"),
                     4 => text("Нет ожидающих отправки", "Nothing queued"),
@@ -1964,7 +1964,10 @@ impl Journal {
             ),
             (
                 1,
-                text("Делиться новыми рейдами", "Share new raids"),
+                text(
+                    "Делиться статистикой рейдов и активности",
+                    "Share raid and activity statistics",
+                ),
                 self.sync,
             ),
             (
