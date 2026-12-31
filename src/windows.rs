@@ -160,6 +160,19 @@ pub fn watch_preference() -> Option<bool> {
 // consent version before any future reactivation.
 pub(crate) const APP_SERVICES_ENABLED: bool = false;
 
+// Independent from sharing consent. Missing preference means check at startup.
+pub fn automatic_updates() -> bool {
+    automatic_updates_value(setting_flag(w!("AutoUpdateChecks")))
+}
+
+pub(crate) fn automatic_updates_value(saved: Option<bool>) -> bool {
+    saved.unwrap_or(true)
+}
+
+pub fn save_automatic_updates(enabled: bool) -> bool {
+    write_flag(w!("AutoUpdateChecks"), enabled)
+}
+
 pub fn sync_enabled() -> bool {
     APP_SERVICES_ENABLED && setting_flag(w!("SyncConsentV4")).unwrap_or(false)
 }
@@ -180,14 +193,6 @@ pub fn sharing_prompt_done() {
 
 pub fn save_sync(enabled: bool) -> bool {
     APP_SERVICES_ENABLED && write_flag(w!("SyncConsentV4"), enabled)
-}
-
-// GitHub update checks carry no journal data. Keep the existing choice for
-// users who previously opted in, independently of the paused APP endpoint.
-pub fn update_checks_enabled() -> bool {
-    setting_flag(w!("SyncConsentV4"))
-        .or_else(|| setting_flag(w!("SyncConsentV3")))
-        .unwrap_or(false)
 }
 
 pub fn save_language(english: bool) -> bool {
