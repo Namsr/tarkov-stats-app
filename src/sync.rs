@@ -13,7 +13,7 @@ use std::{
 const BASE: &str = "https://tarkovstats.ru/api/app/v3";
 const VERSION: u32 = 3;
 const DAY_MS: i64 = 86_400_000;
-const CORRECTION_DAYS: i64 = 30;
+const CORRECTION_DAYS: i64 = 14;
 const MAX_REQUEST: usize = 512 * 1024;
 const MAX_RESPONSE: u64 = 262_144;
 
@@ -134,6 +134,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS share_predating(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS share_days(id TEXT PRIMARY KEY,day INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS share_activity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),day INTEGER NOT NULL);
+        DROP TABLE IF EXISTS share_admission_stop;
         CREATE TABLE IF NOT EXISTS share_local_window(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (400,410)));
         CREATE TABLE IF NOT EXISTS share_blocked(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (409,410)));")?;
     // The superseded v2 sharing draft never shipped to users. Its old consent, keys,
@@ -175,6 +176,107 @@ fn credential(db: &Connection) -> Option<Vec<u8>> {
 }
 fn token(key: &[u8]) -> String {
     format!("{}.{}", hex(&key[..16]), hex(&key[16..48]))
+}
+
+pub(crate) fn valid_privacy_case(case: &str) -> bool {
+    case.len() == 64
+        && case
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivacyPurpose {
+    Review,
+    Correction,
+    Revoke,
+    Erase,
+}
+impl PrivacyPurpose {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Correction => "correction",
+            Self::Revoke => "revoke",
+            Self::Erase => "erase",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivacyVerification {
+    Verified,
+    InvalidCase,
+    MissingCredential,
+    PauseFailed,
+    NotVerified,
+    Expired,
+    Temporary,
+    Unavailable,
+    Failed,
+}
+
+// Separate explicit user action, never invoked by monitor/tick. This proves
+// possession to the private request handler without disclosing the bearer to
+// the maintainer, creating a credential, or resuming statistics sharing.
+pub(crate) fn verify_privacy_case(
+    shared: &Shared,
+    case: &str,
+    purpose: PrivacyPurpose,
+) -> PrivacyVerification {
+    verify_privacy_with(shared, case, purpose, disable, |path, key, body| {
+        start_request(path, key, Some(body))?()
+    })
+}
+
+fn verify_privacy_with(
+    shared: &Shared,
+    case: &str,
+    purpose: PrivacyPurpose,
+    pause: impl FnOnce(&Shared) -> bool,
+    send: impl FnOnce(&str, &str, Value) -> io::Result<Reply>,
+) -> PrivacyVerification {
+    use PrivacyVerification::*;
+    if !valid_privacy_case(case) {
+        return InvalidCase;
+    }
+    // A user explicitly confirming revocation or erasure asks to stop future sharing.
+    // Do so before authenticating the case; keep the existing DPAPI key and
+    // journal. No successful verification is claimed if local pause fails.
+    if matches!(purpose, PrivacyPurpose::Revoke | PrivacyPurpose::Erase) && !pause(shared) {
+        return PauseFailed;
+    }
+    let Some(mut key) = shared
+        .lock()
+        .ok()
+        .and_then(|a| if a.demo { None } else { credential(&a.db) })
+    else {
+        return MissingCredential;
+    };
+    let bearer = token(&key);
+    key.fill(0);
+    // No shared DB/UI lock across network I/O; no retry or state mutation.
+    match send(
+        "privacy/confirm",
+        &bearer,
+        json!({"version": VERSION, "case": case, "purpose": purpose.wire()}),
+    ) {
+        Ok(Reply { code: 204, .. }) => Verified,
+        Ok(Reply {
+            code: 400 | 422, ..
+        }) => InvalidCase,
+        Ok(Reply {
+            code: 401 | 403, ..
+        }) => NotVerified,
+        Ok(Reply { code: 410, .. }) => Expired,
+        Ok(Reply {
+            code: 429 | 503, ..
+        }) => Temporary,
+        Ok(Reply {
+            code: 404 | 405, ..
+        }) => Unavailable,
+        _ => Failed,
+    }
 }
 fn state(db: &Connection) -> rusqlite::Result<u8> {
     db.query_row(
@@ -266,6 +368,10 @@ fn enable_at(shared: &Shared, cutoff: i64) -> bool {
     true
 }
 pub fn disable(shared: &Shared) -> bool {
+    disable_with(shared, windows::save_sync)
+}
+
+fn disable_with(shared: &Shared, save: impl FnOnce(bool) -> bool) -> bool {
     let Ok(mut a) = shared.lock() else {
         return false;
     };
@@ -276,7 +382,7 @@ pub fn disable(shared: &Shared) -> bool {
         return false;
     }
     a.sync = "off";
-    windows::save_sync(false)
+    save(false)
 }
 pub fn effective_enabled(shared: &Shared) -> bool {
     shared
@@ -549,7 +655,7 @@ fn snapshot(db: &mut Connection, key: &[u8], cutoff: i64) -> rusqlite::Result<()
     tx.commit()
 }
 fn expire_local(db: &Connection, today: i64) -> rusqlite::Result<()> {
-    // Match the server's UTC epoch-day contract: exactly today−30 is accepted.
+    // Match the server's UTC epoch-day contract: exactly today−14 is accepted.
     // Avoid transmitting out-of-window reports. Keep a separate local-clock
     // decision from a final server rejection: a corrected clock can make it eligible.
     let tx = db.unchecked_transaction()?;
@@ -599,7 +705,7 @@ fn request_body(path: &str, bearer: &str, body: Option<Value>) -> io::Result<Str
         s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
-    if !matches!(path, "register" | "raids" | "activity")
+    if !matches!(path, "register" | "raids" | "activity" | "privacy/confirm")
         || !bearer.split_once('.').is_some_and(|(id, key)| {
             id.len() == 32 && key.len() == 64 && lowerhex(id) && lowerhex(key)
         })
@@ -608,9 +714,23 @@ fn request_body(path: &str, bearer: &str, body: Option<Value>) -> io::Result<Str
             "invalid endpoint or installation credential",
         ));
     }
-    let body = body
-        .ok_or(io::Error::other("missing JSON payload"))?
-        .to_string();
+    let body = body.ok_or(io::Error::other("missing JSON payload"))?;
+    if path == "privacy/confirm"
+        && !body.as_object().is_some_and(|o| {
+            o.len() == 3
+                && o.get("version").and_then(Value::as_u64) == Some(u64::from(VERSION))
+                && o.get("case")
+                    .and_then(Value::as_str)
+                    .is_some_and(valid_privacy_case)
+                && matches!(
+                    o.get("purpose").and_then(Value::as_str),
+                    Some("review" | "correction" | "revoke" | "erase")
+                )
+        })
+    {
+        return Err(io::Error::other("invalid privacy verification payload"));
+    }
+    let body = body.to_string();
     if body.len() > MAX_REQUEST {
         return Err(io::Error::other("request exceeds allowed size"));
     }
@@ -964,6 +1084,12 @@ fn tick_launch_at<T: FnOnce() -> io::Result<Reply>>(
                 // retry the SAME key; a revoked installation stays revoked.
                 let _ = a.db.execute("UPDATE share_v3 SET registered=0", []);
             }
+            if code == 429 && path == "raids" && batch.len() > 1 {
+                // A receipt quota rejects the entire batch atomically. Keep every
+                // pending revision; after the full server backoff try one at a
+                // time, rather than hammering or discarding queued records.
+                back.single = true;
+            }
             back.attempts = (back.attempts + 1).min(8);
             let mut jitter = [0u8; 1];
             let _ = random(&mut jitter);
@@ -974,6 +1100,7 @@ fn tick_launch_at<T: FnOnce() -> io::Result<Reply>>(
             a.sync = match code {
                 401 | 403 => "auth",
                 404 | 405 => "unavailable",
+                429 | 503 => "limited",
                 _ => "error",
             };
         }
@@ -1709,8 +1836,8 @@ mod tests {
             let mut a = app.lock().unwrap();
             let blob = crypt(&[65; 80], true).unwrap();
             begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
-            add(&a.db, "a-stale", "woods", "2026-11-30T12:00:00Z");
-            add(&a.db, "b-boundary", "customs", "2026-12-01T12:00:00Z");
+            add(&a.db, "a-stale", "woods", "2026-12-16T12:00:00Z");
+            add(&a.db, "b-boundary", "customs", "2026-12-17T12:00:00Z");
             add(&a.db, "c-future", "labs", "2027-01-01T12:00:00Z");
         }
         tick_with(
@@ -1772,6 +1899,97 @@ mod tests {
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0].0, "a-stale");
         }
+    }
+
+    #[test]
+    fn offline_pending_raid_ages_out_at_fourteen_utc_days_before_retry() {
+        let app = test_app();
+        let mut back = Retry::default();
+        let day14 = ms("2026-12-31T12:00:00Z").unwrap().div_euclid(DAY_MS);
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&crypt(&[37; 80], true).unwrap())).unwrap();
+            add(&a.db, "offline", "woods", "2026-12-17T12:00:00Z");
+        }
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |path, _, _| {
+                assert_eq!(path, "register");
+                Ok(|| reply(204))
+            },
+            day14,
+        );
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "raids");
+                assert_eq!(body.unwrap()["raids"].as_array().unwrap().len(), 1);
+                Ok(|| reply(503))
+            },
+            day14,
+        );
+        {
+            let a = app.lock().unwrap();
+            // The late OCR edit must not move this immutable UTC day forward.
+            a.db.execute(
+                "INSERT INTO raid_combat VALUES('offline','{\"victims\":[],\"kills\":0}')",
+                [],
+            )
+            .unwrap();
+        }
+        back.next = None; // machine comes back online after the UTC cutoff
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "activity", "expired raid must not leave the PC");
+                assert_eq!(body.unwrap(), json!({"version":3}));
+                Ok(|| reply(204))
+            },
+            day14 + 1,
+        );
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| -> io::Result<fn() -> io::Result<Reply>> {
+                panic!("expired raid or redundant heartbeat sent")
+            },
+            day14 + 1,
+        );
+        let a = app.lock().unwrap();
+        assert_eq!(a.sync, "expired");
+        assert_eq!(
+            a.db.query_row("SELECT count(*) FROM raids WHERE id='offline'", [], |r| r
+                .get::<_, u32>(
+                0
+            ))
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            a.db.query_row(
+                "SELECT reason FROM share_local_window WHERE id='offline'",
+                [],
+                |r| r.get::<_, u16>(0)
+            )
+            .unwrap(),
+            410
+        );
+        assert_eq!(
+            a.db.query_row(
+                "SELECT acked FROM share_outbox WHERE id='offline'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1920,6 +2138,487 @@ mod tests {
             .is_err()
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_privacy_verification_is_separate_from_consent_and_no_retry_or_new_key() {
+        use PrivacyVerification::*;
+        let app = test_app();
+        let case = "a".repeat(64);
+        let purpose = PrivacyPurpose::Correction;
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |_| panic!("correction must not pause"),
+                |_, _, _| panic!("missing key leaked request")
+            ),
+            MissingCredential
+        );
+        let key = [17; 80];
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&key, true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            a.db.execute("UPDATE share_choice SET state=0", []).unwrap();
+            add(&a.db, "local", "woods", "2026-12-30T06:00:00Z");
+        }
+        let expected = token(&key);
+        let cases = [
+            (204, Verified),
+            (200, Failed),
+            (302, Failed),
+            (401, NotVerified),
+            (410, Expired),
+            (429, Temporary),
+            (503, Temporary),
+            (404, Unavailable),
+        ];
+        for (code, result) in cases {
+            let calls = std::cell::Cell::new(0);
+            let got = verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |_| panic!("correction must not pause"),
+                |path, bearer, body| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(path, "privacy/confirm");
+                    assert_eq!(bearer, expected);
+                    assert_eq!(
+                        body,
+                        json!({"version":3,"case":case,"purpose":"correction"})
+                    );
+                    reply(code)
+                },
+            );
+            assert_eq!(got, result);
+            assert_eq!(calls.get(), 1);
+            let a = app.lock().unwrap();
+            assert_eq!(state(&a.db).unwrap(), 0);
+            assert_eq!(credential(&a.db).unwrap(), key);
+            assert_eq!(
+                a.db.query_row("SELECT registered FROM share_v3", [], |r| r.get::<_, u8>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM share_outbox", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &"A".repeat(64),
+                purpose,
+                |_| panic!("invalid code must not pause"),
+                |_, _, _| panic!("invalid code sent")
+            ),
+            InvalidCase
+        );
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                "bad",
+                purpose,
+                |_| panic!("invalid code must not pause"),
+                |_, _, _| panic!("invalid code sent")
+            ),
+            InvalidCase
+        );
+        assert!(
+            request_body(
+                "privacy/confirm",
+                &expected,
+                Some(json!({"version":3,"case":case,"purpose":"correction"}))
+            )
+            .is_ok()
+        );
+        assert!(
+            request_body(
+                "privacy/confirm",
+                &expected,
+                Some(json!({"version":3,"case":case,"purpose":"review","raids":[]}))
+            )
+            .is_err()
+        );
+        assert!(
+            request_body(
+                "privacy/confirm",
+                &expected,
+                Some(json!({"version":3,"case":case,"purpose":"delete-all"}))
+            )
+            .is_err()
+        );
+        assert!(
+            request_body(
+                "privacy/confirm",
+                &expected,
+                Some(json!({"version":3,"case":"bad"}))
+            )
+            .is_err()
+        );
+        assert!(
+            request_body(
+                "privacy/confirm?secret=x",
+                &expected,
+                Some(json!({"version":3,"case":case,"purpose":"correction"}))
+            )
+            .is_err()
+        );
+        let mut b = Retry::default();
+        tick_with(
+            &app,
+            &mut b,
+            || false,
+            |_, _, _| panic!("verification enabled background sharing"),
+        );
+    }
+
+    #[test]
+    fn explicit_revoke_or_erase_pauses_before_verification_or_sends_nothing() {
+        for (purpose, scope) in [
+            (PrivacyPurpose::Revoke, "revoke"),
+            (PrivacyPurpose::Erase, "erase"),
+        ] {
+            assert_pause_before_privacy_proof(purpose, scope);
+        }
+    }
+
+    fn assert_pause_before_privacy_proof(purpose: PrivacyPurpose, scope: &str) {
+        let app = test_app();
+        let key = [73; 80];
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&key, true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "local", "woods", "2026-12-30T06:00:00Z");
+        }
+        let case = "f".repeat(64);
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |s| disable_with(s, |enabled| {
+                    assert!(!enabled);
+                    false
+                }),
+                |_, _, _| panic!("pause failed but sent verification")
+            ),
+            PrivacyVerification::PauseFailed
+        );
+        // A transient registry failure must still persist DB-off. The app
+        // does not claim verification; a recovered stale on preference
+        // cannot restart uploads.
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(state(&a.db).unwrap(), 0);
+            assert!(!effective(&a.db, true));
+            a.db.execute("UPDATE share_choice SET state=1", []).unwrap();
+            assert!(!effective(&a.db, false));
+        }
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |shared| disable_with(shared, |enabled| {
+                    assert!(!enabled);
+                    true
+                }),
+                |path, bearer, body| {
+                    let a = app.lock().unwrap();
+                    assert_eq!(state(&a.db).unwrap(), 0);
+                    assert_eq!(path, "privacy/confirm");
+                    assert_eq!(bearer, token(&key));
+                    assert_eq!(body, json!({"version":3,"case":case,"purpose":scope}));
+                    reply(204)
+                }
+            ),
+            PrivacyVerification::Verified
+        );
+        let a = app.lock().unwrap();
+        assert_eq!(state(&a.db).unwrap(), 0);
+        assert_eq!(credential(&a.db).unwrap(), key);
+        assert_eq!(
+            a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn erase_proof_is_scoped_and_never_implicitly_erases_or_restarts() {
+        use PrivacyVerification::*;
+        let app = test_app();
+        let key = [93; 80];
+        let case = "e".repeat(64);
+        let purpose = PrivacyPurpose::Erase;
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |s| disable_with(s, |_| true),
+                |_, _, _| panic!("missing key sent request")
+            ),
+            MissingCredential
+        );
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&key, true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "local", "woods", "2026-12-30T06:00:00Z");
+        }
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                "bad",
+                purpose,
+                |_| panic!("invalid case paused"),
+                |_, _, _| panic!("invalid case sent")
+            ),
+            InvalidCase
+        );
+        for (code, expected) in [
+            (200, Failed),
+            (410, Expired),
+            (429, Temporary),
+            (503, Temporary),
+            (204, Verified),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let result = verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |s| {
+                    disable_with(s, |enabled| {
+                        assert!(!enabled);
+                        true
+                    })
+                },
+                |path, bearer, body| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(state(&app.lock().unwrap().db).unwrap(), 0);
+                    assert_eq!(path, "privacy/confirm");
+                    assert_eq!(bearer, token(&key));
+                    assert_eq!(body, json!({"version":3,"case":case,"purpose":"erase"}));
+                    assert!(request_body(path, bearer, Some(body)).is_ok());
+                    reply(code)
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(calls.get(), 1);
+        }
+        assert!(!effective_enabled(&app));
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(credential(&a.db).unwrap(), key);
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+        }
+        let mut back = Retry::default();
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| panic!("erase verification resumed sharing"),
+        );
+    }
+
+    #[test]
+    fn registration_capacity_retries_same_key_and_clears_only_obsolete_draft_stop() {
+        let app = test_app();
+        let key = [29; 80];
+        let blob = crypt(&key, true).unwrap();
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "first", "woods", "2026-12-30T06:00:00Z");
+            // Simulate the unreleased fixed-enrollment pilot draft. Upgrading
+            // removes its obsolete stop, without touching permission or data.
+            a.db.execute_batch("CREATE TABLE share_admission_stop(singleton INTEGER PRIMARY KEY); INSERT INTO share_admission_stop VALUES(1);").unwrap();
+            schema(&a.db).unwrap();
+            assert!(!a.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='share_admission_stop')",[], |r|r.get::<_,bool>(0)).unwrap());
+            assert_eq!(state(&a.db).unwrap(), 1);
+            assert_eq!(credential(&a.db).unwrap(), key);
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+        }
+        let mut back = Retry::default();
+        for (code, delay) in [(429, 3600), (503, 120), (409, 60)] {
+            if back.next.is_some() {
+                tick_with(
+                    &app,
+                    &mut back,
+                    || true,
+                    |_, _, _| panic!("retry before server delay"),
+                );
+            }
+            back.next = None; // test advances past backoff
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, bearer, body| {
+                    assert_eq!(path, "register");
+                    assert_eq!(bearer, token(&key));
+                    assert_eq!(body.unwrap(), json!({"version":3}));
+                    Ok(Reply {
+                        code,
+                        retry: Some(delay),
+                    })
+                },
+            );
+            assert!(back.next.unwrap() > Instant::now() + Duration::from_secs(delay - 1));
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, if code == 409 { "error" } else { "limited" });
+            assert!(
+                !a.db
+                    .query_row("SELECT registered FROM share_v3", [], |r| r
+                        .get::<_, bool>(0))
+                    .unwrap()
+            );
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM share_outbox WHERE acked=0", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+        }
+        back.next = None;
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, bearer, _| {
+                assert_eq!(path, "register");
+                assert_eq!(bearer, token(&key));
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut back,
+            || true,
+            |path, bearer, body| {
+                assert_eq!(path, "raids");
+                assert_eq!(bearer, token(&key));
+                assert_eq!(body.unwrap()["raids"].as_array().unwrap().len(), 1);
+                reply(204)
+            },
+        );
+        assert_eq!(credential(&app.lock().unwrap().db).unwrap(), key);
+    }
+
+    #[test]
+    fn receipt_backpressure_keeps_both_raids_unacked_and_honors_server_delay() {
+        let app = test_app();
+        let blob = crypt(&[42; 80], true).unwrap();
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "first", "woods", "2026-12-30T06:00:00Z");
+            add(&a.db, "second", "woods", "2026-12-30T06:30:00Z");
+        }
+        let mut b = Retry::default();
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |path, _, _| {
+                assert_eq!(path, "register");
+                reply(204)
+            },
+        );
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "raids");
+                assert_eq!(body.unwrap()["raids"].as_array().unwrap().len(), 2);
+                Ok(Reply {
+                    code: 429,
+                    retry: Some(3600),
+                })
+            },
+        );
+        assert!(b.single);
+        assert!(b.next.unwrap() > Instant::now() + Duration::from_secs(3599));
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, "limited");
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM share_outbox WHERE acked=0", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                2
+            );
+        }
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |_, _, _| panic!("retry before server delay"),
+        );
+        b.next = None; // time advances in this test
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "raids");
+                assert_eq!(body.unwrap()["raids"].as_array().unwrap().len(), 1);
+                Ok(Reply {
+                    code: 503,
+                    retry: Some(120),
+                })
+            },
+        );
+        assert!(b.single);
+        assert!(b.next.unwrap() > Instant::now() + Duration::from_secs(119));
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, "limited");
+            assert_eq!(
+                a.db.query_row("SELECT count(*) FROM share_outbox WHERE acked=0", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                2
+            );
+        }
+        b.next = None;
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |_, _, body| {
+                assert_eq!(body.unwrap()["raids"].as_array().unwrap().len(), 1);
+                reply(204)
+            },
+        );
+        assert_eq!(
+            app.lock()
+                .unwrap()
+                .db
+                .query_row("SELECT count(*) FROM share_outbox WHERE acked=0", [], |r| r
+                    .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
