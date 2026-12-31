@@ -8,7 +8,7 @@
 
 ![Preview frame from the Tarkov Stats product tour](docs/screenshots/promo-preview.jpg)
 
-*Preview of the 23-second product tour, recorded with the actual v0.6.0 app in demo mode. The full video will be added to the release assets when it is published.*
+*Preview of the 23-second product tour, recorded with the actual v0.6.0 app in demo mode.*
 
 ## What is Tarkov Stats?
 
@@ -44,9 +44,13 @@ The app and installer support English and Russian. These screenshots use synthet
 
 ## Get the app
 
-See [published versions and release notes](https://github.com/Namsr/tarkov-stats-app/releases). Features shown here describe the current source; older downloads may behave differently.
+Go to [Releases](https://github.com/Namsr/tarkov-stats-app/releases), open a published version and download **`TarkovStatsSetup.exe`** for 64-bit Windows 10 or 11.
 
-On 64-bit Windows 10 or 11, install `TarkovStatsSetup.exe`, confirm the Tarkov Logs folder and play normally. A fresh journal starts with new raids.
+![GitHub release Assets: installer and checksum](docs/screenshots/release-assets.png)
+
+*Assets shown from the private v0.6.1 test draft for illustration; published versions may differ.*
+
+Confirm the Tarkov Logs folder during setup. A fresh journal starts with new raids.
 
 <details>
 <summary>Build from source</summary>
