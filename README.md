@@ -6,7 +6,7 @@
 
 ## See it in action
 
-![Preview frame from the Tarkov Stats product tour](docs/screenshots/promo-preview.jpg)
+![Tarkov Stats product tour - Track your progress](docs/screenshots/promo-preview.jpg)
 
 *Preview of the 23-second product tour, recorded with the actual v0.6.0 app in demo mode.*
 
