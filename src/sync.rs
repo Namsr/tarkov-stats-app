@@ -222,13 +222,9 @@ pub(crate) fn verify_privacy_case(
     case: &str,
     purpose: PrivacyPurpose,
 ) -> PrivacyVerification {
-    verify_privacy_with(
-        shared,
-        case,
-        purpose,
-        |s| !effective_enabled(s) || disable(s),
-        |path, key, body| start_request(path, key, Some(body))?(),
-    )
+    verify_privacy_with(shared, case, purpose, disable, |path, key, body| {
+        start_request(path, key, Some(body))?()
+    })
 }
 
 fn verify_privacy_with(
@@ -370,6 +366,10 @@ fn enable_at(shared: &Shared, cutoff: i64) -> bool {
     true
 }
 pub fn disable(shared: &Shared) -> bool {
+    disable_with(shared, windows::save_sync)
+}
+
+fn disable_with(shared: &Shared, save: impl FnOnce(bool) -> bool) -> bool {
     let Ok(mut a) = shared.lock() else {
         return false;
     };
@@ -380,7 +380,7 @@ pub fn disable(shared: &Shared) -> bool {
         return false;
     }
     a.sync = "off";
-    windows::save_sync(false)
+    save(false)
 }
 pub fn effective_enabled(shared: &Shared) -> bool {
     shared
@@ -2235,21 +2235,33 @@ mod tests {
                 &app,
                 &case,
                 PrivacyPurpose::Revoke,
-                |_| false,
+                |s| disable_with(s, |enabled| {
+                    assert!(!enabled);
+                    false
+                }),
                 |_, _, _| panic!("pause failed but sent verification")
             ),
             PrivacyVerification::PauseFailed
         );
-        assert_eq!(state(&app.lock().unwrap().db).unwrap(), 1);
+        // A transient registry failure must still persist DB-off. The app
+        // does not claim verification; a recovered stale on preference
+        // cannot restart uploads.
+        {
+            let a = app.lock().unwrap();
+            assert_eq!(state(&a.db).unwrap(), 0);
+            assert!(!effective(&a.db, true));
+            a.db.execute("UPDATE share_choice SET state=1", []).unwrap();
+            assert!(!effective(&a.db, false));
+        }
         assert_eq!(
             verify_privacy_with(
                 &app,
                 &case,
                 PrivacyPurpose::Revoke,
-                |shared| {
-                    let a = shared.lock().unwrap();
-                    a.db.execute("UPDATE share_choice SET state=0", []).is_ok()
-                },
+                |shared| disable_with(shared, |enabled| {
+                    assert!(!enabled);
+                    true
+                }),
                 |path, bearer, body| {
                     let a = app.lock().unwrap();
                     assert_eq!(state(&a.db).unwrap(), 0);
