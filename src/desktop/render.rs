@@ -221,8 +221,9 @@ impl Canvas {
         unsafe {
             let mut slot = surface.buffer.borrow_mut();
             if slot.as_ref().is_none_or(|b| b.w < w || b.h < h) {
-                let bw = slot.as_ref().map_or(w, |b| b.w.max(w));
-                let bh = slot.as_ref().map_or(h, |b| b.h.max(h));
+                let reserve = |n: i32| n.saturating_add(63) / 64 * 64;
+                let bw = slot.as_ref().map_or(reserve(w), |b| b.w.max(reserve(w)));
+                let bh = slot.as_ref().map_or(reserve(h), |b| b.h.max(reserve(h)));
                 let buffer = Buffer::allocate(dc, bw, bh)?;
                 let bounds = F::RECT {
                     left: 0,
