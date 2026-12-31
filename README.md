@@ -35,7 +35,7 @@ The highest measured process CPU reading in four 15-second idle samples was **0.
 
 ## Data and privacy
 
-Your journal is stored on your PC under `%LOCALAPPDATA%\TarkovStatsApp`. No account is needed. Published 0.6.1 does not upload raids. The 0.6.2 candidate can contribute new raids to community statistics only after your explicit agreement. Account sign-in and online leaderboards remain disabled. Raid screen images are not saved by default. Automatic GitHub update checks are enabled by default and have their own switch; downloading and installing an update is your choice.
+Your journal is stored on your PC under `%LOCALAPPDATA%\TarkovStatsApp`. No account is needed. Published 0.6.1 does not upload raids. The 0.6.2 candidate can contribute new raid and daily app activity statistics only after your explicit agreement; production sharing remains disabled pending server verification. Account sign-in and online leaderboards remain disabled. Raid screen images are not saved by default. Automatic GitHub update checks are enabled by default and have their own switch; downloading and installing an update is your choice.
 
 Read the [privacy notice](PRIVACY.md) for what is recorded and how to keep or delete local data.
 
