@@ -1,0 +1,435 @@
+"""Disposable GitHub-hosted Windows only. No package artifacts or user data."""
+import ctypes as C
+from ctypes import wintypes as W
+from datetime import datetime, timedelta, timezone
+import hashlib, json, os, re, shutil, socketserver, sqlite3, ssl, subprocess, tempfile, threading, time, winreg
+from pathlib import Path
+
+assert os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+assert not any(k in os.environ for k in ('GH_TOKEN','GITHUB_TOKEN','TARKOV_STATS_APP_TOKEN'))
+case=os.environ['QA_CASE']
+assert case in {'upgrade-standard','upgrade-separate','confirm','decline'}
+root=Path(tempfile.mkdtemp(prefix='TarkovStatsSynthetic062-',dir=os.environ['RUNNER_TEMP']))
+candidate=Path(os.environ['RUNNER_TEMP'])/'candidate-062'
+next_dir=Path(os.environ['RUNNER_TEMP'])/'synthetic-next-063'
+upgrade=case.startswith('upgrade-')
+app=Path(os.environ['LOCALAPPDATA'])/'Programs'/'Tarkov Stats' if case!='upgrade-separate' else root/'installed app'
+data=Path(os.environ['LOCALAPPDATA'])/'TarkovStatsApp'
+assert not app.exists() and not data.exists(),'Refuse nonempty installation/profile'
+logs=root/'game'/'Logs';logs.mkdir(parents=True)
+marker=logs/'qa-original-log.txt';marker.write_bytes(b'Synthetic disposable test log; keep unchanged.\n')
+exe=app/'tarkov-stats-app.exe'
+system_curl=Path(os.environ['SystemRoot'])/'System32'/'curl.exe'
+HK=winreg.HKEY_CURRENT_USER
+KEY=r'Software\TarkovStatsApp'
+UNINST=r'Software\Microsoft\Windows\CurrentVersion\Uninstall\TarkovStatsApp_is1'
+SETUP='TarkovStatsSetup.exe'
+V6='AggregateExchangeV6'
+OLD_SHA='ff9c2a1c51acc3188dfa885a2974cacb99a3d2333a7d97322d531a3850292cb1'
+OLD_EXE_SHA='52b95a6c88bdb714426d2a434a262767b62ac06eb9493443205e4712f8de37f5'
+LATE_URL='https://github.com/Namsr/tarkov-stats-app/releases/download/v0.6.3/TarkovStatsSetup.exe'
+API='https://api.github.com/repos/Namsr/tarkov-stats-app/releases/latest'
+API_PATH='/repos/Namsr/tarkov-stats-app/releases/latest'
+NEXT_PATH='/Namsr/tarkov-stats-app/releases/download/v0.6.3/TarkovStatsSetup.exe'
+source=Path('source').resolve()
+assert subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()==os.environ['APP_REVISION']
+assert subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD^{tree}'],text=True).strip()==os.environ['APP_TREE']
+assert not subprocess.check_output(['git','-C',str(source),'status','--porcelain'],text=True).strip()
+def digest(path):
+    sha=hashlib.sha256()
+    with open(path,'rb') as f:
+        for chunk in iter(lambda:f.read(1048576),b''):sha.update(chunk)
+    return sha.hexdigest()
+def reg(key,name,missing=None):
+    try:
+        with winreg.OpenKey(HK,key) as k:return winreg.QueryValueEx(k,name)[0]
+    except FileNotFoundError:return missing
+def set_flags(flags):
+    with winreg.OpenKey(HK,KEY,0,winreg.KEY_SET_VALUE) as k:
+        for name,value in flags.items(): winreg.SetValueEx(k,name,0,winreg.REG_DWORD,value)
+try:
+    with winreg.OpenKey(HK,KEY):raise AssertionError('Refuse existing registry key')
+except FileNotFoundError:pass
+
+candidate_setup=candidate/SETUP
+candidate_sha=digest(candidate_setup)
+candidate_binary=digest(candidate/'tarkov-stats-app.exe')
+next_setup=next_dir/SETUP
+next_sha=digest(next_setup) if upgrade else None
+next_binary=digest(next_dir/'tarkov-stats-app.exe') if upgrade else None
+log_hash=digest(marker)
+old=root/'old-061.exe'
+if upgrade:
+    subprocess.run([str(system_curl),'-q','--silent','--fail','--location','--max-redirs','4','--proto','=https','--proto-redir','=https',
+                     '--max-time','90','--max-filesize','6000000','--output',str(old),
+                     'https://github.com/Namsr/tarkov-stats-app/releases/download/v0.6.1/TarkovStatsSetup.exe'],check=True,timeout=100)
+    assert digest(old)==OLD_SHA
+    print('PASS downloaded official 0.6.1 with pinned hash.',flush=True)
+
+# The case never forwards traffic. CONNECT terminates in an ephemeral, locally
+# trusted QA TLS endpoint in this hosted VM, not production or any external host.
+openssl=shutil.which('openssl.exe') or r'C:\Program Files\Git\usr\bin\openssl.exe'
+assert Path(openssl).is_file()
+ca_cert=root/'qa-ca.pem';ca_key=root/'qa-ca-key.pem';leaf_cert=root/'qa-leaf.pem';leaf_key=root/'qa-leaf-key.pem';csr=root/'qa-leaf.csr'
+def openssl_run(args):
+    p=subprocess.run([openssl,*args],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=40)
+    assert p.returncode==0,'Ephemeral TLS certificate generation failed'
+openssl_run(['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-sha256','-subj','/CN=Tarkov Stats Disposable QA',
+             '-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign',
+             '-keyout',str(ca_key),'-out',str(ca_cert)])
+openssl_run(['req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=api.github.com','-keyout',str(leaf_key),'-out',str(csr)])
+ext=root/'leaf-ext.txt'
+ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:api.github.com,DNS:github.com,DNS:tarkovstats.ru\n',encoding='ascii')
+openssl_run(['x509','-req','-in',str(csr),'-CA',str(ca_cert),'-CAkey',str(ca_key),'-CAcreateserial','-days','1','-sha256','-extfile',str(ext),'-out',str(leaf_cert)])
+thumb=hashlib.sha1(ssl.PEM_cert_to_DER_cert(ca_cert.read_text(encoding='ascii'))).hexdigest()
+
+class Mock:
+    def __init__(self):
+        self.lock=threading.Lock();self.app_requests=[];self.packets=[];self.errors=[];self.known={};self.downloads=0
+        self.meta={'tag_name':'v0.6.3' if upgrade else 'v0.6.1','draft':False,'prerelease':False,'assets':[]}
+        if upgrade:self.meta['assets']=[{'name':SETUP,'size':next_setup.stat().st_size,'digest':'sha256:'+next_sha,'browser_download_url':LATE_URL,'state':'uploaded'}]
+    def counts(self):
+        with self.lock:return list(self.app_requests),list(self.packets),self.downloads,list(self.errors)
+mock=Mock()
+tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.minimum_version=ssl.TLSVersion.TLSv1_2
+tls.load_cert_chain(str(leaf_cert),str(leaf_key))
+def http_read(conn,body=True):
+    f=conn.makefile('rb')
+    try:
+        line=f.readline(8192)
+        assert line.endswith(b'\r\n')
+        parts=line.decode('ascii').strip().split(' ')
+        assert len(parts)==3
+        headers={}
+        total=len(line)
+        for _ in range(100):
+            line=f.readline(8192);total+=len(line);assert total<32768 and line
+            if line==b'\r\n':break
+            key,sep,val=line.partition(b':');assert sep
+            headers[key.decode('ascii').lower()]=val.decode('latin1').strip()
+        else:raise AssertionError('header count')
+        n=int(headers.get('content-length','0'))
+        assert 0<=n<=524288
+        data=f.read(n) if body else b''
+        if body:assert len(data)==n
+        return parts,headers,data
+    finally:f.close()
+def response(conn,status,data=b'',content='application/json',stream=False):
+    code={200:'OK',204:'No Content',400:'Bad Request',401:'Unauthorized',404:'Not Found',422:'Invalid',502:'Bad Gateway'}[status]
+    size=data.stat().st_size if stream else len(data)
+    conn.sendall(f'HTTP/1.1 {status} {code}\r\nContent-Length: {size}\r\nContent-Type: {content}\r\nConnection: close\r\n\r\n'.encode('ascii'))
+    if stream:
+        with open(data,'rb') as f:
+            while True:
+                block=f.read(32768)
+                if not block:break
+                conn.sendall(block);time.sleep(.035)
+    elif data:conn.sendall(data)
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        s=self.request;s.settimeout(35)
+        try:
+            parts,_,_=http_read(s,False);method,target,_=parts
+            if method!='CONNECT' or target.lower() not in {'api.github.com:443','github.com:443','tarkovstats.ru:443'}:
+                response(s,502);return
+            s.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            with tls.wrap_socket(s,server_side=True) as secure:
+                parts,headers,body=http_read(secure);method,path,_=parts
+                host=target.split(':')[0].lower()
+                if host=='api.github.com' and method=='GET' and path==API_PATH:
+                    response(secure,200,json.dumps(mock.meta,separators=(',',':')).encode());return
+                if host=='github.com' and method=='GET' and path==NEXT_PATH and upgrade:
+                    with mock.lock:mock.downloads+=1
+                    response(secure,200,next_setup,content='application/octet-stream',stream=True);return
+                if host=='tarkovstats.ru' and method=='POST' and path in {'/api/app/v3/register','/api/app/v3/raids','/api/app/v3/activity'}:
+                    token=headers.get('authorization','');match=re.fullmatch(r'Bearer ([0-9a-f]{32})\.([0-9a-f]{64})',token)
+                    assert match and headers.get('content-type','')=='application/json'
+                    payload=json.loads(body);assert payload['version']==3
+                    assert not any(x in body for x in [b'PRIVATE_SYNTHETIC',b'qa-old',b'qa-new',b'started_at',b'ended_at',b'nickname',b'raw_ocr'])
+                    kind=path.rsplit('/',1)[1]
+                    with mock.lock:
+                        ident,secret=match.groups()
+                        mock.app_requests.append(kind)
+                        if kind=='register':
+                            assert set(payload)=={'version'}
+                            if ident in mock.known:assert mock.known[ident]==secret
+                            mock.known[ident]=secret
+                        else:
+                            assert mock.known.get(ident)==secret
+                            if kind=='activity':assert set(payload)=={'version'}
+                            else:
+                                assert set(payload)=={'version','raids'} and 1<=len(payload['raids'])<=25
+                                for raid in payload['raids']:
+                                    assert re.fullmatch('[0-9a-f]{64}',raid['id']) and raid['revision']>=1
+                                    assert raid['quality']['app']==[0,6,2]
+                                    mock.packets.append(raid)
+                    response(secure,204);return
+                response(secure,404)
+        except (BrokenPipeError,ConnectionResetError):
+            return
+        except Exception as e:
+            # Do not log request content, tokens, certificate keys or full paths.
+            with mock.lock:mock.errors.append(type(e).__name__)
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address=True
+    daemon_threads=True
+server=Server(('127.0.0.1',0),Handler)
+threading.Thread(target=server.serve_forever,daemon=True).start()
+proxy=f'http://127.0.0.1:{server.server_address[1]}'
+env={k:v for k,v in os.environ.items() if not any(t in k.upper() for t in ('TOKEN','PASSWORD','PROXY','SSLKEYLOG','CURL_CA_BUNDLE','SSL_CERT_FILE','SSL_CERT_DIR'))}
+env['HTTPS_PROXY']=proxy;env['HTTP_PROXY']=proxy;env['NO_PROXY']=''
+cert_installed=False;fw_name='TarkovStats-Synthetic-QA-Curl'
+def ps(code):
+    p=subprocess.run(['pwsh','-NoProfile','-NonInteractive','-Command',code],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+    assert p.returncode==0,'Disposable firewall setup failed'
+def blocked_app_setup():
+    global cert_installed
+    subprocess.run(['certutil.exe','-f','-user','-addstore','Root',str(ca_cert)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=40)
+    cert_installed=True
+    # Block the exact system curl binary's non-loopback routes on this disposable
+    # VM. Only this process-scoped proxy can serve synthetic HTTPS; no hosts/DNS changes.
+    ps("$ErrorActionPreference='Stop'; New-NetFirewallRule -DisplayName '"+fw_name+"' -Direction Outbound -Action Block -Program '"+str(system_curl)+"' -RemoteAddress @('0.0.0.0/2','64.0.0.0/3','96.0.0.0/4','112.0.0.0/5','120.0.0.0/6','124.0.0.0/7','126.0.0.0/8','128.0.0.0/1','::/0') -Profile Any | Out-Null")
+    out=subprocess.check_output([str(system_curl),'-q','--silent','--show-error','--fail','--proto','=https','--max-time','15',API],env=env,timeout=25)
+    assert json.loads(out)==mock.meta,'HTTPS endpoint not locally trusted/served'
+    print('PASS exact system curl verified local synthetic HTTPS using ephemeral runner-only CA (no insecure flags).',flush=True)
+
+u=C.WinDLL('user32',use_last_error=True); k=C.WinDLL('kernel32',use_last_error=True)
+CB=C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+u.EnumWindows.argtypes=(CB,W.LPARAM);u.EnumChildWindows.argtypes=(W.HWND,CB,W.LPARAM)
+u.GetWindowThreadProcessId.argtypes=(W.HWND,C.POINTER(W.DWORD));u.GetDlgCtrlID.argtypes=(W.HWND,)
+u.GetClassNameW.argtypes=(W.HWND,W.LPWSTR,C.c_int)
+u.GetWindowTextW.argtypes=(W.HWND,W.LPWSTR,C.c_int)
+u.IsWindowVisible.argtypes=(W.HWND,);u.IsWindowEnabled.argtypes=(W.HWND,)
+u.PostMessageW.argtypes=(W.HWND,W.UINT,W.WPARAM,W.LPARAM)
+u.SendMessageTimeoutW.argtypes=(W.HWND,W.UINT,W.WPARAM,W.LPARAM,W.UINT,W.UINT,C.POINTER(C.c_size_t));u.SendMessageTimeoutW.restype=W.LPARAM
+k.OpenProcess.argtypes=(W.DWORD,W.BOOL,W.DWORD);k.OpenProcess.restype=W.HANDLE
+k.QueryFullProcessImageNameW.argtypes=(W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD));k.CloseHandle.argtypes=(W.HANDLE,)
+def windows(top=None):
+    vals=[]
+    @CB
+    def callback(w,l):vals.append(w);return True
+    if top:u.EnumChildWindows(top,callback,0)
+    else:u.EnumWindows(callback,0)
+    return vals
+def pid(h):
+    value=W.DWORD();u.GetWindowThreadProcessId(h,C.byref(value));return value.value
+def classname(h):
+    b=C.create_unicode_buffer(256);u.GetClassNameW(h,b,len(b));return b.value
+def title(h):
+    b=C.create_unicode_buffer(300);u.GetWindowTextW(h,b,len(b));return b.value
+def label(h):
+    b=C.create_unicode_buffer(300);result=C.c_size_t()
+    u.SendMessageTimeoutW(h,0x0d,len(b),C.addressof(b),2,200,C.byref(result));return b.value
+def processpath(p):
+    handle=k.OpenProcess(0x1000,False,p)
+    if not handle:return None
+    try:
+        b=C.create_unicode_buffer(32768);n=W.DWORD(len(b))
+        return Path(b.value) if k.QueryFullProcessImageNameW(handle,0,b,C.byref(n)) else None
+    finally:k.CloseHandle(handle)
+def wait(fn,seconds,description):
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        res=fn()
+        if res:return res
+        time.sleep(.025)
+    raise AssertionError('Timed out: '+description)
+
+
+
+def checkbox(h):
+    value=C.c_size_t()
+    assert u.SendMessageTimeoutW(h,0xF0,0,0,2,500,C.byref(value))
+    return value.value
+def click(h):
+    assert u.PostMessageW(h,0xF5,0,0)
+def control(h,id):
+    return next((c for c in windows(h) if u.GetDlgCtrlID(c)==id and u.IsWindowVisible(c)),None)
+def app_windows():
+    return [w for w in windows() if classname(w)=='TarkovStatsJournalV3' and u.IsWindowVisible(w) and processpath(pid(w))==exe]
+def ensure_app():
+    matches=app_windows()
+    if matches:return matches[0]
+    subprocess.Popen([str(exe),'--logs',str(logs),'--lang','en'],cwd=app,env=env)
+    return wait(lambda:app_windows()[0] if app_windows() else None,45,'native app window')
+def read_long(h):
+    result=C.c_size_t();assert u.SendMessageTimeoutW(h,0xE,0,0,2,1000,C.byref(result));n=result.value
+    b=C.create_unicode_buffer(n+1);assert u.SendMessageTimeoutW(h,0xD,n+1,C.addressof(b),2,2000,C.byref(result));assert result.value==n
+    return b.value
+def policy_check(w):
+    buttons=[c for c in windows(w) if u.IsWindowVisible(c) and 'Privacy notice' in label(c)]
+    assert len(buttons)==1
+    click(buttons[0])
+    h=wait(lambda:next((h for h in windows() if h!=w and u.IsWindowVisible(h) and 'Privacy notice' in title(h)),None),15,'offline privacy modal')
+    memo=wait(lambda:next((c for c in windows(h) if u.IsWindowVisible(c) and 'Memo' in classname(c)),None),10,'privacy text')
+    text=read_long(memo);src=(source/'PRIVACY.md').read_text(encoding='utf-8')
+    expected=src[:src.index('## Русский')].replace('**','').replace('## ','').replace('# ','')
+    norm=lambda x:x.replace('\r\n','\n').rstrip()
+    assert norm(text)==norm(expected)
+    assert reg(KEY,V6,None) is None,'reading privacy policy granted consent'
+    close=next(c for c in windows(h) if u.IsWindowVisible(c) and label(c).strip()=='Close')
+    click(close);wait(lambda:not u.IsWindowVisible(h),10,'privacy dialog close')
+    print('PASS exact embedded English privacy notice available before consent, no registration choice written.',flush=True)
+def setup_interactive(allow):
+    p=subprocess.Popen([str(candidate_setup),'/SP-','/LANG=english','/DIR='+str(app),'/LOGSPATH='+str(logs),'/MERGETASKS=!watchgame','/NORESTART','/SUPPRESSMSGBOXES'],cwd=root,env=env)
+    reviewed=False;deadline=time.monotonic()+120
+    while p.poll() is None and time.monotonic()<deadline:
+        roots=[w for w in windows() if classname(w)=='TWizardForm' and u.IsWindowVisible(w) and 'Tarkov Stats' in title(w)]
+        if roots:
+            w=roots[0];children=windows(w)
+            boxes=[c for c in children if u.IsWindowVisible(c) and 'CheckBox' in classname(c) and 'Share raid and activity statistics' in label(c)]
+            if boxes and not reviewed:
+                share=boxes[0];assert checkbox(share)==1
+                policy_check(w)
+                recognition=[c for c in children if u.IsWindowVisible(c) and 'CheckBox' in classname(c) and 'Read raid data' in label(c)]
+                assert len(recognition)==1
+                if checkbox(recognition[0]):click(recognition[0]);wait(lambda:checkbox(recognition[0])==0,5,'OCR disabled in synthetic setup')
+                if not allow:click(share);wait(lambda:checkbox(share)==0,5,'sharing declined')
+                assert checkbox(share)==int(allow)
+                assert reg(KEY,V6,None) is None
+                reviewed=True
+                print('PASS actual installer choice before Next:', 'checked' if allow else 'unchecked',flush=True)
+            nxt=[c for c in children if u.IsWindowVisible(c) and u.IsWindowEnabled(c) and 'Button' in classname(c) and label(c).replace('&','').strip() in {'Next','Next >','Install','Finish'}]
+            if nxt:
+                click(nxt[0]);time.sleep(.25)
+        time.sleep(.15)
+    assert reviewed,'never saw actual consent page'
+    assert p.wait(timeout=30)==0,'interactive installer failed'
+    assert reg(UNINST,'DisplayVersion')=='0.6.2'
+    value=reg(KEY,V6,None);assert isinstance(value,str),value
+    assert (value=='on' or value.startswith('accept:')) if allow else value in ('off','decline')
+    print('PASS actual candidate installed, explicit choice persisted.',flush=True)
+def seed_row(id,age_seconds,combat=True):
+    start=datetime.now(timezone.utc)-timedelta(seconds=age_seconds)
+    end=start+timedelta(minutes=12)
+    with sqlite3.connect(data/'journal.db',timeout=15) as db:
+        db.execute('pragma busy_timeout=10000')
+        db.execute('insert into raids(id,map,started_at,ended_at,reconnects,fast_reconnects) values(?,?,?,?,?,?)',
+                   (id,'woods',start.isoformat(),end.isoformat(),0,0))
+        if combat:
+            db.execute('insert into raid_combat(id,data) values(?,?)',(id,json.dumps({'victims':[],'kills':0,'killer':'PRIVATE_SYNTHETIC'})))
+            db.execute('insert into raid_screen(id,role,seconds) values(?,?,?)',(id,'pmc',720))
+            db.execute('insert into raid_metrics(id,mode,reconnects) values(?,?,?)',(id,'Regular',0))
+            db.execute('insert into outcomes(id,outcome) values(?,?)',(id,'survived'))
+query='select id,map,started_at,ended_at,reconnects,fast_reconnects from raids order by id'
+def journal_rows():
+    with sqlite3.connect((data/'journal.db').as_uri()+'?mode=ro',uri=True,timeout=15) as db:
+        assert db.execute('pragma integrity_check').fetchone()==('ok',)
+        return db.execute(query).fetchall()
+def sharing_state():
+    with sqlite3.connect((data/'journal.db').as_uri()+'?mode=ro',uri=True,timeout=10) as db:return db.execute('select state from share_choice').fetchone()[0]
+def settings_switch(h):
+    button=wait(lambda:control(h,108),10,'Settings button')
+    click(button)
+    return wait(lambda:control(h,112),10,'native sharing checkbox')
+def stop_apps():
+    # The fixture user and path are unique on this disposable VM. Close all exact
+    # installed fixture processes (including a hidden/tray instance), not by name alone.
+    path=str(exe).replace("'","''")
+    code=("Get-CimInstance Win32_Process -Filter \"Name='tarkov-stats-app.exe'\" | "
+          "Where-Object { $_.ExecutablePath -eq '"+path+"' } | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+    subprocess.run(['pwsh','-NoProfile','-NonInteractive','-Command',code],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+def assert_no_app_requests():
+    req,pack,_,err=mock.counts();assert not req and not pack and not err,(req,err)
+
+def upgrade_case():
+    subprocess.run([str(old),'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/LANG=english','/DIR='+str(app),'/LOGSPATH='+str(logs),'/MERGETASKS=!watchgame'],check=True,cwd=root,env=env,timeout=140)
+    assert reg(UNINST,'DisplayVersion')=='0.6.1' and digest(exe)==OLD_EXE_SHA
+    set_flags({'SyncEnabled':1,'SyncConsentV3':1,'CleanupEnabled':0,'SaveRaidScreens':0,'RaidOCR':0,'CombatOCR':0,'WatchGame':0,'AutoUpdateChecks':1})
+    seed_row('qa-old',86400)
+    names=['LogsPath','SyncEnabled','SyncConsentV3','CleanupEnabled','SaveRaidScreens','RaidOCR','CombatOCR','WatchGame','AutoUpdateChecks']
+    saved={n:reg(KEY,n) for n in names};rows=journal_rows();assert len(rows)==1
+    assert reg(KEY,V6,None) is None
+    subprocess.run([str(candidate_setup),'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/APPUPDATE=1','/LANG=english','/DIR='+str(app),'/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS'],check=True,cwd=root,env=env,timeout=140)
+    assert reg(UNINST,'DisplayVersion')=='0.6.2' and digest(exe)==candidate_binary
+    assert (app/'PRIVACY.md').read_bytes()==(source/'PRIVACY.md').read_bytes()
+    assert journal_rows()==rows and {n:reg(KEY,n) for n in names}==saved
+    assert reg(KEY,V6,None) is None
+    print('PASS official 0.6.1 → exact 0.6.2 silent upgrade, synthetic journal/preferences preserved; legacy flags do not grant sharing.',flush=True)
+    w=ensure_app();oldpid=pid(w)
+    switch=settings_switch(w);assert checkbox(switch)==0
+    assert sharing_state()==0
+    home=control(w,107)
+    if home:click(home);time.sleep(.4)
+    wait(lambda:control(w,180) and 'Install and restart v0.6.3' in label(control(w,180)),55,'verified synthetic v0.6.3 update arrow')
+    # Return to home if the top arrow is visible from settings too.
+    arrow=control(w,180);assert arrow and u.IsWindowEnabled(arrow)
+    assert not list((data/'Updates').glob('Setup-*'))
+    assert_no_app_requests()
+    click(arrow);print('PASS native update arrow required an explicit click.',flush=True)
+    modal=False;disabled=False;progress=[];package_ok=False;fresh_pid=None;deadline=time.monotonic()+140
+    while time.monotonic()<deadline:
+        for h in windows():
+            hp=pid(h);cl=classname(h)
+            if hp==oldpid and cl.lower()=='static' and title(h)=='Updating TarkovStats' and u.IsWindowVisible(h):
+                modal=True
+                if not u.IsWindowEnabled(w):disabled=True
+                for c in windows(h):
+                    if classname(c).lower()=='static':
+                        txt=label(c).strip()
+                        if txt.endswith('%') and txt[:-1].isdigit():
+                            pct=int(txt[:-1]);assert 0<=pct<=100
+                            if not progress or pct!=progress[-1]:progress.append(pct)
+            if hp!=oldpid and cl=='TarkovStatsJournalV3' and u.IsWindowVisible(h) and processpath(hp)==exe:fresh_pid=hp
+        if not package_ok:
+            for x in (data/'Updates').glob('Setup-*.exe'):
+                try:
+                    if x.stat().st_size!=next_setup.stat().st_size:continue
+                    assert digest(x)==next_sha;package_ok=True
+                except (FileNotFoundError,PermissionError):pass
+        if fresh_pid:break
+        time.sleep(.009)
+    assert modal and disabled and progress and progress==sorted(progress),('modal/progress',modal,disabled,progress)
+    assert package_ok and fresh_pid and fresh_pid!=oldpid
+    assert reg(UNINST,'DisplayVersion')=='0.6.3' and digest(exe)==next_binary
+    assert journal_rows()==rows and {n:reg(KEY,n) for n in names}==saved
+    assert reg(KEY,V6,None) is None and sharing_state()==0
+    assert digest(marker)==log_hash and set(logs.iterdir())=={marker}
+    assert not list((data/'Updates').glob('Setup-*'))
+    assert_no_app_requests()
+    assert mock.counts()[2]==1
+    print('PASS exact 0.6.2 → local synthetic 0.6.3 via actual HTTPS metadata/digest/verified installer, modal pause and sampled monotonic progress',progress,
+          '; distinct process relaunched, synthetic journal and prefs preserved; zero contribution requests.',flush=True)
+
+def consent_case(allow):
+    setup_interactive(allow)
+    assert digest(exe)==candidate_binary
+    assert (app/'PRIVACY.md').read_bytes()==(source/'PRIVACY.md').read_bytes()
+    w=ensure_app();switch=settings_switch(w)
+    wait(lambda:checkbox(switch)==int(allow),20,'consent checkbox reflects persisted choice')
+    assert sharing_state()==int(allow)
+    if not allow:
+        seed_row('qa-declined',0)
+        time.sleep(35);assert_no_app_requests()
+        assert journal_rows()
+        print('PASS denied choice: zero registration, activity or raid requests even after scan; journal retained.',flush=True)
+        return
+    wait(lambda:'register' in mock.counts()[0],45,'explicitly consented synthetic registration')
+    seed_row('qa-old',86400);seed_row('qa-new',0)
+    wait(lambda:len(mock.counts()[1])==1,85,'one consented new raid over HTTPS')
+    req,pack,downloads,errors=mock.counts()
+    assert not errors and downloads==0
+    assert req.count('register')==1 and req.count('raids')==1 and len(pack)==1
+    assert pack[0]['stats']['kills']==0 and pack[0]['quality']['app']==[0,6,2]
+    assert len(journal_rows())==2
+    click(switch);wait(lambda:checkbox(switch)==0,10,'sharing paused')
+    assert sharing_state()==0
+    seed_row('qa-paused',0)
+    time.sleep(35)
+    now=mock.counts();assert now[0]==req and now[1]==pack and not now[3]
+    assert len(journal_rows())==3
+    print('PASS explicit Next grants sharing, real MSVC transport over locally trusted HTTPS exports only new synthetic raid (0 kills preserved), old and paused stay local; no raw fields.',flush=True)
+
+try:
+    blocked_app_setup()
+    upgrade_case() if upgrade else consent_case(case=='confirm')
+    print('PASS disposable case',case,'source',os.environ['APP_REVISION'],'tree',os.environ['APP_TREE'],
+          'candidate installer SHA256',candidate_sha,'candidate EXE SHA256',candidate_binary,flush=True)
+finally:
+    try:stop_apps()
+    finally:server.shutdown();server.server_close()
+    try:ps("Get-NetFirewallRule -DisplayName '"+fw_name+"' -ErrorAction SilentlyContinue | Remove-NetFirewallRule")
+    finally:
+        if cert_installed:subprocess.run(['certutil.exe','-user','-delstore','Root',thumb],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+
