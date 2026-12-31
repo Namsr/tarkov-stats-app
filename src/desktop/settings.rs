@@ -143,7 +143,7 @@ impl Journal {
         place(b[10], left + 10, bottom - row + 1, width - 182, row - 2);
         place(b[11], right - 152, sound - 10, 42, 21);
         place(b[12], right - 80, sound - 16, 62, 32);
-        let footer = bottom + 43;
+        let footer = bottom + 16;
         place(b[3], left, footer, 183, 34);
         place(self.extra[5], (left + right - 48) / 2, footer, 48, 34);
         place(b[4], right - 182, footer, 182, 34);
@@ -156,7 +156,7 @@ impl Journal {
             app,
             raids,
             row,
-            bottom,
+            bottom: _,
         } = layout;
         let width = right - left;
         let draw = |v: &str, x, y, f, c, w| draw_text(dc, v, x, y, f, c, w);
@@ -252,39 +252,6 @@ impl Journal {
             9,
         );
         draw("%", right - 108, y - 9, self.small, MUTED, 17);
-        draw(
-            text(
-                "Старые рейды не отправляются. Итоги хранятся бессрочно.",
-                "Past raids stay local. Anonymous totals are kept indefinitely.",
-            ),
-            left,
-            bottom + 2,
-            self.small,
-            MUTED,
-            width,
-        );
-        draw(
-            text(
-                "ID: ежедневный учёт активности даже без рейдов.",
-                "Installation ID: daily activity even without raids.",
-            ),
-            left,
-            bottom + 15,
-            self.small,
-            MUTED,
-            width,
-        );
-        draw(
-            text(
-                "Выключение останавливает только будущие отправки.",
-                "Switch off to stop future uploads.",
-            ),
-            left,
-            bottom + 28,
-            self.small,
-            MUTED,
-            width,
-        );
     }
 }
 
@@ -310,7 +277,7 @@ mod tests {
     fn settings_fit_small_windows_and_expand_with_height() {
         for height in 642..=1000 {
             let layout = SettingsLayout::new(442, height);
-            assert!(layout.bottom + 77 <= height);
+            assert!(layout.bottom + 50 <= height);
             assert!(layout.raids - (layout.app + SettingsLayout::app_rows() * layout.row) >= 38);
         }
     }
