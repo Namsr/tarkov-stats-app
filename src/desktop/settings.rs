@@ -143,7 +143,7 @@ impl Journal {
         place(b[10], left + 10, bottom - row + 1, width - 182, row - 2);
         place(b[11], right - 152, sound - 10, 42, 21);
         place(b[12], right - 80, sound - 16, 62, 32);
-        let footer = bottom + 31;
+        let footer = bottom + 43;
         place(b[3], left, footer, 183, 34);
         place(self.extra[5], (left + right - 48) / 2, footer, 48, 34);
         place(b[4], right - 182, footer, 182, 34);
@@ -265,11 +265,22 @@ impl Journal {
         );
         draw(
             text(
-                "Случайные ID — учёт активности и защита от дублей.",
-                "Random IDs track active installs and prevent duplicates.",
+                "ID: ежедневный учёт активности даже без рейдов.",
+                "Installation ID: daily activity even without raids.",
             ),
             left,
             bottom + 15,
+            self.small,
+            MUTED,
+            width,
+        );
+        draw(
+            text(
+                "Выключение останавливает только будущие отправки.",
+                "Switch off to stop future uploads.",
+            ),
+            left,
+            bottom + 28,
             self.small,
             MUTED,
             width,
@@ -299,7 +310,7 @@ mod tests {
     fn settings_fit_small_windows_and_expand_with_height() {
         for height in 642..=1000 {
             let layout = SettingsLayout::new(442, height);
-            assert!(layout.bottom + 65 <= height);
+            assert!(layout.bottom + 77 <= height);
             assert!(layout.raids - (layout.app + SettingsLayout::app_rows() * layout.row) >= 38);
         }
     }
