@@ -478,7 +478,11 @@ pub fn run(
     keep_running: bool,
     demo: bool,
 ) -> Result<(), &'static str> {
-    if !demo && visible && crate::windows::sharing_prompt_pending() {
+    if crate::windows::APP_SERVICES_ENABLED
+        && !demo
+        && visible
+        && crate::windows::sharing_prompt_pending()
+    {
         let reply = show_message(
             ptr::null_mut(),
             sharing_terms(),
@@ -1624,6 +1628,22 @@ impl Journal {
 
     fn show_page(&self) {
         unsafe {
+            // Hidden features must not receive native focus or clicks (including
+            // programmatic BM_CLICK); WM_COMMAND has its own independent guard.
+            for control in [self.site, self.profile, self.setting_buttons[1]] {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                    control,
+                    i32::from(crate::windows::APP_SERVICES_ENABLED),
+                );
+            }
+            ShowWindow(
+                self.site,
+                if crate::windows::APP_SERVICES_ENABLED {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
             ShowWindow(
                 self.season_picker,
                 if self.settings_open {
@@ -1730,7 +1750,8 @@ impl Journal {
                         || showing
                         || (control == self.period && self.range.editing)
                         || (control == self.maps && size(self.maps).0 < 50)
-                        || (control == self.profile && (!self.sync || self.demo))
+                        || (control == self.profile
+                            && (!crate::windows::APP_SERVICES_ENABLED || !self.sync || self.demo))
                         || (control == self.history && self.entries.is_empty())
                         || (control == self.all_days && self.selected_day.is_none())
                     {
@@ -1755,7 +1776,11 @@ impl Journal {
             for control in self.setting_buttons {
                 ShowWindow(
                     control,
-                    if self.settings_open && !(self.demo && control == self.setting_buttons[3]) {
+                    if self.settings_open
+                        && !(self.demo && control == self.setting_buttons[3])
+                        && (crate::windows::APP_SERVICES_ENABLED
+                            || control != self.setting_buttons[1])
+                    {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
@@ -1967,7 +1992,7 @@ impl Journal {
     }
 
     fn refresh(&mut self, window: HWND) {
-        if !self.demo {
+        if crate::windows::APP_SERVICES_ENABLED && !self.demo {
             let auth_label = crate::app_auth::label();
             let mut current = [0u16; 64];
             let n = unsafe { GetWindowTextW(self.site, current.as_mut_ptr(), current.len() as i32) }
@@ -2565,6 +2590,9 @@ impl Journal {
                     }
                     (QUIT, 0) => {
                         DestroyWindow(window);
+                    }
+                    (SITE | PROFILE | SYNC, _) if !crate::windows::APP_SERVICES_ENABLED => {
+                        return Some(0);
                     }
                     (SITE, 0) if !self.demo => crate::app_auth::show(window),
                     (PROFILE, 0) if self.sync && !self.demo => self.leaderboard(window),
