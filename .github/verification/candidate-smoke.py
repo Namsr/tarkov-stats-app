@@ -8,7 +8,7 @@ from pathlib import Path
 assert os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
 assert not any(k in os.environ for k in ('GH_TOKEN','GITHUB_TOKEN','TARKOV_STATS_APP_TOKEN'))
 case=os.environ['QA_CASE']
-assert case in {'preflight','upgrade-standard','upgrade-separate','confirm','decline','decline-ru','pilot','policy-broken'}
+assert case in {'preflight','upgrade-standard','upgrade-separate','confirm','decline','decline-ru','capacity','policy-broken'}
 setup_ru=case=='decline-ru'
 root=Path(tempfile.mkdtemp(prefix='TarkovStatsSynthetic062-',dir=os.environ['RUNNER_TEMP']))
 candidate=Path(os.environ['RUNNER_TEMP'])/'candidate-062'
@@ -89,7 +89,7 @@ thumb=hashlib.sha1(ssl.PEM_cert_to_DER_cert(ca_cert.read_text(encoding='ascii'))
 
 class Mock:
     def __init__(self):
-        self.lock=threading.Lock();self.app_requests=[];self.packets=[];self.errors=[];self.known={};self.downloads=0;self.privacy=[];self.pilot_keys=[]
+        self.lock=threading.Lock();self.app_requests=[];self.packets=[];self.errors=[];self.known={};self.downloads=0;self.privacy=[];self.capacity_keys=[]
         self.meta={'tag_name':'v0.6.3' if upgrade else 'v0.6.1','draft':False,'prerelease':False,'assets':[]}
         if upgrade:self.meta['assets']=[{'name':SETUP,'size':next_setup.stat().st_size,'digest':'sha256:'+next_sha,'browser_download_url':LATE_URL,'state':'uploaded'}]
     def counts(self):
@@ -118,10 +118,11 @@ def http_read(conn,body=True):
         if body:assert len(data)==n
         return parts,headers,data
     finally:f.close()
-def response(conn,status,data=b'',content='application/json',stream=False):
-    code={200:'OK',204:'No Content',400:'Bad Request',401:'Unauthorized',404:'Not Found',409:'Conflict',410:'Gone',422:'Invalid',502:'Bad Gateway'}[status]
+def response(conn,status,data=b'',content='application/json',stream=False,retry=None):
+    code={200:'OK',204:'No Content',400:'Bad Request',401:'Unauthorized',404:'Not Found',409:'Conflict',410:'Gone',422:'Invalid',429:'Too Many Requests',502:'Bad Gateway',503:'Service Unavailable'}[status]
     size=data.stat().st_size if stream else len(data)
-    conn.sendall(f'HTTP/1.1 {status} {code}\r\nContent-Length: {size}\r\nContent-Type: {content}\r\nConnection: close\r\n\r\n'.encode('ascii'))
+    retry_header=f'Retry-After: {retry}\r\n' if retry is not None else ''
+    conn.sendall(f'HTTP/1.1 {status} {code}\r\nContent-Length: {size}\r\nContent-Type: {content}\r\n{retry_header}Connection: close\r\n\r\n'.encode('ascii'))
     if stream:
         with open(data,'rb') as f:
             while True:
@@ -149,7 +150,7 @@ class Handler(socketserver.BaseRequestHandler):
                     token=headers.get('authorization','');match=re.fullmatch(r'Bearer ([0-9a-f]{32})\.([0-9a-f]{64})',token)
                     assert match and headers.get('content-type','')=='application/json'
                     payload=json.loads(body);assert payload['version']==3
-                    assert not any(x in body for x in [b'PRIVATE_SYNTHETIC',b'qa-old',b'qa-new',b'started_at',b'ended_at',b'nickname',b'raw_ocr'])
+                    assert not any(x in body for x in [b'PRIVATE_SYNTHETIC',b'qa-old',b'qa-new',b'qa-capacity',b'started_at',b'ended_at',b'nickname',b'raw_ocr'])
                     kind='privacy' if path.endswith('/privacy/confirm') else path.rsplit('/',1)[1]
                     with mock.lock:
                         ident,secret=match.groups()
@@ -168,9 +169,10 @@ class Handler(socketserver.BaseRequestHandler):
                         mock.app_requests.append(kind)
                         if kind=='register':
                             assert set(payload)=={'version'}
-                            if case=='pilot':
-                                mock.pilot_keys.append((ident,secret))
-                                response(secure,409);return
+                            if case=='capacity':
+                                mock.capacity_keys.append((ident,secret,time.monotonic()))
+                                if len(mock.capacity_keys)<=2:
+                                    response(secure,429 if len(mock.capacity_keys)==1 else 503,retry=30);return
                             if ident in mock.known:assert mock.known[ident]==secret
                             mock.known[ident]=secret
                         else:
@@ -537,22 +539,23 @@ def consent_case(allow):
         assert_no_app_requests()
         print('PASS denied choice despite visual preselection: zero registration, activity or raid requests even after scan; journal retained.',flush=True)
         return
-    if case=='pilot':
-        wait(lambda:mock.counts()[0]==['register'],45,'closed pilot initial register')
-        wait(lambda:bool(sqlite3.connect(data/'journal.db').execute('SELECT EXISTS(SELECT 1 FROM share_admission_stop)').fetchone()[0]),10,'durable pilot stop')
-        seed_row('qa-pilot-local',0)
-        time.sleep(15);assert mock.counts()[0]==['register']
-        stop_apps();w=ensure_app();switch=settings_switch(w)
-        time.sleep(35);assert mock.counts()[0]==['register']
-        assert journal_rows() and checkbox(switch)==1
-        click(switch);wait(lambda:checkbox(switch)==0,10,'explicit pilot pause')
-        modal=app_policy(w);close_modal(modal)
-        click(switch);wait(lambda:checkbox(switch)==1,10,'explicit new pilot consent')
-        wait(lambda:mock.counts()[0]==['register','register'],45,'only explicit reattempt')
-        with mock.lock:assert len(mock.pilot_keys)==2 and mock.pilot_keys[0]==mock.pilot_keys[1]
-        time.sleep(15);assert mock.counts()[0]==['register','register'] and not mock.counts()[1]
-        assert len(journal_rows())==1
-        print('PASS register409 pilot stop persists across restart; only new explicit consent retries same key, no historical raids.',flush=True)
+    if case=='capacity':
+        wait(lambda:mock.counts()[0]==['register'],45,'initial temporary registration limit')
+        seed_row('qa-capacity-old',86400);seed_row('qa-capacity-new',0)
+        time.sleep(8);assert mock.counts()[0]==['register'] and not mock.counts()[1]
+        wait(lambda:mock.counts()[0].count('register')==3,150,'429 then 503 recover to successful registration')
+        with mock.lock:
+            assert len(mock.capacity_keys)==3
+            assert mock.capacity_keys[0][:2]==mock.capacity_keys[1][:2]==mock.capacity_keys[2][:2]
+            assert min(mock.capacity_keys[i+1][2]-mock.capacity_keys[i][2] for i in range(2))>=29
+        wait(lambda:len(mock.counts()[1])==1,90,'only new eligible raid after limits lift')
+        req,pack,downloads,errors=mock.counts()
+        assert req.count('register')==3 and req.count('raids')==1 and not errors
+        assert pack[0]['stats']['kills']==0
+        assert checkbox(switch)==1 and sharing_state()==1 and len(journal_rows())==2
+        with sqlite3.connect((data/'journal.db').as_uri()+'?mode=ro',uri=True) as db:
+            assert not db.execute("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='share_admission_stop')").fetchone()[0]
+        print('PASS temporary registration429/503 honor Retry-After, recover on same key without reconsent, and send only eligible new raid. No lifetime stop.',flush=True)
         return
     wait(lambda:'register' in mock.counts()[0],45,'explicitly consented synthetic registration')
     seed_row('qa-old',86400);seed_row('qa-new',0)
@@ -585,7 +588,7 @@ try:
     if case=='preflight':
         print('PASS disposable TLS/firewall preflight; no app installed or launched.',flush=True)
     else:
-        upgrade_case() if upgrade else consent_case(case in {'confirm','pilot'})
+        upgrade_case() if upgrade else consent_case(case in {'confirm','capacity'})
         print('PASS disposable case',case,'source',os.environ['APP_REVISION'],'tree',os.environ['APP_TREE'],
               'candidate installer SHA256',candidate_sha,'candidate EXE SHA256',candidate_binary,flush=True)
 finally:
