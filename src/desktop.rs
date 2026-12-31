@@ -522,21 +522,6 @@ pub fn run(
     keep_running: bool,
     demo: bool,
 ) -> Result<(), &'static str> {
-    if crate::windows::APP_SERVICES_ENABLED
-        && !demo
-        && visible
-        && crate::windows::sharing_prompt_pending()
-    {
-        let reply = show_message(
-            ptr::null_mut(),
-            sharing_terms(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        );
-        crate::windows::sharing_prompt_done();
-        if reply == IDYES {
-            let _ = crate::sync::enable(&data);
-        }
-    }
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let class_name = if demo { w!("TarkovStatsDemoV3") } else { CLASS };
@@ -1025,17 +1010,24 @@ unsafe extern "system" fn toggle_style(
                 AUTOSTART => text("При входе", "At sign-in"),
                 AUTO_UPDATE => text("Проверка при запуске", "Check at startup"),
                 SYNC => match GetWindowLongPtrW(window, GWLP_USERDATA) {
-                    1 => text("Предпросмотр без отправки данных", "Preview • no uploads"),
-                    2 => text("Передача данных отключена", "Uploads disabled"),
-                    3 => text("Нужна повторная авторизация", "Sign in again"),
-                    4 => text("Последняя отправка успешна", "Last upload succeeded"),
+                    1 | 2 => text(
+                        "Для общей анонимной статистики",
+                        "For anonymous community statistics",
+                    ),
+                    3 => text("Ключ установки отклонён", "Installation key not accepted"),
+                    4 => text("Нет ожидающих отправки", "Nothing queued"),
                     5 => text(
                         "Подключение пока не проверено",
                         "Connection not verified yet",
                     ),
                     6 => text("Сайт не принимает журнал", "Uploads unavailable"),
                     7 => text("Ошибка передачи данных", "Upload failed"),
-                    _ => text("Аккаунт не подключён", "No account connected"),
+                    8 => text("Некоторые данные только на ПК", "Some data stayed local"),
+                    9 => text(
+                        "Срок некоторых уточнений истёк",
+                        "Some contributions expired",
+                    ),
+                    _ => text("Ожидает проверки", "Not checked yet"),
                 },
                 COMBAT if !crate::windows::combat_details_enabled() => text(
                     "Без имён, оружия и дистанции",
@@ -1539,6 +1531,7 @@ impl Journal {
         if mode == 2 {
             set_period(period, 2);
         }
+        let sync = !demo && crate::sync::effective_enabled(&data);
         let ui = Self {
             has_arena,
             design: 2,
@@ -1591,7 +1584,7 @@ impl Journal {
             profile,
             calendar,
             setting_buttons,
-            sync: crate::windows::sync_enabled(),
+            sync,
             ocr: crate::windows::ocr_enabled(),
             combat: crate::windows::combat_enabled(),
             background: crate::windows::background_enabled(),
@@ -1725,7 +1718,7 @@ impl Journal {
         unsafe {
             // Hidden features must not receive native focus or clicks (including
             // programmatic BM_CLICK); WM_COMMAND has its own independent guard.
-            for control in [self.site, self.profile, self.setting_buttons[1]] {
+            for control in [self.site, self.profile] {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                     control,
                     i32::from(crate::windows::APP_SERVICES_ENABLED),
@@ -1885,11 +1878,7 @@ impl Journal {
             for control in self.setting_buttons {
                 ShowWindow(
                     control,
-                    if self.settings_open
-                        && !(self.demo && control == self.setting_buttons[3])
-                        && (crate::windows::APP_SERVICES_ENABLED
-                            || control != self.setting_buttons[1])
-                    {
+                    if self.settings_open && !(self.demo && control == self.setting_buttons[3]) {
                         SW_SHOWNA
                     } else {
                         SW_HIDE
@@ -1901,6 +1890,16 @@ impl Journal {
         scroll::sync(self.maps, self.bars[1]);
     }
 
+    fn sharing_save_error(&self, window: HWND) {
+        show_message(
+            window,
+            text(
+                "Не удалось изменить настройку. Проверьте состояние обмена.",
+                "Couldn't change this setting. Check sharing status.",
+            ),
+            MB_ICONERROR,
+        );
+    }
     fn leaderboard(&self, window: HWND) {
         crate::ranking::show(window, self.mode, self.chosen.clone(), self.data.clone())
     }
@@ -1921,6 +1920,8 @@ impl Journal {
                         "waiting" => 5,
                         "unavailable" => 6,
                         "error" => 7,
+                        "partial" => 8,
+                        "expired" => 9,
                         _ => 0,
                     }
                 },
@@ -1963,7 +1964,10 @@ impl Journal {
             ),
             (
                 1,
-                text("Делиться статистикой", "Share statistics"),
+                text(
+                    "Делиться статистикой рейдов и активности",
+                    "Share raid and activity statistics",
+                ),
                 self.sync,
             ),
             (
@@ -2148,8 +2152,8 @@ impl Journal {
                         "Logs folder not found. Select it in Setup.",
                     ),
                     (_, "auth") => text(
-                        "Требуется действующий токен сайта",
-                        "A valid website token is required",
+                        "Сайт не подтвердил ключ этой установки",
+                        "The website did not accept this installation’s key",
                     ),
                     (_, "unavailable") => text(
                         "Сайт пока не принимает журнал",
@@ -2158,6 +2162,14 @@ impl Journal {
                     (_, "error") => text(
                         "Ошибка синхронизации, записи сохранены",
                         "Sync failed. Records were saved.",
+                    ),
+                    (_, "partial") => text(
+                        "Некоторые сведения остались только на ПК",
+                        "Some data stayed on this PC",
+                    ),
+                    (_, "expired") => text(
+                        "Некоторые сведения не отправлены: срок уточнения истёк",
+                        "Some data stayed local: its acceptance window expired",
                     ),
                     (_, "off") => "",
                     (_, "local") => "",
@@ -2754,7 +2766,7 @@ impl Journal {
                     (QUIT, 0) => {
                         DestroyWindow(window);
                     }
-                    (SITE | PROFILE | SYNC, _) if !crate::windows::APP_SERVICES_ENABLED => {
+                    (SITE | PROFILE, _) if !crate::windows::APP_SERVICES_ENABLED => {
                         return Some(0);
                     }
                     (SITE, 0) if !self.demo => crate::app_auth::show(window),
@@ -2813,28 +2825,20 @@ impl Journal {
                     }
                     (SYNC, 0) => {
                         if self.demo
-                            || if self.sync {
+                            || (if self.sync {
                                 crate::sync::disable(&self.data)
                             } else {
-                                show_message(
-                                    window,
-                                    sharing_terms(),
-                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                                ) == IDYES
-                                    && crate::sync::enable(&self.data)
-                            }
+                                crate::sync::enable(&self.data)
+                            })
                         {
                             self.sync = !self.sync;
                             self.setting_labels();
+                            self.show_page();
                         } else {
-                            show_message(
-                                window,
-                                text(
-                                    "Не удалось сохранить настройку синхронизации.",
-                                    "Could not save the sync setting.",
-                                ),
-                                MB_ICONERROR,
-                            );
+                            self.sync = crate::sync::effective_enabled(&self.data);
+                            self.setting_labels();
+                            self.show_page();
+                            self.sharing_save_error(window);
                         }
                     }
                     (LANGUAGE | ENGLISH, 0) => {
@@ -4217,11 +4221,4 @@ mod dashboard_tests {
         });
         assert_eq!(duration_label(&row), "01:25");
     }
-}
-
-fn sharing_terms() -> &'static str {
-    text(
-        "Включить обмен для новых рейдов?\n\nСайт хранит отправленные записи бессрочно. Удалить их через приложение или API нельзя. Отключение обмена остановит дальнейшую отправку. При повторном включении ранее согласованная очередь может отправиться. Рейды за время паузы останутся на ПК.\n\nПередаются карта, время, режим, роль, соло или группа, исход, общий и боевой опыт, уровень ЧВК, боевые показатели без имён, версии приложения и OCR, полнота распознавания. Для личного рейтинга используется случайный ID установки.",
-        "Share new raids?\n\nThe website keeps submitted records indefinitely. You cannot delete them through the app or API. Turning off sharing stops further uploads. If you turn it back on, previously approved queued raids may be sent. Raids played while sharing was off stay on this PC.\n\nShared data includes map, time, mode, role, solo or party, outcome, total and combat XP, PMC level, combat metrics without names, app and OCR versions and recognition coverage. A random installation ID enables your private ranking.",
-    )
 }

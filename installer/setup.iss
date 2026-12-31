@@ -93,8 +93,17 @@ russian.Combat=Распознавать имена, оружие и дистан
 english.Combat=Read names, weapons and kill distances
 russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. Windows может запросить разрешение скрыть рамку.
 english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
-russian.Local=Журнал хранится на этом ПК. Вход в аккаунт и обмен статистикой временно недоступны.
-english.Local=Your journal stays on this PC. Account sign-in and statistics sharing are temporarily unavailable.
+russian.ShareNew=Делиться статистикой рейдов и активности
+english.ShareNew=Share raid and activity statistics
+russian.Local=Для общей анонимной статистики Tarkov Stats. «Далее» подтверждает выбор.
+english.Local=For anonymous Tarkov Stats community statistics. Next confirms your choice.
+
+russian.SharePolicy=Политика приватности…
+english.SharePolicy=Privacy notice…
+russian.PolicyClose=Закрыть
+english.PolicyClose=Close
+russian.PolicyError=Не удалось открыть встроенную политику приватности. Повторите запуск установщика.
+english.PolicyError=Could not open the included privacy notice. Restart Setup and try again.
 
 russian.ClearData=Удалить с этого ПК журнал рейдов, настройки, калибровку, тестовые снимки и логи Tarkov Stats?%n%nОтменить это действие нельзя. Логи игры, отдельные резервные копии и уже отправленные данные сохранятся.%n%nНажмите «Нет», чтобы оставить журнал на ПК.
 english.ClearData=Delete the local journal, preferences, calibration, test captures and Tarkov Stats logs?%n%nThis cannot be undone. Game logs, separate backups and previously shared data will be kept.%n%nChoose No to keep the journal on this PC.
@@ -109,6 +118,8 @@ Source: "..\target\release\tarkov-stats-app.exe"; DestDir: "{app}"; Flags: ignor
 Source: "tarkov-stats.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\map-thumbnails\LICENSE.md"; DestDir: "{app}"; DestName: "Map-Thumbnails-License.md"
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\PRIVACY.md"; DestName: "TarkovStats-Privacy-Notice.md"; Flags: dontcopy noencryption
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\notices\Rust-Crates.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\target\notices\COPYRIGHT-library.html"; DestDir: "{app}\licenses"; Flags: ignoreversion
@@ -122,6 +133,7 @@ Type: files; Name: "{userstartup}\Tarkov Stats.lnk"; Check: FreshSettings
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TarkovStatsApp"; ValueData: """{app}\tarkov-stats-app.exe"" --watch-game"; Tasks: watchgame; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "TarkovStatsApp"; Check: FreshSettings and WatchDisabled; Flags: deletevalue
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "AggregateExchangeV6"; ValueData: "{code:SetupShareValue}"; Check: ExchangeChoiceConfirmed
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RaidOCR"; ValueData: "{code:Choice|0}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; ValueData: "{code:Choice|1}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetails"; ValueData: "{code:Choice|7}"; Flags: uninsdeletevalue; Check: FreshSettings
@@ -140,10 +152,23 @@ Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: 
 [Code]
 var
   LogsPage: TInputDirWizardPage;
-  StartupHelp: TNewButton;
+  StartupHelp, SharePolicy: TNewButton;
   Prefs: TWizardPage;
-  Recognition, Details: TNewCheckBox;
-  IncludeDetails: Boolean;
+  Recognition, Details, ShareNew: TNewCheckBox;
+  IncludeDetails, ShareReviewed: Boolean;
+  ShareReviewedAt: String;
+type
+  TShareSystemTime = record
+    Year, Month, DayOfWeek, Day, Hour, Minute, Second, Millis: Word;
+  end;
+procedure GetShareSystemTime(var T: TShareSystemTime);
+  external 'GetSystemTime@kernel32.dll stdcall';
+function SetupShareValue(Param: String): String;
+begin if ShareNew.Checked then Result := 'accept:' + ShareReviewedAt else Result := 'decline'; end;
+function ExchangeChoiceConfirmed(): Boolean;
+begin
+  Result := ShareReviewed and not WizardSilent and (ExpandConstant('{param:APPUPDATE|0}') <> '1');
+end;
 
 function FreshSettings(): Boolean;
 begin
@@ -200,6 +225,66 @@ begin
   LabelText.Width := Prefs.SurfaceWidth - LabelText.Left;
   LabelText.Height := ScaleY(H);
   LabelText.Caption := CustomMessage(Key);
+end;
+
+procedure ShowSharePolicy(Sender: TObject);
+var
+  Form: TSetupForm;
+  Memo: TNewMemo;
+  CloseButton: TNewButton;
+  Raw: AnsiString;
+  Policy, Path: String;
+  RussianAt: Integer;
+begin
+  Path := ExpandConstant('{tmp}\TarkovStats-Privacy-Notice.md');
+  if not FileExists(Path) then
+    ExtractTemporaryFile('TarkovStats-Privacy-Notice.md');
+  if not LoadStringFromFile(Path, Raw) then begin
+    MsgBox(CustomMessage('PolicyError'), mbError, MB_OK);
+    Exit;
+  end;
+  Policy := UTF8Decode(Raw);
+  RussianAt := Pos('## Русский', Policy);
+  if RussianAt > 0 then begin
+    if ActiveLanguage() = 'russian' then
+      Policy := Copy(Policy, RussianAt, Length(Policy))
+    else Policy := Copy(Policy, 1, RussianAt - 1);
+  end;
+  { Present the exact bundled notice as readable plain text, without Markdown markers. }
+  StringChangeEx(Policy, #13#10, #10, True);
+  StringChangeEx(Policy, #10, #13#10, True);
+  StringChangeEx(Policy, '**', '', True);
+  StringChangeEx(Policy, '## ', '', True);
+  StringChangeEx(Policy, '# ', '', True);
+  Form := CreateCustomForm(ScaleX(548), ScaleY(380), False, True);
+  try
+    Form.Caption := CustomMessage('SharePolicy');
+    Memo := TNewMemo.Create(Form);
+    Memo.Parent := Form;
+    Memo.Left := ScaleX(12);
+    Memo.Top := ScaleY(12);
+    Memo.Width := Form.ClientWidth - ScaleX(24);
+    Memo.Height := Form.ClientHeight - ScaleY(57);
+    Memo.ScrollBars := ssVertical;
+    Memo.WordWrap := True;
+    Memo.ReadOnly := True;
+    Memo.Text := Policy;
+    CloseButton := TNewButton.Create(Form);
+    CloseButton.Parent := Form;
+    CloseButton.Caption := CustomMessage('PolicyClose');
+    CloseButton.Top := Form.ClientHeight - ScaleY(34);
+    CloseButton.Width := Form.CalculateButtonWidth([CloseButton.Caption]);
+    CloseButton.Left := Form.ClientWidth - CloseButton.Width - ScaleX(12);
+    CloseButton.Height := ScaleY(23);
+    CloseButton.ModalResult := mrOk;
+    CloseButton.Default := True;
+    CloseButton.Cancel := True;
+    Form.ActiveControl := Memo;
+    Form.FlipAndCenterIfNeeded(True, WizardForm, False);
+    Form.ShowModal();
+  finally
+    Form.Free();
+  end;
 end;
 
 procedure ShowStartupHelp(Sender: TObject);
@@ -355,6 +440,7 @@ procedure InitializeWizard();
 var
   Suggested: String;
   Existing: Cardinal;
+  ExistingShare: String;
 begin
   LogsPage := CreateInputDirPage(wpSelectDir, CustomMessage('LogsTitle'),
     CustomMessage('LogsDescription'), CustomMessage('LogsInstructions'), False, '');
@@ -375,7 +461,19 @@ begin
     IncludeDetails := Existing = 1
   else IncludeDetails := not RegValueExists(HKCU, '{#SettingsKey}', 'CombatOCR') or ReadChoice('CombatOCR');
   Note('Capture', 48, 52);
-  Note('Local', 105, 48);
+  ShareNew := OptionBox('ShareNew', 0, 100);
+  if RegQueryStringValue(HKCU, '{#SettingsKey}', 'AggregateExchangeV6', ExistingShare) then
+    ShareNew.Checked := (ExistingShare = 'on') or (Pos('accept:', ExistingShare) = 1)
+  else ShareNew.Checked := True;
+  Note('Local', 127, 34);
+  SharePolicy := TNewButton.Create(Prefs);
+  SharePolicy.Parent := Prefs.Surface;
+  SharePolicy.Left := ScaleX(20);
+  SharePolicy.Top := ScaleY(164);
+  SharePolicy.Width := ScaleX(180);
+  SharePolicy.Height := ScaleY(23);
+  SharePolicy.Caption := CustomMessage('SharePolicy');
+  SharePolicy.OnClick := @ShowSharePolicy;
   Recognition.OnClick := @UpdateOptions;
   Details.OnClick := @UpdateOptions;
   UpdateOptions(nil);
@@ -402,6 +500,7 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Folder: String;
+  T: TShareSystemTime;
 begin
   Result := True;
 #ifdef Preview
@@ -409,6 +508,11 @@ begin
   Exit;
 #endif
   if not FreshSettings() then Exit;
+  if (CurPageID = Prefs.ID) and not WizardSilent then begin
+    ShareReviewed := True;
+    GetShareSystemTime(T);
+    ShareReviewedAt := Format('%.4d-%.2d-%.2dT%.2d:%.2d:%.2d.%.3dZ', [T.Year,T.Month,T.Day,T.Hour,T.Minute,T.Second,T.Millis]);
+  end;
   if CurPageID <> LogsPage.ID then Exit;
   Folder := ResolveLogFolder(LogsPage.Values[0]);
   Result := Folder <> '';
