@@ -1,6 +1,6 @@
 [package]
 name = "tarkov-stats-app"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 publish = false
 # Project-authored code only; third-party materials have their own terms.
