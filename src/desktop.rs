@@ -2860,7 +2860,12 @@ impl Journal {
                         }
                     }
                     (SHARE_POLICY, 0) if self.settings_open => {
-                        settings::show_privacy(self.data.clone(), window)
+                        settings::show_privacy(self.data.clone(), window);
+                        if !self.demo {
+                            self.sync = crate::sync::effective_enabled(&self.data);
+                            self.setting_labels();
+                            self.show_page();
+                        }
                     }
                     (SYNC, 0)
                         if self.settings_open && IsWindowVisible(self.setting_buttons[1]) != 0 =>

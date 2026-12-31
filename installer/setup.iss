@@ -20,6 +20,7 @@
 #define AppName "Tarkov Stats"
 #endif
 #define AppVersion "0.6.2"
+#define PrivacyNoticeSHA LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\PRIVACY.md"))
 #ifdef Preview
 #define SettingsKey "Software\TarkovStatsWizardPreview"
 #else
@@ -159,7 +160,7 @@ var
   StartupHelp, SharePolicy, ShareAllow, ShareKeep: TNewButton;
   Prefs: TWizardPage;
   Recognition, Details, ShareNew: TNewCheckBox;
-  IncludeDetails, ShareReviewed, ShareAllowed, SharePageActive: Boolean;
+  IncludeDetails, ShareReviewed, ShareAllowed, SharePageActive, SharePolicyAvailable, SharePolicyBroken: Boolean;
   ShareReviewedAt: String;
   SavedBackLeft: Integer;
   SavedNextDefault: Boolean;
@@ -179,24 +180,6 @@ end;
 function FreshSettings(): Boolean;
 begin
   Result := ExpandConstant('{param:APPUPDATE|0}') <> '1';
-end;
-
-procedure ConfirmShare(Sender: TObject);
-var T: TShareSystemTime;
-begin
-  { The checkbox is only a displayed preference; neither a checked default
-    nor the ordinary Next action authorizes a transfer. The two dedicated
-    actions are the only way to record a choice on this visible page. }
-  if not SharePageActive or WizardSilent or not FreshSettings() then Exit;
-  if (Sender <> ShareAllow) and (Sender <> ShareKeep) then Exit;
-  ShareAllowed := Sender = ShareAllow;
-  ShareNew.Checked := ShareAllowed;
-  GetShareSystemTime(T);
-  ShareReviewedAt := Format('%.4d-%.2d-%.2dT%.2d:%.2d:%.2d.%.3dZ', [T.Year,T.Month,T.Day,T.Hour,T.Minute,T.Second,T.Millis]);
-  ShareReviewed := True;
-  { Advance through the normal wizard, but authorization comes only from
-    the explicit action above, never from generic navigation. }
-  WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
 function ReadChoice(Name: String): Boolean;
@@ -251,23 +234,42 @@ begin
   LabelText.Caption := CustomMessage(Key);
 end;
 
+function LoadSharePolicy(var Policy: String): Boolean;
+var Raw: AnsiString; Path: String;
+begin
+  Result := False;
+  try
+    Path := ExpandConstant('{tmp}\TarkovStats-Privacy-Notice.md');
+    if not FileExists(Path) then ExtractTemporaryFile('TarkovStats-Privacy-Notice.md');
+    if CompareText(GetSHA256OfFile(Path), '{#PrivacyNoticeSHA}') <> 0 then Exit;
+    if not LoadStringFromFile(Path, Raw) then Exit;
+    Policy := UTF8Decode(Raw);
+    Result := (Pos('## English', Policy) > 0) and (Pos('## Русский', Policy) > 0);
+  except
+    Result := False;
+  end;
+end;
+
+procedure PolicyFailed();
+begin
+  SharePolicyAvailable := False;
+  SharePolicyBroken := True;
+  ShareAllow.Enabled := False;
+  MsgBox(CustomMessage('PolicyError'), mbError, MB_OK);
+end;
+
 procedure ShowSharePolicy(Sender: TObject);
 var
   Form: TSetupForm;
   Memo: TNewMemo;
   CloseButton: TNewButton;
-  Raw: AnsiString;
-  Policy, Path: String;
+  Policy: String;
   RussianAt: Integer;
 begin
-  Path := ExpandConstant('{tmp}\TarkovStats-Privacy-Notice.md');
-  if not FileExists(Path) then
-    ExtractTemporaryFile('TarkovStats-Privacy-Notice.md');
-  if not LoadStringFromFile(Path, Raw) then begin
-    MsgBox(CustomMessage('PolicyError'), mbError, MB_OK);
+  if not SharePolicyAvailable or not LoadSharePolicy(Policy) then begin
+    PolicyFailed();
     Exit;
   end;
-  Policy := UTF8Decode(Raw);
   RussianAt := Pos('## Русский', Policy);
   if RussianAt > 0 then begin
     if ActiveLanguage() = 'russian' then
@@ -280,9 +282,10 @@ begin
   StringChangeEx(Policy, '**', '', True);
   StringChangeEx(Policy, '## ', '', True);
   StringChangeEx(Policy, '# ', '', True);
-  Form := CreateCustomForm(ScaleX(548), ScaleY(380), False, True);
   try
-    Form.Caption := CustomMessage('SharePolicy');
+    Form := CreateCustomForm(ScaleX(548), ScaleY(380), False, True);
+    try
+      Form.Caption := CustomMessage('SharePolicy');
     Memo := TNewMemo.Create(Form);
     Memo.Parent := Form;
     Memo.Left := ScaleX(12);
@@ -305,10 +308,37 @@ begin
     CloseButton.Cancel := True;
     Form.ActiveControl := Memo;
     Form.FlipAndCenterIfNeeded(True, WizardForm, False);
-    Form.ShowModal();
-  finally
-    Form.Free();
+      Form.ShowModal();
+    finally
+      Form.Free();
+    end;
+  except
+    PolicyFailed();
   end;
+end;
+
+procedure ConfirmShare(Sender: TObject);
+var T: TShareSystemTime; Policy: String;
+begin
+  { The checkbox is only a displayed preference; neither a checked default
+    nor the ordinary Next action authorizes a transfer. The two dedicated
+    actions are the only way to record a choice on this visible page. }
+  if not SharePageActive or WizardSilent or not FreshSettings() then Exit;
+  if (Sender <> ShareAllow) and (Sender <> ShareKeep) then Exit;
+  if Sender = ShareAllow then begin
+    if not SharePolicyAvailable or not LoadSharePolicy(Policy) then begin
+      PolicyFailed();
+      Exit;
+    end;
+  end;
+  ShareAllowed := Sender = ShareAllow;
+  ShareNew.Checked := ShareAllowed;
+  GetShareSystemTime(T);
+  ShareReviewedAt := Format('%.4d-%.2d-%.2dT%.2d:%.2d:%.2d.%.3dZ', [T.Year,T.Month,T.Day,T.Hour,T.Minute,T.Second,T.Millis]);
+  ShareReviewed := True;
+  { Advance through the normal wizard, but authorization comes only from
+    the explicit action above, never from generic navigation. }
+  WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
 procedure ShowStartupHelp(Sender: TObject);
@@ -531,7 +561,7 @@ begin
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
-var Gap: Integer;
+var Gap: Integer; Policy: String;
 begin
   if (CurPageID = Prefs.ID) and not WizardSilent and FreshSettings() then begin
     ShareReviewed := False;
@@ -548,6 +578,13 @@ begin
     WizardForm.NextButton.Visible := False;
     ShareAllow.Visible := True;
     ShareKeep.Visible := True;
+    SharePolicyAvailable := False;
+    if not SharePolicyBroken then begin
+      SharePolicyAvailable := LoadSharePolicy(Policy);
+      if not SharePolicyAvailable then PolicyFailed();
+    end;
+    ShareAllow.Enabled := SharePolicyAvailable;
+    ShareKeep.Enabled := True;
     { No affirmative default button or implicit Enter from another field. }
     WizardForm.ActiveControl := ShareNew;
   end else if SharePageActive then begin

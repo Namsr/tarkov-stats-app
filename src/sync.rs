@@ -206,6 +206,7 @@ pub(crate) enum PrivacyVerification {
     Verified,
     InvalidCase,
     MissingCredential,
+    PauseFailed,
     NotVerified,
     Expired,
     Temporary,
@@ -221,20 +222,31 @@ pub(crate) fn verify_privacy_case(
     case: &str,
     purpose: PrivacyPurpose,
 ) -> PrivacyVerification {
-    verify_privacy_with(shared, case, purpose, |path, key, body| {
-        start_request(path, key, Some(body))?()
-    })
+    verify_privacy_with(
+        shared,
+        case,
+        purpose,
+        |s| !effective_enabled(s) || disable(s),
+        |path, key, body| start_request(path, key, Some(body))?(),
+    )
 }
 
 fn verify_privacy_with(
     shared: &Shared,
     case: &str,
     purpose: PrivacyPurpose,
+    pause: impl FnOnce(&Shared) -> bool,
     send: impl FnOnce(&str, &str, Value) -> io::Result<Reply>,
 ) -> PrivacyVerification {
     use PrivacyVerification::*;
     if !valid_privacy_case(case) {
         return InvalidCase;
+    }
+    // A user explicitly confirming revocation asks to stop future sharing.
+    // Do so before authenticating the case; keep the existing DPAPI key and
+    // journal. No successful verification is claimed if local pause fails.
+    if purpose == PrivacyPurpose::Revoke && !pause(shared) {
+        return PauseFailed;
     }
     let Some(mut key) = shared
         .lock()
@@ -2075,9 +2087,13 @@ mod tests {
         let case = "a".repeat(64);
         let purpose = PrivacyPurpose::Correction;
         assert_eq!(
-            verify_privacy_with(&app, &case, purpose, |_, _, _| panic!(
-                "missing key leaked request"
-            )),
+            verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |_| panic!("correction must not pause"),
+                |_, _, _| panic!("missing key leaked request")
+            ),
             MissingCredential
         );
         let key = [17; 80];
@@ -2101,16 +2117,22 @@ mod tests {
         ];
         for (code, result) in cases {
             let calls = std::cell::Cell::new(0);
-            let got = verify_privacy_with(&app, &case, purpose, |path, bearer, body| {
-                calls.set(calls.get() + 1);
-                assert_eq!(path, "privacy/confirm");
-                assert_eq!(bearer, expected);
-                assert_eq!(
-                    body,
-                    json!({"version":3,"case":case,"purpose":"correction"})
-                );
-                reply(code)
-            });
+            let got = verify_privacy_with(
+                &app,
+                &case,
+                purpose,
+                |_| panic!("correction must not pause"),
+                |path, bearer, body| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(path, "privacy/confirm");
+                    assert_eq!(bearer, expected);
+                    assert_eq!(
+                        body,
+                        json!({"version":3,"case":case,"purpose":"correction"})
+                    );
+                    reply(code)
+                },
+            );
             assert_eq!(got, result);
             assert_eq!(calls.get(), 1);
             let a = app.lock().unwrap();
@@ -2129,13 +2151,23 @@ mod tests {
             );
         }
         assert_eq!(
-            verify_privacy_with(&app, &"A".repeat(64), purpose, |_, _, _| panic!(
-                "invalid code sent"
-            )),
+            verify_privacy_with(
+                &app,
+                &"A".repeat(64),
+                purpose,
+                |_| panic!("invalid code must not pause"),
+                |_, _, _| panic!("invalid code sent")
+            ),
             InvalidCase
         );
         assert_eq!(
-            verify_privacy_with(&app, "bad", purpose, |_, _, _| panic!("invalid code sent")),
+            verify_privacy_with(
+                &app,
+                "bad",
+                purpose,
+                |_| panic!("invalid code must not pause"),
+                |_, _, _| panic!("invalid code sent")
+            ),
             InvalidCase
         );
         assert!(
@@ -2184,6 +2216,58 @@ mod tests {
             &mut b,
             || false,
             |_, _, _| panic!("verification enabled background sharing"),
+        );
+    }
+
+    #[test]
+    fn explicit_revoke_pauses_before_verification_or_sends_nothing() {
+        let app = test_app();
+        let key = [73; 80];
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&key, true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "local", "woods", "2026-12-30T06:00:00Z");
+        }
+        let case = "f".repeat(64);
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &case,
+                PrivacyPurpose::Revoke,
+                |_| false,
+                |_, _, _| panic!("pause failed but sent verification")
+            ),
+            PrivacyVerification::PauseFailed
+        );
+        assert_eq!(state(&app.lock().unwrap().db).unwrap(), 1);
+        assert_eq!(
+            verify_privacy_with(
+                &app,
+                &case,
+                PrivacyPurpose::Revoke,
+                |shared| {
+                    let a = shared.lock().unwrap();
+                    a.db.execute("UPDATE share_choice SET state=0", []).is_ok()
+                },
+                |path, bearer, body| {
+                    let a = app.lock().unwrap();
+                    assert_eq!(state(&a.db).unwrap(), 0);
+                    assert_eq!(path, "privacy/confirm");
+                    assert_eq!(bearer, token(&key));
+                    assert_eq!(body, json!({"version":3,"case":case,"purpose":"revoke"}));
+                    reply(204)
+                }
+            ),
+            PrivacyVerification::Verified
+        );
+        let a = app.lock().unwrap();
+        assert_eq!(state(&a.db).unwrap(), 0);
+        assert_eq!(credential(&a.db).unwrap(), key);
+        assert_eq!(
+            a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            1
         );
     }
 

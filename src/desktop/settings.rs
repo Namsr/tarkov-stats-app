@@ -313,6 +313,10 @@ fn verification_message(result: crate::sync::PrivacyVerification) -> &'static st
             "Код не принят. Проверьте код и выбранный вид запроса.",
             "Code not accepted. Check the code and request type.",
         ),
+        PauseFailed => text(
+            "Не удалось остановить обмен. Запрос не отправлен.",
+            "Could not stop sharing. Request was not sent.",
+        ),
         MissingCredential => text(
             "Ключ этой установки недоступен. Обратитесь через тот же частный канал.",
             "This installation's key is unavailable. Use the same private contact.",
@@ -354,8 +358,8 @@ unsafe extern "system" fn case_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 inst,
                 w!("STATIC"),
                 text(
-                    "Введите одноразовый код, полученный по частному каналу, и выберите вид запроса.\r\nСекретный ключ не нужно вводить или отправлять.",
-                    "Enter the one-time code from the private contact and choose the request type.\r\nDo not enter or share your installation secret.",
+                    "Введите одноразовый код из частного канала и выберите вид запроса.\r\nПри отзыве обмен остановится до подтверждения. Секретный ключ вводить не нужно.",
+                    "Enter the one-time code from the private contact and choose the request type.\r\nRevocation stops sharing before verification. Do not enter your installation secret.",
                 ),
                 149,
                 0,
@@ -432,17 +436,46 @@ unsafe extern "system" fn case_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             place(input, 14, 80, w - 28, 26);
             place(purpose, 14, 116, w - 28, 150);
             place(status, 14, 151, w - 28, h - 207);
-            place(verify, 14, h - 46, 176, 34);
+            place(verify, 14, h - 46, 256, 34);
             place(close, w - 126, h - 46, 112, 34);
             native_focus(input);
             return 0;
         }
-        let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PrivacyCase;
+        if matches!(
+            msg,
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX
+        ) {
+            let dc = wp as HDC;
+            SetTextColor(dc, TEXT);
+            SetBkColor(dc, INPUT);
+            SetDCBrushColor(dc, INPUT);
+            return GetStockObject(DC_BRUSH) as isize;
+        }
+        let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PrivacyCase>;
         if context.is_null() {
             return 0;
         }
-        let context = &mut *context;
+        let Ok(mut context) = (&*context).try_borrow_mut() else {
+            // Native controls may send synchronous messages while a handler is
+            // changing focus or captions. Do not alias the dialog state.
+            return 0;
+        };
         match msg {
+            WM_COMMAND
+                if wp as u16 == CASE_PURPOSE && (wp >> 16) as u16 == CBN_SELCHANGE as u16 =>
+            {
+                let revoke =
+                    SendMessageW(GetDlgItem(hwnd, CASE_PURPOSE as i32), CB_GETCURSEL, 0, 0) == 3;
+                set_caption(
+                    GetDlgItem(hwnd, CASE_VERIFY as i32),
+                    if revoke {
+                        text("Остановить обмен и подтвердить", "Stop sharing and verify")
+                    } else {
+                        text("Подтвердить", "Verify request")
+                    },
+                );
+                1
+            }
             WM_COMMAND if wp as u16 == CASE_VERIFY => {
                 if context.pending.is_some() {
                     return 1;
@@ -541,23 +574,16 @@ unsafe extern "system" fn case_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 1
             }
-            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                let dc = wp as HDC;
-                SetTextColor(dc, TEXT);
-                SetBkColor(dc, INPUT);
-                SetDCBrushColor(dc, INPUT);
-                GetStockObject(DC_BRUSH) as isize
-            }
             _ => 0,
         }
     }
 }
 
 fn show_case(parent: HWND, shared: Shared) {
-    let mut context = PrivacyCase {
+    let context = RefCell::new(PrivacyCase {
         shared,
         pending: None,
-    };
+    });
     let mut template = [0u32; 6];
     template[0] = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32;
     template[3] = 300 << 16;
@@ -568,7 +594,7 @@ fn show_case(parent: HWND, shared: Shared) {
             template.as_ptr().cast(),
             parent,
             Some(case_dialog),
-            &mut context as *mut _ as isize,
+            &context as *const _ as isize,
         ) == -1
         {
             show_message(
