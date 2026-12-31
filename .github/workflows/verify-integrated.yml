@@ -13,8 +13,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     env:
-      APP_REVISION: 62572db0289e90d7cac38a48dd25979bee37efd5
-      APP_TREE: 0aa1bec978066f77e75be1d27e8b6288e62bad99
+      APP_REVISION: 33334f028737cd55f5eb07b76193cbaaeb895377
+      APP_TREE: ebaf1490345a734876449327f16202ae3e10a3a2
     steps:
       - name: Check out exact integrated head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
