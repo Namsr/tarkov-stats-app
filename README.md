@@ -1,5 +1,7 @@
 # Tarkov Stats
 
+**English** | [Русский](README.ru.md)
+
 [![Code license: MIT](https://img.shields.io/badge/Code_license-MIT-blue.svg)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D4.svg) ![Built with Rust](https://img.shields.io/badge/Built_with-Rust-CE422B.svg) ![Status: Beta](https://img.shields.io/badge/Status-Beta-yellow.svg)
 
 ## See it in action
