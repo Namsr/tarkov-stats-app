@@ -158,13 +158,13 @@ class Handler(socketserver.BaseRequestHandler):
                             assert mock.known.get(ident)==secret
                             assert set(payload)=={'version','case','purpose'}
                             assert re.fullmatch('[0-9a-f]{64}',payload['case'])
-                            assert payload['purpose'] in {'review','correction','revoke'}
-                            if payload['purpose']=='revoke':
+                            assert payload['purpose'] in {'review','correction','revoke','erase'}
+                            if payload['purpose'] in {'revoke','erase'}:
                                 with sqlite3.connect((data/'journal.db').as_uri()+'?mode=ro',uri=True) as db:
                                     assert db.execute('SELECT state FROM share_choice').fetchone()[0]==0
                                 assert reg(KEY,V7,None)=='off'
                             mock.privacy.append((payload['case'],payload['purpose']))
-                            status=204 if payload['case'] in {'a'*64,'c'*64} else 410
+                            status=204 if (payload['case'],payload['purpose']) in {('a'*64,'correction'),('c'*64,'revoke'),('e'*64,'erase')} else 410
                             response(secure,status);return
                         mock.app_requests.append(kind)
                         if kind=='register':
@@ -417,8 +417,13 @@ def status_text(h):
         return ''
     return b.value
 
-def rights_ui(w,known,ru=False,revoke=False):
+def rights_ui(w,known,ru=False,scope='correction'):
+    assert scope in {'correction','revoke','erase'}
+    stop=scope in {'revoke','erase'}
     prior=mock.counts()
+    with sqlite3.connect((data/'journal.db').as_uri()+'?mode=ro',uri=True) as db:
+        credentials=db.execute('SELECT credential FROM share_v3').fetchall()
+    local_rows=journal_rows()
     notice=app_policy(w,ru)
     # Opening and reading policy must cause no verification request.
     with mock.lock:before=list(mock.privacy)
@@ -438,27 +443,31 @@ def rights_ui(w,known,ru=False,revoke=False):
     send_text('invalid');click(verify)
     wait(lambda:'64' in status_text(status),10,'local malformed code refusal')
     with mock.lock:assert mock.privacy==before
-    code='c'*64 if revoke else 'a'*64
+    code={'correction':'a'*64,'revoke':'c'*64,'erase':'e'*64}[scope]
     send_text(code);click(verify)
     wait(lambda:'вид запроса' in status_text(status) if ru else 'Choose the request type' in status_text(status),10,'explicit purpose required')
     with mock.lock:assert mock.privacy==before
-    choose(3 if revoke else 2)
-    if revoke:
+    choose({'correction':2,'revoke':3,'erase':4}[scope])
+    if stop:
         # Native selection notifications normally come from a user's combo
         # click. Send the exact notification after programmatic selection.
         u.PostMessageW(dialog,0x111,146 | (1 << 16),purpose)
-        wait(lambda:'Stop sharing and verify' in label(verify),10,'explicit revoke action label')
+        wait(lambda:('Остановить обмен и подтвердить' if ru else 'Stop sharing and verify') in label(verify),10,'explicit pause and verify action label')
     click(verify)
     if known:
         wait(lambda:'Request verified' in status_text(status),35,'direct scoped verification success')
-        with mock.lock:assert mock.privacy==before+[(code,'revoke' if revoke else 'correction')]
+        assert 'This is not deletion' in status_text(status)
+        with mock.lock:assert mock.privacy==before+[(code,scope)]
     else:
         wait(lambda:'недоступен' in status_text(status) if ru else "key is unavailable" in status_text(status),35,'missing credential remains local')
         with mock.lock:assert mock.privacy==before
     time.sleep(2);assert mock.counts()==prior
     assert sharing_state()==0
+    with sqlite3.connect((data/'journal.db').as_uri()+'?mode=ro',uri=True) as db:
+        assert db.execute('SELECT credential FROM share_v3').fetchall()==credentials
+    assert journal_rows()==local_rows
     close_modal(dialog);close_modal(notice)
-    print('PASS explicit revoke paused sharing before server proof.' if revoke else 'PASS explicit case verification while sharing OFF:', 'exact scoped HTTPS request using existing key only, no register/raid/activity or automatic retry' if known else 'missing key produced zero requests, no new credential',flush=True)
+    print('PASS explicit',scope,'request:', 'durable pause before exact scoped HTTPS proof, verification is not deletion; same credential and journal, no register/raid/activity or automatic retry' if known else 'missing key produced zero requests, no new credential',flush=True)
 
 
 def upgrade_case():
@@ -535,7 +544,7 @@ def consent_case(allow):
         seed_row('qa-declined',0)
         time.sleep(35);assert_no_app_requests()
         assert journal_rows()
-        rights_ui(w,False,setup_ru)
+        rights_ui(w,False,setup_ru,scope='erase' if setup_ru else 'correction')
         assert_no_app_requests()
         print('PASS denied choice despite visual preselection: zero registration, activity or raid requests even after scan; journal retained.',flush=True)
         return
@@ -578,8 +587,14 @@ def consent_case(allow):
     click(switch);wait(lambda:checkbox(switch)==1,10,'explicit settings grant')
     wait(lambda:mock.counts()[0].count('register')==2,45,'new settings consent registers same key')
     assert sharing_state()==1
-    rights_ui(w,True,revoke=True)
+    rights_ui(w,True,scope='revoke')
     wait(lambda:checkbox(switch)==0,10,'revoke visible local state')
+    assert len(journal_rows())==3 and len(mock.counts()[1])==1
+    # Separate erasure request: proof, not data removal or implicit re-opt-in.
+    click(switch);wait(lambda:checkbox(switch)==1,10,'fresh explicit grant for erase test')
+    wait(lambda:mock.counts()[0].count('register')==3,45,'same existing key re-registration for erase case')
+    rights_ui(w,True,scope='erase')
+    wait(lambda:checkbox(switch)==0,10,'erase visible local state')
     assert len(journal_rows())==3 and len(mock.counts()[1])==1
     print('PASS explicit Allow sharing grants consent, real MSVC transport over locally trusted HTTPS exports only new synthetic raid (0 kills preserved), old and paused stay local; no raw fields.',flush=True)
 
