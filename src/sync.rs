@@ -1099,13 +1099,15 @@ mod tests {
         );
         {
             let a = app.lock().unwrap();
-            a.db.execute("INSERT INTO raid_combat VALUES('new','{\"kills\":0}'),('old-backfilled','{\"kills\":5}')",[]).unwrap();
+            a.db.execute("INSERT INTO raid_combat VALUES('new','{\"victims\":[],\"kills\":0}'),('old-backfilled','{\"victims\":[],\"kills\":5}')",[]).unwrap();
         }
+        let sent_zero = std::cell::Cell::new(false);
         tick_with(
             &app,
             &mut b,
             || true,
             |p, _, body| {
+                sent_zero.set(true);
                 assert_eq!(p, "raids");
                 let v = body.unwrap();
                 let rows = v["raids"].as_array().unwrap();
@@ -1114,6 +1116,10 @@ mod tests {
                 assert_eq!(rows[0]["stats"]["kills"], 0);
                 reply(204)
             },
+        );
+        assert!(
+            sent_zero.get(),
+            "known OCR zero must actually reach the transport"
         );
         tick_with(&app, &mut b, || true, |_, _, _| panic!("duplicate"));
     }
@@ -1137,6 +1143,14 @@ mod tests {
                 reply(204)
             },
         );
+        assert!(
+            app.lock()
+                .unwrap()
+                .db
+                .query_row("SELECT registered FROM share_v3", [], |r| r
+                    .get::<_, bool>(0))
+                .unwrap()
+        );
         let sent = std::cell::RefCell::new(None);
         tick_with(
             &app,
@@ -1147,6 +1161,10 @@ mod tests {
                 *sent.borrow_mut() = body;
                 reply(503)
             },
+        );
+        assert!(
+            sent.borrow().is_some(),
+            "retry fixture must have attempted upload"
         );
         tick_with(&app, &mut b, || true, |_, _, _| panic!("backoff ignored"));
         b.next = None;
@@ -1161,6 +1179,14 @@ mod tests {
         );
         {
             let a = app.lock().unwrap();
+            assert_eq!(
+                a.db.query_row("SELECT acked FROM share_outbox WHERE id='new'", [], |r| r
+                    .get::<_, u32>(
+                    0
+                ))
+                .unwrap(),
+                1
+            );
             a.db.execute("UPDATE share_choice SET state=0", []).unwrap();
         }
         tick_with(&app, &mut b, || false, |_, _, _| panic!("upload on pause"));
@@ -1311,15 +1337,29 @@ mod tests {
         for path in ["register", "raids"] {
             for code in [200, 301, 302, 307, 308, 204] {
                 b.next = None;
+                let called = std::cell::Cell::new(false);
                 tick_with(
                     &app,
                     &mut b,
                     || true,
                     |actual, _, _| {
+                        called.set(true);
                         assert_eq!(actual, path);
                         Ok(Reply { code, retry: None })
                     },
                 );
+                assert!(called.get(), "expected HTTP attempt {path} {code}");
+                let a = app.lock().unwrap();
+                let reg: bool =
+                    a.db.query_row("SELECT registered FROM share_v3", [], |r| r.get(0))
+                        .unwrap();
+                assert_eq!(reg, path == "raids" || code == 204);
+                let acked: u32 =
+                    a.db.query_row("SELECT acked FROM share_outbox WHERE id='new'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(acked, u32::from(path == "raids" && code == 204));
             }
         }
         assert_eq!(app.lock().unwrap().sync, "ok");
@@ -1342,16 +1382,19 @@ mod tests {
             ("raids", 204),
         ] {
             b.next = None;
+            let called = std::cell::Cell::new(false);
             tick_with(
                 &app,
                 &mut b,
                 || true,
                 |p, k, _| {
+                    called.set(true);
                     assert_eq!(p, path);
                     assert_eq!(k, token(&[17; 80]));
                     reply(code)
                 },
             );
+            assert!(called.get(), "expected same-key re-registration step");
         }
         assert_eq!(app.lock().unwrap().sync, "ok");
     }
@@ -1402,7 +1445,14 @@ mod tests {
                 reply(204)
             },
         );
-        assert_eq!(app.lock().unwrap().sync, "ok");
+        let a = app.lock().unwrap();
+        assert_eq!(a.sync, "ok");
+        assert_eq!(
+            a.db.query_row("SELECT acked FROM share_outbox WHERE id='x'", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
     }
 
     #[test]
@@ -1484,15 +1534,28 @@ mod tests {
             .unwrap();
         for code in [200, 503, 204] {
             back.next = None;
+            let called = std::cell::Cell::new(false);
             tick_with(
                 &app,
                 &mut back,
                 || true,
                 |path, _, body| {
+                    called.set(true);
                     assert_eq!(path, "activity");
                     assert_eq!(body.unwrap(), json!({"version":3}));
                     reply(code)
                 },
+            );
+            assert!(called.get(), "daily activity attempt expected");
+            let day: i64 = app
+                .lock()
+                .unwrap()
+                .db
+                .query_row("SELECT day FROM share_activity", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                day,
+                ms("2026-12-31T12:00:00Z").unwrap().div_euclid(DAY_MS) - i64::from(code != 204)
             );
         }
         schema(&app.lock().unwrap().db).unwrap();
@@ -1619,7 +1682,7 @@ mod tests {
                     status
                 );
                 a.db.execute(
-                    "INSERT INTO raid_combat VALUES('a-expired','{\"kills\":3}')",
+                    "INSERT INTO raid_combat VALUES('a-expired','{\"victims\":[],\"kills\":3}')",
                     [],
                 )
                 .unwrap();
