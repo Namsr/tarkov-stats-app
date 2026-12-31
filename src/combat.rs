@@ -53,6 +53,33 @@ pub struct Stats {
     pub mods: Option<u32>,
     pub gear: Option<u32>,
 }
+/// A recorded count, a lower bound from actual rows, or no evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KillCount {
+    Exact(u32),
+    AtLeast(u32),
+    Unknown,
+}
+impl KillCount {
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Exact(n) => n.to_string(),
+            Self::AtLeast(n) => format!("≥ {n}"),
+            Self::Unknown => "—".into(),
+        }
+    }
+
+    fn from_observed(n: u32, complete: bool) -> Self {
+        if complete {
+            Self::Exact(n)
+        } else if n > 0 {
+            Self::AtLeast(n)
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     pub level: u32,
@@ -385,31 +412,112 @@ impl Stats {
         }
         Some(heads)
     }
+    fn observed_kills(&self) -> u32 {
+        // A numbered row proves at least that many kills, even if preceding
+        // rows were skipped. Legacy details may have no faction or index.
+        self.details
+            .iter()
+            .map(|d| d.index)
+            .max()
+            .unwrap_or(0)
+            .max(self.victims.len() as u32)
+            .max(u32::from(!self.details.is_empty()))
+    }
+
+    pub(crate) fn kill_total(&self) -> KillCount {
+        let rows = self.observed_kills();
+        match self.kills {
+            Some(0) if self.xp_parts.get("eliminations").is_some_and(|n| *n > 0) => {
+                KillCount::from_observed(rows, false)
+            }
+            Some(n) if n >= rows => KillCount::Exact(n),
+            _ => KillCount::from_observed(rows, false),
+        }
+    }
+
+    fn faction_count(&self, wanted: &[&str], ambiguous: &[&str]) -> KillCount {
+        let n = self
+            .victims
+            .iter()
+            .filter(|v| wanted.contains(&v.as_str()))
+            .count() as u32;
+        let complete = self.kill_total() == KillCount::Exact(self.victims.len() as u32)
+            && self.details.len() <= self.victims.len()
+            && self.victims.iter().all(|v| {
+                matches!(
+                    v.as_str(),
+                    "PMC"
+                        | "USEC"
+                        | "BEAR"
+                        | "SCAV"
+                        | "BOSS"
+                        | "SNIPER"
+                        | "RAIDER"
+                        | "ROGUE"
+                        | "GUARD"
+                        | "CULTIST"
+                        | "UNTAR"
+                        | "BLACK_DIVISION"
+                        | "INFECTED"
+                        | "GOON"
+                        | "SMUGGLER"
+                        | "RUAF"
+                ) && !ambiguous.contains(&v.as_str())
+            });
+        KillCount::from_observed(n, complete)
+    }
+
+    pub(crate) fn pmc_kills(&self) -> KillCount {
+        self.faction_count(&["PMC", "USEC", "BEAR"], &[])
+    }
+
+    pub(crate) fn other_kills(&self) -> KillCount {
+        self.faction_count(
+            &[
+                "SCAV",
+                "BOSS",
+                "SNIPER",
+                "RAIDER",
+                "ROGUE",
+                "GUARD",
+                "CULTIST",
+                "UNTAR",
+                "BLACK_DIVISION",
+                "INFECTED",
+                "GOON",
+                "SMUGGLER",
+                "RUAF",
+            ],
+            &[],
+        )
+    }
+
     pub fn faction_lines(&self) -> Vec<String> {
         let mut lines = vec![];
         if !self.victims.is_empty() {
-            if self.kills != Some(self.victims.len() as u32) {
-                let n = self.victims.len();
-                lines.push(if let Some(k) = self.kills {
-                    format!("{} {n} / {k}", text("Прочитано строк", "Rows read"))
-                } else {
-                    format!(
-                        "{} {n} · {}",
-                        text("Убийств не менее", "At least"),
-                        text("Список неполный", "Partial list")
-                    )
-                });
+            let n = self.victims.len();
+            match self.kill_total() {
+                KillCount::Exact(k) if k as usize != n => {
+                    lines.push(format!(
+                        "{} {n} / {k}",
+                        text("Прочитано строк", "Rows read")
+                    ));
+                }
+                KillCount::AtLeast(k) => lines.push(format!(
+                    "{} {k} · {} {n} · {}",
+                    text("Убийств не менее", "At least"),
+                    text("Прочитано строк", "Rows read"),
+                    text("список неполный", "partial list")
+                )),
+                _ => {}
             }
             let n = |s: &str| self.victims.iter().filter(|v| *v == s).count();
-            let pmc = n("USEC") + n("BEAR") + n("PMC");
             lines.push(format!(
-                "{} {}   ·   USEC {}   ·   BEAR {}   ·   {} {}",
-                text("ЧВК", "PMC"),
-                pmc,
-                n("USEC"),
-                n("BEAR"),
+                "USEC {}   ·   BEAR {}   ·   {} {}",
+                self.faction_count(&["USEC"], &["PMC"]).label(),
+                self.faction_count(&["BEAR"], &["PMC"]).label(),
                 text("Дикие", "Scavs"),
-                n("SCAV")
+                self.faction_count(&["SCAV"], &[]).label()
             ));
             let mut other = vec![];
             for (key, name) in [
@@ -417,7 +525,7 @@ impl Stats {
                 ("BLACK_DIVISION", "Black Division"),
                 ("GOON", text("Головорезы", "Goons")),
                 ("INFECTED", text("Заражённые", "Infected")),
-                ("UNKNOWN", text("Прочие", "Other")),
+                ("UNKNOWN", text("Фракция неизвестна", "Unknown faction")),
                 ("BOSS", text("Боссы", "Bosses")),
                 ("SNIPER", text("Снайперы", "Snipers")),
                 ("RAIDER", text("Рейдеры", "Raiders")),
@@ -426,7 +534,12 @@ impl Stats {
                 ("CULTIST", text("Сектанты", "Cultists")),
             ] {
                 if n(key) > 0 {
-                    other.push(format!("{name} {}", n(key)))
+                    let count = if key == "UNKNOWN" {
+                        n(key).to_string()
+                    } else {
+                        self.faction_count(&[key], &[]).label()
+                    };
+                    other.push(format!("{name} {count}"))
                 }
             }
             if !other.is_empty() {
@@ -436,6 +549,87 @@ impl Stats {
         lines
     }
 }
+#[test]
+fn kill_counts_distinguish_zero_partial_and_unknown() {
+    use KillCount::*;
+    let cases: &[(Option<u32>, &[&str], KillCount, KillCount)] = &[
+        (None, &[], Unknown, Unknown),
+        (Some(0), &[], Exact(0), Exact(0)),
+        (Some(4), &[], Exact(4), Unknown),
+        (Some(2), &["SCAV", "BOSS"], Exact(2), Exact(0)),
+        (Some(2), &["PMC", "SCAV"], Exact(2), Exact(1)),
+        (Some(2), &["SCAV", "UNKNOWN"], Exact(2), Unknown),
+        (Some(2), &["BEAR", "UNKNOWN"], Exact(2), AtLeast(1)),
+        (Some(4), &["SCAV"], Exact(4), Unknown),
+        (Some(4), &["USEC"], Exact(4), AtLeast(1)),
+        (None, &["SCAV", "PMC"], AtLeast(2), AtLeast(1)),
+        (Some(0), &["SCAV"], AtLeast(1), Unknown),
+        (Some(1), &["FUTURE_FACTION"], Exact(1), Unknown),
+    ];
+    for &(kills, victims, total, pmc) in cases {
+        let stats = Stats {
+            kills,
+            victims: victims.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(stats.kill_total(), total);
+        assert_eq!(stats.pmc_kills(), pmc);
+    }
+    assert_eq!(Exact(0).label(), "0");
+    assert_eq!(Unknown.label(), "—");
+    assert_eq!(AtLeast(2).label(), "≥ 2");
+    let stats = Stats {
+        kills: Some(1),
+        victims: vec!["PMC".into()],
+        ..Default::default()
+    };
+    assert_eq!(stats.faction_count(&["BEAR"], &["PMC"]), Unknown);
+    assert_eq!(stats.faction_count(&["SCAV"], &[]), Exact(0));
+    // No false exact-zero or count when older records contain conflicting rows.
+    let sparse = Stats {
+        kills: Some(1),
+        victims: vec!["SCAV".into()],
+        details: vec![Kill {
+            index: 3,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(sparse.kill_total(), AtLeast(3));
+    assert_eq!(sparse.pmc_kills(), Unknown);
+    let no_faction = Stats {
+        kills: Some(0),
+        details: vec![Kill {
+            index: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(no_faction.kill_total(), AtLeast(1));
+    assert_eq!(no_faction.pmc_kills(), Unknown);
+    let mut legacy_conflict = Stats {
+        kills: Some(0),
+        ..Default::default()
+    };
+    legacy_conflict.xp_parts.insert("eliminations".into(), 300);
+    assert_eq!(legacy_conflict.kill_total(), Unknown);
+    assert_eq!(legacy_conflict.pmc_kills(), Unknown);
+    legacy_conflict.xp_parts.clear();
+    legacy_conflict.xp_parts.insert("combat".into(), 300);
+    assert_eq!(legacy_conflict.kill_total(), Exact(0));
+    let contradictory = Stats {
+        kills: Some(0),
+        victims: vec!["SCAV".into()],
+        ..Default::default()
+    };
+    assert!(
+        !contradictory
+            .faction_lines()
+            .iter()
+            .any(|s| s.contains("1 / 0"))
+    );
+}
+
 #[derive(Default)]
 pub struct Confirm {
     pub result: Stats,
