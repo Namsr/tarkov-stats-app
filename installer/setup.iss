@@ -69,8 +69,8 @@ english.StartupHelp=Tarkov Stats starts in the background when you sign in to Wi
 
 russian.Privacy=Данные и распознавание
 english.Privacy=Data and recognition
-russian.Choices=Настройки сбора данных и хранения логов Tarkov
-english.Choices=Choose how to collect raid data and manage Tarkov logs
+russian.Choices=Настройки сбора данных. Оригинальные логи Tarkov доступны только для чтения.
+english.Choices=Choose how to collect raid data. Original Tarkov logs are read-only.
 russian.CaptionOCR=Распознавать данные рейда (выживание, убийства, статистика)
 english.CaptionOCR=Read raid data (survival, kills, statistics)
 russian.Combat=Распознавать имена, оружие и дистанцию
@@ -81,10 +81,6 @@ russian.Sharing=Обмен статистикой с сайтом
 english.Sharing=Share raid statistics with the website
 russian.Local=При первом включении приложение запросит согласие. Без него журнал останется на ПК.
 english.Local=The app asks for consent before sharing for the first time. Until then your journal stays on this PC.
-russian.RemoveLogs=Удалять импортированные логи Tarkov после выхода из игры
-english.RemoveLogs=Delete imported Tarkov logs after the game exits
-russian.Days=Срок хранения логов в днях
-english.Days=Log retention in days
 
 russian.ClearData=Удалить с этого ПК журнал рейдов, настройки, калибровку, тестовые снимки и логи Tarkov Stats?%n%nОтменить это действие нельзя. Логи игры, отдельные резервные копии и уже отправленные данные сохранятся.%n%nНажмите «Нет», чтобы оставить журнал на ПК.
 english.ClearData=Delete the local journal, preferences, calibration, test captures and Tarkov Stats logs?%n%nThis cannot be undone. Game logs, separate backups and previously shared data will be kept.%n%nChoose No to keep the journal on this PC.
@@ -116,8 +112,6 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless";
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncEnabled"; ValueData: "{code:Choice|4}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncPromptedV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncConsentV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings and NoSharing
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CleanupEnabled"; ValueData: "{code:Choice|5}"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RetentionDays"; ValueData: "{code:Choice|6}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "WatchGame"; ValueData: "{code:WatchValue}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "Language"; ValueData: "{cm:AppLanguage}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
@@ -133,10 +127,8 @@ var
   LogsPage: TInputDirWizardPage;
   StartupHelp: TNewButton;
   Prefs: TWizardPage;
-  Recognition, Details, Sharing, Cleanup: TNewCheckBox;
+  Recognition, Details, Sharing: TNewCheckBox;
   IncludeDetails: Boolean;
-  Days: TNewComboBox;
-  DaysLabel: TNewStaticText;
 
 function FreshSettings(): Boolean;
 begin
@@ -162,14 +154,9 @@ end;
 function Choice(Param: String): String;
 var Selected: Boolean;
 begin
-  if Param = '6' then begin
-    Result := Days.Text;
-    Exit;
-  end;
   Selected := Recognition.Checked;
   if Param = '3' then Selected := Selected and ReadChoice('Borderless')
   else if Param = '4' then Selected := Sharing.Checked
-  else if Param = '5' then Selected := Cleanup.Checked
   else if Param = '7' then Selected := IncludeDetails;
   if Selected then Result := '1' else Result := '0';
 end;
@@ -179,8 +166,6 @@ begin
   if (Sender = Details) and Recognition.Checked then IncludeDetails := Details.Checked;
   Details.Enabled := Recognition.Checked;
   Details.Checked := Recognition.Checked and IncludeDetails;
-  Days.Visible := Cleanup.Checked;
-  DaysLabel.Visible := Cleanup.Checked;
 end;
 
 function OptionBox(Key: String; X, Y: Integer): TNewCheckBox;
@@ -360,7 +345,7 @@ end;
 procedure InitializeWizard();
 var
   Suggested: String;
-  SavedDays, Existing: Cardinal;
+  Existing: Cardinal;
 begin
   LogsPage := CreateInputDirPage(wpSelectDir, CustomMessage('LogsTitle'),
     CustomMessage('LogsDescription'), CustomMessage('LogsInstructions'), False, '');
@@ -384,27 +369,6 @@ begin
   Sharing := OptionBox('Sharing', 0, 105);
   Sharing.Checked := ReadChoice('SyncConsentV3');
   Note('Local', 129, 32);
-  Cleanup := OptionBox('RemoveLogs', 0, 163);
-  Cleanup.Checked := ReadChoice('CleanupEnabled');
-  DaysLabel := TNewStaticText.Create(Prefs);
-  DaysLabel.Parent := Prefs.Surface;
-  DaysLabel.Left := ScaleX(20);
-  DaysLabel.Top := ScaleY(194);
-  DaysLabel.Caption := CustomMessage('Days');
-  Days := TNewComboBox.Create(Prefs);
-  Days.Parent := Prefs.Surface;
-  Days.Style := csDropDownList;
-  Days.Width := ScaleX(92);
-  Days.Left := DaysLabel.Left + DaysLabel.Width + ScaleX(12);
-  Days.Top := ScaleY(190);
-  Days.Items.Add('3');
-  Days.Items.Add('7');
-  Days.Items.Add('14');
-  Days.Items.Add('30');
-  Days.ItemIndex := 1;
-  if RegQueryDWordValue(HKCU, '{#SettingsKey}', 'RetentionDays', SavedDays) then
-    if Days.Items.IndexOf(IntToStr(SavedDays)) >= 0 then Days.ItemIndex := Days.Items.IndexOf(IntToStr(SavedDays));
-  Cleanup.OnClick := @UpdateOptions;
   Recognition.OnClick := @UpdateOptions;
   Details.OnClick := @UpdateOptions;
   UpdateOptions(nil);

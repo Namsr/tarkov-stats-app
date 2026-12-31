@@ -23,7 +23,7 @@ impl SettingsLayout {
             app,
             raids,
             row,
-            bottom: raids + 7 * row,
+            bottom: raids + 5 * row,
         }
     }
 
@@ -66,13 +66,13 @@ fn parse_volume(value: &str) -> Option<u32> {
 
 impl Journal {
     pub(super) fn reset_volume(&self) {
-        set_caption(self.setting_buttons[12], &self.volume.to_string());
+        set_caption(self.setting_buttons[11], &self.volume.to_string());
     }
 
     pub(super) fn commit_volume(&mut self, window: HWND) {
         let mut buf = [0; 16];
         let n =
-            unsafe { GetWindowTextW(self.setting_buttons[12], buf.as_mut_ptr(), buf.len() as i32) };
+            unsafe { GetWindowTextW(self.setting_buttons[11], buf.as_mut_ptr(), buf.len() as i32) };
         if let Some(v) = parse_volume(&String::from_utf16_lossy(&buf[..n as usize]))
             && v != self.volume
         {
@@ -103,15 +103,15 @@ impl Journal {
         let b = &self.setting_buttons;
         place(self.season_picker, right - 128, 69, 128, 30);
         let tools = (app + 3 * row + raids - 30) / 2;
-        place(b[15], right - 270, tools, 112, 30);
-        place(b[14], right - 148, tools, 148, 30);
+        place(b[14], right - 270, tools, 112, 30);
+        place(b[13], right - 148, tools, 148, 30);
         place(b[0], left + 10, app + 1, half - 18, row - 2);
-        place(b[10], left + half + 6, app + 1, half - 16, row - 2);
+        place(b[9], left + half + 6, app + 1, half - 16, row - 2);
         place(b[1], left + 10, app + row + 1, width - 20, row - 2);
         let lang = app + 2 * row + (row - 32) / 2;
         place(b[2], right - 158, lang, 66, 32);
         place(self.english, right - 84, lang, 66, 32);
-        for (i, index) in [6, 7, 8, 9, 3].into_iter().enumerate() {
+        for (i, index) in [5, 6, 7, 8].into_iter().enumerate() {
             place(
                 b[index],
                 left + 10,
@@ -120,21 +120,14 @@ impl Journal {
                 row - 2,
             );
         }
-        place(
-            self.retention,
-            right - 158,
-            raids + 5 * row + (row - 33) / 2,
-            140,
-            130,
-        );
         let sound = layout.sound_center();
-        place(b[11], left + 10, bottom - row + 1, width - 182, row - 2);
-        place(b[12], right - 152, sound - 10, 42, 21);
-        place(b[13], right - 80, sound - 16, 62, 32);
+        place(b[10], left + 10, bottom - row + 1, width - 182, row - 2);
+        place(b[11], right - 152, sound - 10, 42, 21);
+        place(b[12], right - 80, sound - 16, 62, 32);
         let footer = bottom + 31;
-        place(b[4], left, footer, 183, 34);
+        place(b[3], left, footer, 183, 34);
         place(self.extra[5], (left + right - 48) / 2, footer, 48, 34);
-        place(b[5], right - 182, footer, 182, 34);
+        place(b[4], right - 182, footer, 182, 34);
     }
 
     pub(super) fn paint_settings(&self, dc: &Canvas, layout: SettingsLayout) {
@@ -190,7 +183,7 @@ impl Journal {
             MUTED,
             width - 278,
         );
-        for (top, count) in [(app, 3), (raids, 7)] {
+        for (top, count) in [(app, 3), (raids, 5)] {
             rounded(
                 dc,
                 RECT {
@@ -225,16 +218,8 @@ impl Journal {
             TEXT,
             width - 192,
         );
-        draw(
-            text("Срок хранения логов", "Keep log files for"),
-            left + 20,
-            raids + 5 * row + (row - 19) / 2,
-            self.font,
-            if self.cleanup { TEXT } else { MUTED },
-            width - 192,
-        );
         let y = layout.sound_center();
-        let focused = unsafe { GetFocus() == self.setting_buttons[12] };
+        let focused = unsafe { GetFocus() == self.setting_buttons[11] };
         rounded(
             dc,
             RECT {
