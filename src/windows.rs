@@ -155,22 +155,39 @@ pub fn watch_preference() -> Option<bool> {
     setting_flag(w!("WatchGame"))
 }
 
+// The production APP endpoints are not enabled for this release. Keep the
+// implementation and existing queue/credentials, but require a new explicit
+// consent version before any future reactivation.
+pub(crate) const APP_SERVICES_ENABLED: bool = false;
+
 pub fn sync_enabled() -> bool {
-    setting_flag(w!("SyncConsentV3")).unwrap_or(false)
+    APP_SERVICES_ENABLED && setting_flag(w!("SyncConsentV4")).unwrap_or(false)
 }
 
 pub fn sharing_prompt_pending() -> bool {
-    setting_flag(w!("SyncEnabled")).unwrap_or(false)
-        && !setting_flag(w!("SyncPromptedV3")).unwrap_or(false)
+    APP_SERVICES_ENABLED
+        && (setting_flag(w!("SyncEnabled")).unwrap_or(false)
+            || setting_flag(w!("SyncConsentV3")).unwrap_or(false))
+        && !setting_flag(w!("SyncPromptedV4")).unwrap_or(false)
         && !sync_enabled()
 }
 
 pub fn sharing_prompt_done() {
-    write_flag(w!("SyncPromptedV3"), true);
+    if APP_SERVICES_ENABLED {
+        write_flag(w!("SyncPromptedV4"), true);
+    }
 }
 
 pub fn save_sync(enabled: bool) -> bool {
-    write_flag(w!("SyncConsentV3"), enabled)
+    APP_SERVICES_ENABLED && write_flag(w!("SyncConsentV4"), enabled)
+}
+
+// GitHub update checks carry no journal data. Keep the existing choice for
+// users who previously opted in, independently of the paused APP endpoint.
+pub fn update_checks_enabled() -> bool {
+    setting_flag(w!("SyncConsentV4"))
+        .or_else(|| setting_flag(w!("SyncConsentV3")))
+        .unwrap_or(false)
 }
 
 pub fn save_language(english: bool) -> bool {
