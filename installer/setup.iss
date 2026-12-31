@@ -19,7 +19,7 @@
 #else
 #define AppName "Tarkov Stats"
 #endif
-#define AppVersion "0.6.1"
+#define AppVersion "0.6.2"
 #ifdef Preview
 #define SettingsKey "Software\TarkovStatsWizardPreview"
 #else
