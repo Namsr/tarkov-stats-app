@@ -44,13 +44,17 @@ The app and installer support English and Russian. These screenshots use synthet
 
 ## Get the app
 
-Go to [Releases](https://github.com/Namsr/tarkov-stats-app/releases), open a published version and download **`TarkovStatsSetup.exe`** for 64-bit Windows 10 or 11.
+1. Open [**Releases**](https://github.com/Namsr/tarkov-stats-app/releases).
 
-![GitHub release Assets: installer and checksum](docs/screenshots/release-assets.png)
+   ![Releases link on the repository page](docs/screenshots/releases-link.png)
+
+2. Download **`TarkovStatsSetup.exe`** from a published version.
+
+   ![Installer link in GitHub release Assets](docs/screenshots/release-assets.png)
 
 *Assets shown from the private v0.6.1 test draft for illustration; published versions may differ.*
 
-Confirm the Tarkov Logs folder during setup. A fresh journal starts with new raids.
+Windows 10 or 11 (64-bit). Confirm the Tarkov Logs folder during setup. A fresh journal starts with new raids.
 
 <details>
 <summary>Build from source</summary>
