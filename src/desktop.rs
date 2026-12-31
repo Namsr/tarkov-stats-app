@@ -1529,6 +1529,7 @@ impl Journal {
         if mode == 2 {
             set_period(period, 2);
         }
+        let sync = !demo && crate::sync::effective_enabled(&data);
         let ui = Self {
             has_arena,
             design: 2,
@@ -1581,7 +1582,7 @@ impl Journal {
             profile,
             calendar,
             setting_buttons,
-            sync: !demo && crate::windows::sync_enabled(),
+            sync,
             ocr: crate::windows::ocr_enabled(),
             combat: crate::windows::combat_enabled(),
             background: crate::windows::background_enabled(),
@@ -2183,6 +2184,9 @@ impl Journal {
                         "Удаление на сайте не подтверждено; отправка остановлена",
                         "Website deletion pending; uploads stopped",
                     ),
+                    (_, "never_shared") => {
+                        text("Сводки не отправлялись", "No raid summaries were sent")
+                    }
                     (_, "withdrawn") => {
                         text("Сайт подтвердил удаление", "Website deletion confirmed")
                     }
@@ -2845,6 +2849,9 @@ impl Journal {
                             self.setting_labels();
                             self.show_page();
                         } else {
+                            self.sync = crate::sync::effective_enabled(&self.data);
+                            self.setting_labels();
+                            self.show_page();
                             self.sharing_save_error(window);
                         }
                     }

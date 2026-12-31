@@ -267,8 +267,8 @@ impl Journal {
             )
         } else {
             text(
-                "При удалении можно сохранить журнал.",
-                "You can keep your journal when uninstalling.",
+                "Старые рейды не отправляются. Новые сводки хранятся на сайте до удаления.",
+                "Past raids are not sent. New summaries stay on the website until deleted.",
             )
         };
         draw(note, left, bottom + 7, self.small, MUTED, width);

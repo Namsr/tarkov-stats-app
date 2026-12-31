@@ -123,6 +123,8 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS share_outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL,digest TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0,poison INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS share_choice(singleton INTEGER PRIMARY KEY CHECK(singleton=1),state INTEGER NOT NULL CHECK(state IN (0,1,2)));
         INSERT OR IGNORE INTO share_choice VALUES(1,0);
+        CREATE TABLE IF NOT EXISTS share_contact(singleton INTEGER PRIMARY KEY CHECK(singleton=1),phase INTEGER NOT NULL);
+        INSERT OR IGNORE INTO share_contact SELECT 1,CASE WHEN EXISTS(SELECT 1 FROM share_v2) THEN 2 ELSE 0 END;
         CREATE TABLE IF NOT EXISTS share_skipped(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS share_predating(id TEXT PRIMARY KEY);")?;
     for table in SHARE_TABLES {
@@ -168,11 +170,16 @@ fn begin_epoch(db: &mut Connection, cutoff: i64, new_blob: Option<&[u8]>) -> rus
         DELETE FROM share_predating; INSERT INTO share_predating SELECT id FROM raids;",
     )?;
     if let Some(blob) = new_blob {
+        tx.execute("UPDATE share_contact SET phase=0", [])?;
         tx.execute(
             "INSERT INTO share_v2(singleton,cutoff,credential) VALUES(1,?,?)",
             params![cutoff, blob],
         )?;
-    } else if tx.execute("UPDATE share_v2 SET cutoff=? WHERE singleton=1", [cutoff])? != 1 {
+    } else if tx.execute(
+        "UPDATE share_v2 SET cutoff=?,registered=0 WHERE singleton=1",
+        [cutoff],
+    )? != 1
+    {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     tx.execute("UPDATE share_choice SET state=1 WHERE singleton=1", [])?;
@@ -181,25 +188,21 @@ fn begin_epoch(db: &mut Connection, cutoff: i64, new_blob: Option<&[u8]>) -> rus
 
 pub fn apply_setup_choice(shared: &Shared) {
     // Interactive Setup records the user's selection, not simply the default.
-    match windows::setup_share_choice() {
-        Some(true) => {
+    match windows::share_decision() {
+        windows::ShareDecision::SetupNew(at) => {
             let now = Utc::now().timestamp_millis();
             // A missing/future setup timestamp must never reach into old history.
-            let cutoff = windows::setup_share_time()
-                .as_deref()
-                .and_then(ms)
-                .filter(|n| *n > 0 && *n <= now)
-                .unwrap_or(now);
+            let cutoff = ms(&at).filter(|n| *n > 0 && *n <= now).unwrap_or(now);
             if shared.lock().ok().and_then(|a| state(&a.db).ok()) == Some(2) {
                 let _ = windows::save_sync(false);
             } else {
                 let _ = enable_at(shared, cutoff);
             }
         }
-        Some(false) => {
+        windows::ShareDecision::SetupLocal => {
             let _ = disable(shared);
         }
-        None => {}
+        _ => {}
     }
 }
 pub fn enable(shared: &Shared) -> bool {
@@ -259,6 +262,22 @@ pub fn disable(shared: &Shared) -> bool {
     a.sync = "off";
     windows::save_sync(false)
 }
+pub fn effective_enabled(shared: &Shared) -> bool {
+    shared
+        .lock()
+        .ok()
+        .is_some_and(|a| !a.demo && effective(&a.db, windows::sync_enabled()))
+}
+fn effective(db: &Connection, preference: bool) -> bool {
+    preference && state(db).ok() == Some(1)
+}
+fn contact(db: &Connection) -> rusqlite::Result<u8> {
+    db.query_row(
+        "SELECT phase FROM share_contact WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )
+}
 pub fn can_withdraw(shared: &Shared) -> bool {
     shared.lock().ok().is_some_and(|a| {
         !a.demo
@@ -273,8 +292,23 @@ pub fn withdraw(shared: &Shared) -> bool {
     let Ok(mut a) = shared.lock() else {
         return false;
     };
-    if a.demo || credential(&a.db).is_none() {
+    if a.demo || !begin_withdraw(&mut a) {
         return false;
+    }
+    let _ = windows::save_sync(false);
+    true
+}
+fn begin_withdraw(a: &mut crate::App) -> bool {
+    if credential(&a.db).is_none() {
+        return false;
+    }
+    // Until the very first registration is attempted, no server can hold this identity.
+    if contact(&a.db).ok() == Some(0) {
+        if finish_withdraw(&mut a.db).is_err() {
+            return false;
+        }
+        a.sync = "never_shared";
+        return true;
     }
     if a.db
         .execute("UPDATE share_choice SET state=2 WHERE singleton=1", [])
@@ -282,8 +316,6 @@ pub fn withdraw(shared: &Shared) -> bool {
     {
         return false;
     }
-    // Durable state=2 takes priority even if saving the UI preference fails.
-    let _ = windows::save_sync(false);
     a.sync = "withdrawing";
     true
 }
@@ -291,7 +323,7 @@ fn finish_withdraw(db: &mut Connection) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     tx.execute_batch(
         "DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
-        DELETE FROM share_predating; DELETE FROM share_v2; UPDATE share_choice SET state=0;",
+        DELETE FROM share_predating; DELETE FROM share_v2; UPDATE share_choice SET state=0; UPDATE share_contact SET phase=0;",
     )?;
     tx.commit()
 }
@@ -697,7 +729,7 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
     };
     let deleting = choice == 2;
     if !deleting && (choice != 1 || !enabled()) {
-        if a.sync != "withdrawn" {
+        if !matches!(a.sync, "withdrawn" | "never_shared") {
             a.sync = "off";
         }
         return;
@@ -755,6 +787,17 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
         a.sync = "off";
         return;
     }
+    if !deleting
+        && a.db
+            .execute(
+                "UPDATE share_contact SET phase=max(phase,?)",
+                [if reg { 2 } else { 1 }],
+            )
+            .is_err()
+    {
+        a.sync = "error";
+        return;
+    }
     let started = launch(path, &token(&key), Some(body)); // Serialize request start with pause/withdraw.
     drop(a); // Slow network waits never hold the application/UI mutex.
     let response = started.and_then(|complete| complete());
@@ -774,6 +817,17 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
         return;
     }
     match response {
+        Ok(Reply { code: 401, .. }) if deleting && !reg && contact(&a.db).ok() == Some(1) => {
+            // /register was attempted but never acknowledged. By construction no
+            // raid request was possible. A 401 is not confirmation from the server:
+            // only report that this installation never submitted a raid.
+            if finish_withdraw(&mut a.db).is_ok() {
+                a.sync = "never_shared";
+                *back = Retry::default();
+            } else {
+                a.sync = "withdraw_error";
+            }
+        }
         Ok(Reply { code: 204, .. }) if deleting => {
             if finish_withdraw(&mut a.db).is_ok() {
                 a.sync = "withdrawn";
@@ -782,12 +836,14 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
                 a.sync = "withdraw_error";
             }
         }
-        Ok(Reply {
-            code: 200 | 204, ..
-        }) if !deleting => {
+        Ok(Reply { code: 204, .. }) if !deleting => {
             let ack = if !reg {
-                a.db.execute("UPDATE share_v2 SET registered=1", [])
-                    .map(|_| ())
+                (|| -> rusqlite::Result<()> {
+                    let tx = a.db.transaction()?;
+                    tx.execute("UPDATE share_v2 SET registered=1", [])?;
+                    tx.execute("UPDATE share_contact SET phase=2", [])?;
+                    tx.commit()
+                })()
             } else {
                 (|| -> rusqlite::Result<()> {
                     let tx = a.db.transaction()?;
@@ -825,6 +881,11 @@ fn tick_launch<T: FnOnce() -> io::Result<Reply>>(
         }
         response => {
             let (code, retry) = response.map(|r| (r.code, r.retry)).unwrap_or((0, None));
+            if code == 401 && !deleting && reg {
+                // A restored server may no longer know this installation. Only
+                // retry the SAME key; a revoked installation stays revoked.
+                let _ = a.db.execute("UPDATE share_v2 SET registered=0", []);
+            }
             back.attempts = (back.attempts + 1).min(8);
             let mut jitter = [0u8; 1];
             let _ = random(&mut jitter);
@@ -979,6 +1040,16 @@ mod tests {
             add(&a.db, "new", "woods", "2026-12-30T05:10:23.457Z");
         }
         tick_with(&app, &mut b, || false, |_, _, _| panic!("declined upload"));
+        tick_with(
+            &app,
+            &mut b,
+            || true,
+            |path, k, _| {
+                assert_eq!(path, "register");
+                assert_eq!(k, token(&[31; 80]));
+                reply(204)
+            },
+        );
         tick_with(
             &app,
             &mut b,
@@ -1198,6 +1269,135 @@ mod tests {
         assert_eq!(rec[1].2["raids"].as_array().unwrap().len(), 1);
         assert_eq!(rec[3].2, json!({"version":2}));
         assert_eq!(app.lock().unwrap().sync, "withdrawn");
+    }
+    #[test]
+    fn only_204_acknowledges_committed_operations() {
+        let app = test_app();
+        let mut b = Retry::default();
+        {
+            let mut a = app.lock().unwrap();
+            let blob = crypt(&[29; 80], true).unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "new", "woods", "2026-12-30T06:00:00Z");
+        }
+        for path in ["register", "raids", "delete"] {
+            if path == "delete" {
+                app.lock()
+                    .unwrap()
+                    .db
+                    .execute("UPDATE share_choice SET state=2", [])
+                    .unwrap();
+            }
+            for code in [200, 301, 302, 307, 308, 204] {
+                b.next = None;
+                tick_with(
+                    &app,
+                    &mut b,
+                    || true,
+                    |actual, _, _| {
+                        assert_eq!(actual, path);
+                        Ok(Reply {
+                            code,
+                            body: "<html>not an acknowledgement</html>".into(),
+                            retry: None,
+                        })
+                    },
+                );
+            }
+        }
+        assert!(!can_withdraw(&app));
+    }
+    #[test]
+    fn immediate_withdraw_is_local_and_unconfirmed_register_cannot_strand_user() {
+        let app = test_app();
+        let mut b = Retry::default();
+        for attempted in [false, true] {
+            {
+                let mut a = app.lock().unwrap();
+                let key = crypt(&[19; 80], true).unwrap();
+                begin_epoch(&mut a.db, 1, Some(&key)).unwrap();
+                assert!(effective(&a.db, true));
+            }
+            if attempted {
+                tick_with(
+                    &app,
+                    &mut b,
+                    || true,
+                    |p, _, _| {
+                        assert_eq!(p, "register");
+                        reply(503)
+                    },
+                );
+            }
+            {
+                let mut a = app.lock().unwrap();
+                assert!(begin_withdraw(&mut a));
+                assert!(!effective(&a.db, true));
+            }
+            if attempted {
+                tick_with(
+                    &app,
+                    &mut b,
+                    || false,
+                    |p, _, _| {
+                        assert_eq!(p, "delete");
+                        reply(401)
+                    },
+                );
+            }
+            tick_with(
+                &app,
+                &mut b,
+                || true,
+                |_, _, _| panic!("never-contacted installation sent an HTTP request"),
+            );
+            assert!(!can_withdraw(&app));
+            assert_eq!(app.lock().unwrap().sync, "never_shared");
+        }
+    }
+    #[test]
+    fn restored_server_reregisters_same_key_and_never_bypasses_revocation() {
+        let app = test_app();
+        let mut b = Retry::default();
+        let blob = crypt(&[17; 80], true).unwrap();
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
+            add(&a.db, "new", "woods", "2026-01-03T02:05:00Z");
+        }
+        for (path, code) in [
+            ("register", 204),
+            ("raids", 401),
+            ("register", 401),
+            ("register", 204),
+            ("raids", 204),
+        ] {
+            b.next = None;
+            tick_with(
+                &app,
+                &mut b,
+                || true,
+                |p, k, _| {
+                    assert_eq!(p, path);
+                    assert_eq!(k, token(&[17; 80]));
+                    reply(code)
+                },
+            );
+        }
+        let mut a = app.lock().unwrap();
+        assert_eq!(a.sync, "ok");
+        assert!(begin_withdraw(&mut a));
+        drop(a);
+        tick_with(
+            &app,
+            &mut b,
+            || false,
+            |p, _, _| {
+                assert_eq!(p, "delete");
+                reply(401)
+            },
+        );
+        assert!(can_withdraw(&app));
     }
     #[test]
     fn omitted_map_and_late_correction() {
