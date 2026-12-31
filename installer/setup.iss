@@ -20,6 +20,7 @@
 #define AppName "Tarkov Stats"
 #endif
 #define AppVersion "0.6.2"
+#define PrivacyNoticeSHA LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\PRIVACY.md"))
 #ifdef Preview
 #define SettingsKey "Software\TarkovStatsWizardPreview"
 #else
@@ -95,8 +96,12 @@ russian.Capture=Захват окна игры до 90 секунд после �
 english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
 russian.ShareNew=Делиться статистикой рейдов и активности
 english.ShareNew=Share raid and activity statistics
-russian.Local=Для общей анонимной статистики Tarkov Stats. «Далее» подтверждает выбор.
-english.Local=For anonymous Tarkov Stats community statistics. Next confirms your choice.
+russian.Local=Для общей статистики Tarkov Stats: временный ID установки и ежедневная активность, даже без рейдов.
+english.Local=For Tarkov Stats community statistics: temporary installation ID and daily activity, even without raids.
+russian.ShareAllow=Разрешить отправку
+english.ShareAllow=Allow sharing
+russian.ShareKeep=Оставить локально
+english.ShareKeep=Keep local
 
 russian.SharePolicy=Политика приватности…
 english.SharePolicy=Privacy notice…
@@ -133,7 +138,7 @@ Type: files; Name: "{userstartup}\Tarkov Stats.lnk"; Check: FreshSettings
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TarkovStatsApp"; ValueData: """{app}\tarkov-stats-app.exe"" --watch-game"; Tasks: watchgame; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "TarkovStatsApp"; Check: FreshSettings and WatchDisabled; Flags: deletevalue
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "AggregateExchangeV6"; ValueData: "{code:SetupShareValue}"; Check: ExchangeChoiceConfirmed
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "AggregateExchangeV7"; ValueData: "{code:SetupShareValue}"; Check: ExchangeChoiceConfirmed
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RaidOCR"; ValueData: "{code:Choice|0}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; ValueData: "{code:Choice|1}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetails"; ValueData: "{code:Choice|7}"; Flags: uninsdeletevalue; Check: FreshSettings
@@ -152,11 +157,13 @@ Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: 
 [Code]
 var
   LogsPage: TInputDirWizardPage;
-  StartupHelp, SharePolicy: TNewButton;
+  StartupHelp, SharePolicy, ShareAllow, ShareKeep: TNewButton;
   Prefs: TWizardPage;
   Recognition, Details, ShareNew: TNewCheckBox;
-  IncludeDetails, ShareReviewed: Boolean;
+  IncludeDetails, ShareReviewed, ShareAllowed, SharePageActive, SharePolicyAvailable, SharePolicyBroken: Boolean;
   ShareReviewedAt: String;
+  SavedBackLeft: Integer;
+  SavedNextDefault: Boolean;
 type
   TShareSystemTime = record
     Year, Month, DayOfWeek, Day, Hour, Minute, Second, Millis: Word;
@@ -164,7 +171,7 @@ type
 procedure GetShareSystemTime(var T: TShareSystemTime);
   external 'GetSystemTime@kernel32.dll stdcall';
 function SetupShareValue(Param: String): String;
-begin if ShareNew.Checked then Result := 'accept:' + ShareReviewedAt else Result := 'decline'; end;
+begin if ShareAllowed then Result := 'accept:' + ShareReviewedAt else Result := 'decline'; end;
 function ExchangeChoiceConfirmed(): Boolean;
 begin
   Result := ShareReviewed and not WizardSilent and (ExpandConstant('{param:APPUPDATE|0}') <> '1');
@@ -227,23 +234,42 @@ begin
   LabelText.Caption := CustomMessage(Key);
 end;
 
+function LoadSharePolicy(var Policy: String): Boolean;
+var Raw: AnsiString; Path: String;
+begin
+  Result := False;
+  try
+    Path := ExpandConstant('{tmp}\TarkovStats-Privacy-Notice.md');
+    if not FileExists(Path) then ExtractTemporaryFile('TarkovStats-Privacy-Notice.md');
+    if CompareText(GetSHA256OfFile(Path), '{#PrivacyNoticeSHA}') <> 0 then Exit;
+    if not LoadStringFromFile(Path, Raw) then Exit;
+    Policy := UTF8Decode(Raw);
+    Result := (Pos('## English', Policy) > 0) and (Pos('## Русский', Policy) > 0);
+  except
+    Result := False;
+  end;
+end;
+
+procedure PolicyFailed();
+begin
+  SharePolicyAvailable := False;
+  SharePolicyBroken := True;
+  ShareAllow.Enabled := False;
+  MsgBox(CustomMessage('PolicyError'), mbError, MB_OK);
+end;
+
 procedure ShowSharePolicy(Sender: TObject);
 var
   Form: TSetupForm;
   Memo: TNewMemo;
   CloseButton: TNewButton;
-  Raw: AnsiString;
-  Policy, Path: String;
+  Policy: String;
   RussianAt: Integer;
 begin
-  Path := ExpandConstant('{tmp}\TarkovStats-Privacy-Notice.md');
-  if not FileExists(Path) then
-    ExtractTemporaryFile('TarkovStats-Privacy-Notice.md');
-  if not LoadStringFromFile(Path, Raw) then begin
-    MsgBox(CustomMessage('PolicyError'), mbError, MB_OK);
+  if not SharePolicyAvailable or not LoadSharePolicy(Policy) then begin
+    PolicyFailed();
     Exit;
   end;
-  Policy := UTF8Decode(Raw);
   RussianAt := Pos('## Русский', Policy);
   if RussianAt > 0 then begin
     if ActiveLanguage() = 'russian' then
@@ -256,9 +282,10 @@ begin
   StringChangeEx(Policy, '**', '', True);
   StringChangeEx(Policy, '## ', '', True);
   StringChangeEx(Policy, '# ', '', True);
-  Form := CreateCustomForm(ScaleX(548), ScaleY(380), False, True);
   try
-    Form.Caption := CustomMessage('SharePolicy');
+    Form := CreateCustomForm(ScaleX(548), ScaleY(380), False, True);
+    try
+      Form.Caption := CustomMessage('SharePolicy');
     Memo := TNewMemo.Create(Form);
     Memo.Parent := Form;
     Memo.Left := ScaleX(12);
@@ -281,10 +308,37 @@ begin
     CloseButton.Cancel := True;
     Form.ActiveControl := Memo;
     Form.FlipAndCenterIfNeeded(True, WizardForm, False);
-    Form.ShowModal();
-  finally
-    Form.Free();
+      Form.ShowModal();
+    finally
+      Form.Free();
+    end;
+  except
+    PolicyFailed();
   end;
+end;
+
+procedure ConfirmShare(Sender: TObject);
+var T: TShareSystemTime; Policy: String;
+begin
+  { The checkbox is only a displayed preference; neither a checked default
+    nor the ordinary Next action authorizes a transfer. The two dedicated
+    actions are the only way to record a choice on this visible page. }
+  if not SharePageActive or WizardSilent or not FreshSettings() then Exit;
+  if (Sender <> ShareAllow) and (Sender <> ShareKeep) then Exit;
+  if Sender = ShareAllow then begin
+    if not SharePolicyAvailable or not LoadSharePolicy(Policy) then begin
+      PolicyFailed();
+      Exit;
+    end;
+  end;
+  ShareAllowed := Sender = ShareAllow;
+  ShareNew.Checked := ShareAllowed;
+  GetShareSystemTime(T);
+  ShareReviewedAt := Format('%.4d-%.2d-%.2dT%.2d:%.2d:%.2d.%.3dZ', [T.Year,T.Month,T.Day,T.Hour,T.Minute,T.Second,T.Millis]);
+  ShareReviewed := True;
+  { Advance through the normal wizard, but authorization comes only from
+    the explicit action above, never from generic navigation. }
+  WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
 procedure ShowStartupHelp(Sender: TObject);
@@ -462,7 +516,7 @@ begin
   else IncludeDetails := not RegValueExists(HKCU, '{#SettingsKey}', 'CombatOCR') or ReadChoice('CombatOCR');
   Note('Capture', 48, 52);
   ShareNew := OptionBox('ShareNew', 0, 100);
-  if RegQueryStringValue(HKCU, '{#SettingsKey}', 'AggregateExchangeV6', ExistingShare) then
+  if RegQueryStringValue(HKCU, '{#SettingsKey}', 'AggregateExchangeV7', ExistingShare) then
     ShareNew.Checked := (ExistingShare = 'on') or (Pos('accept:', ExistingShare) = 1)
   else ShareNew.Checked := True;
   Note('Local', 127, 34);
@@ -474,6 +528,22 @@ begin
   SharePolicy.Height := ScaleY(23);
   SharePolicy.Caption := CustomMessage('SharePolicy');
   SharePolicy.OnClick := @ShowSharePolicy;
+  ShareAllow := TNewButton.Create(WizardForm);
+  ShareAllow.Parent := WizardForm.NextButton.Parent;
+  ShareAllow.Caption := CustomMessage('ShareAllow');
+  ShareAllow.Width := WizardForm.CalculateButtonWidth([ShareAllow.Caption, CustomMessage('ShareKeep')]);
+  ShareAllow.Height := WizardForm.NextButton.Height;
+  ShareAllow.Top := WizardForm.NextButton.Top;
+  ShareAllow.Visible := False;
+  ShareAllow.OnClick := @ConfirmShare;
+  ShareKeep := TNewButton.Create(WizardForm);
+  ShareKeep.Parent := WizardForm.NextButton.Parent;
+  ShareKeep.Caption := CustomMessage('ShareKeep');
+  ShareKeep.Width := ShareAllow.Width;
+  ShareKeep.Height := ShareAllow.Height;
+  ShareKeep.Top := ShareAllow.Top;
+  ShareKeep.Visible := False;
+  ShareKeep.OnClick := @ConfirmShare;
   Recognition.OnClick := @UpdateOptions;
   Details.OnClick := @UpdateOptions;
   UpdateOptions(nil);
@@ -490,29 +560,60 @@ begin
   StartupHelp.OnClick := @ShowStartupHelp;
 end;
 
-#ifdef Preview
 procedure CurPageChanged(CurPageID: Integer);
+var Gap: Integer; Policy: String;
 begin
+  if (CurPageID = Prefs.ID) and not WizardSilent and FreshSettings() then begin
+    ShareReviewed := False;
+    ShareAllowed := False;
+    ShareReviewedAt := '';
+    SharePageActive := True;
+    SavedBackLeft := WizardForm.BackButton.Left;
+    SavedNextDefault := WizardForm.NextButton.Default;
+    Gap := ScaleX(6);
+    ShareKeep.Left := WizardForm.NextButton.Left + WizardForm.NextButton.Width - ShareKeep.Width;
+    ShareAllow.Left := ShareKeep.Left - Gap - ShareAllow.Width;
+    WizardForm.BackButton.Left := ShareAllow.Left - Gap - WizardForm.BackButton.Width;
+    WizardForm.NextButton.Default := False;
+    WizardForm.NextButton.Visible := False;
+    ShareAllow.Visible := True;
+    ShareKeep.Visible := True;
+    SharePolicyAvailable := False;
+    if not SharePolicyBroken then begin
+      SharePolicyAvailable := LoadSharePolicy(Policy);
+      if not SharePolicyAvailable then PolicyFailed();
+    end;
+    ShareAllow.Enabled := SharePolicyAvailable;
+    ShareKeep.Enabled := True;
+    { No affirmative default button or implicit Enter from another field. }
+    WizardForm.ActiveControl := ShareNew;
+  end else if SharePageActive then begin
+    SharePageActive := False;
+    WizardForm.BackButton.Left := SavedBackLeft;
+    WizardForm.NextButton.Default := SavedNextDefault;
+    WizardForm.NextButton.Visible := True;
+    ShareAllow.Visible := False;
+    ShareKeep.Visible := False;
+  end;
+#ifdef Preview
   WizardForm.NextButton.Enabled := CurPageID <> wpReady;
-end;
 #endif
+end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Folder: String;
-  T: TShareSystemTime;
 begin
   Result := True;
+  if (CurPageID = Prefs.ID) and not WizardSilent and FreshSettings() then begin
+    Result := SharePageActive and ShareReviewed;
+    Exit;
+  end;
 #ifdef Preview
   Result := CurPageID <> wpReady;
   Exit;
 #endif
   if not FreshSettings() then Exit;
-  if (CurPageID = Prefs.ID) and not WizardSilent then begin
-    ShareReviewed := True;
-    GetShareSystemTime(T);
-    ShareReviewedAt := Format('%.4d-%.2d-%.2dT%.2d:%.2d:%.2d.%.3dZ', [T.Year,T.Month,T.Day,T.Hour,T.Minute,T.Second,T.Millis]);
-  end;
   if CurPageID <> LogsPage.ID then Exit;
   Folder := ResolveLogFolder(LogsPage.Values[0]);
   Result := Folder <> '';
