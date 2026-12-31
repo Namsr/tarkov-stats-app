@@ -271,6 +271,22 @@ fn col_x(space: i32) -> [i32; 6] {
         space * 91 / 100,
     ]
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryHint {
+    None,
+    FirstRaid,
+    Filtered,
+}
+
+fn history_hint(visible: usize, total: usize, ready: bool, filtered: bool) -> HistoryHint {
+    match (visible, total, ready, filtered) {
+        (0, 0, true, false) => HistoryHint::FirstRaid,
+        (0, 0, false, _) => HistoryHint::None,
+        (0, _, _, _) => HistoryHint::Filtered,
+        _ => HistoryHint::None,
+    }
+}
+
 fn per_page(w: i32, h: i32) -> usize {
     ((h - 389) / if w < 800 { 56 } else { 40 }).max(1) as usize
 }
@@ -1543,8 +1559,26 @@ impl Journal {
             );
         }
         fill(dc, &rect(l, 426, right, 427), BORDER);
-        if self.entries.is_empty() {
-            dc.text(
+        let filtered = self.chosen.is_some()
+            || self.selected_day.is_some()
+            || self.mode != 0
+            || self.role != 0
+            || self.navigation.period != 0;
+        match history_hint(
+            self.entries.len(),
+            self.raids.len(),
+            self.history_ready,
+            filtered,
+        ) {
+            HistoryHint::None => (),
+            HistoryHint::FirstRaid => dc.text(
+                text("Сыграйте свой первый рейд", "Play your first raid"),
+                rect(l + 8, 427, right - 8, (h - 13).max(428)),
+                self.font,
+                0x848582,
+                true,
+            ),
+            HistoryHint::Filtered => dc.text(
                 if arena {
                     text(
                         "Нет матчей по выбранным фильтрам",
@@ -1560,7 +1594,7 @@ impl Journal {
                 self.font,
                 MUTED,
                 true,
-            );
+            ),
         }
     }
     pub(super) fn history_row(
@@ -2087,6 +2121,24 @@ impl Journal {
                 MUTED,
                 a,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_hint_tests {
+    use super::{HistoryHint::*, history_hint};
+
+    #[test]
+    fn only_a_confirmed_empty_unfiltered_journal_prompts_for_a_first_raid() {
+        assert_eq!(history_hint(0, 0, true, false), FirstRaid);
+        assert_eq!(history_hint(0, 0, true, true), Filtered);
+        assert_eq!(history_hint(0, 6, true, true), Filtered);
+        // Old raids outside the default period do not make a journal new.
+        assert_eq!(history_hint(0, 6, true, false), Filtered);
+        assert_eq!(history_hint(1, 6, true, false), None);
+        for filtered in [true, false] {
+            assert_eq!(history_hint(0, 0, false, filtered), None);
         }
     }
 }
