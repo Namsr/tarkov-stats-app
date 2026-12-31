@@ -225,7 +225,7 @@ fn experience_count(line: &str, head: bool) -> Option<u32> {
         .replace('б', "6")
         .parse::<u32>()
         .ok()?;
-    (v > 0 && v <= 99).then_some(v)
+    (v <= 99).then_some(v)
 }
 fn experience_total(p: &Page, readers: &[OcrEngine]) -> [Option<u32>; 2] {
     let mut previous = [None; 2];
@@ -270,6 +270,7 @@ pub(super) struct Session {
     rows: std::collections::BTreeMap<u32, String>,
     pub seen: bool,
     xp_kills: Option<u32>,
+    xp_kills_conflict: bool,
     scroll: bool,
     bottom: Option<u32>,
     // Only keep strips for a local diagnostic contact sheet.
@@ -779,6 +780,18 @@ impl Session {
     pub fn coverage(&self) -> (usize, bool, Option<u32>) {
         (self.rows.len(), self.scroll, self.bottom)
     }
+    fn observe_experience_kills(&mut self, count: Option<u32>) {
+        if self.xp_kills_conflict {
+            return;
+        }
+        if matches!((self.xp_kills, count), (Some(0), Some(n)) | (Some(n), Some(0)) if n > 0) {
+            self.xp_kills = None;
+            self.xp_kills_conflict = true;
+        } else {
+            self.xp_kills = count.or(self.xp_kills);
+        }
+    }
+
     pub fn expected_rows(&self) -> Option<u32> {
         self.xp_kills
             .or(self.bottom)
@@ -786,6 +799,31 @@ impl Session {
     }
     pub fn finish(&mut self) -> Stats {
         let mut s = std::mem::take(&mut self.confirmed.result);
+        // A zero contradicted by a positive counter is not a confirmed zero.
+        // Resolve only using independent complete rows, rather than picking
+        // an arbitrary one of the conflicting counters.
+        let mut xp_kills = self.xp_kills;
+        if self.xp_kills_conflict
+            || matches!((s.kills, xp_kills), (Some(0), Some(n)) | (Some(n), Some(0)) if n > 0)
+        {
+            s.kills = None;
+            xp_kills = None;
+        }
+        // Positive XP awarded specifically for eliminations contradicts a zero.
+        // General combat XP is not evidence that an enemy was killed.
+        if s.xp_parts.get("eliminations").is_some_and(|n| *n > 0) {
+            if s.kills == Some(0) {
+                s.kills = None;
+            }
+            if xp_kills == Some(0) {
+                xp_kills = None;
+            }
+        }
+        // Sparse OCR rows still prove at least their greatest ordinal.
+        let greatest_row = self.rows.keys().next_back().copied().unwrap_or(0);
+        if s.kills.is_some_and(|n| n < greatest_row) {
+            s.kills = None;
+        }
         if !self.rows.is_empty() {
             // Join by the game's row number even if scrolling skipped intermediate rows.
             s.details = self
@@ -812,7 +850,7 @@ impl Session {
         {
             s.kills = None;
         }
-        if let Some(k) = self.xp_kills
+        if let Some(k) = xp_kills
             && k >= s.victims.len() as u32
             && (!self.scroll || k > 10)
             && self.bottom.is_none_or(|v| v == k)
@@ -897,8 +935,10 @@ impl Session {
                 {
                     out.progress = frame.progress.take();
                 }
-                out.kills = out.kills.or(frame.kills);
-                out.headshots = out.headshots.or(frame.headshots);
+                // A zero from a single OCR read is not confirmation. The
+                // replicated experience_total path below verifies explicit zero.
+                out.kills = out.kills.or(frame.kills.filter(|n| *n > 0));
+                out.headshots = out.headshots.or(frame.headshots.filter(|n| *n > 0));
                 let quality = |s: &Stats| {
                     let parts = &s.xp_parts;
                     let sum = ["eliminations", "headshots", "streak", "heavy_damage"]
@@ -917,8 +957,11 @@ impl Session {
                 }
                 if self.xp_kills.is_none() || self.confirmed.result.headshots.is_none() {
                     let [kills, headshots] = experience_total(p, readers);
-                    self.xp_kills = kills.or(self.xp_kills);
-                    self.confirmed.result.headshots = headshots.or(self.confirmed.result.headshots);
+                    self.observe_experience_kills(kills);
+                    let heads = headshots.filter(|n| {
+                        *n > 0 || self.confirmed.result.headshots.is_none_or(|old| old == 0)
+                    });
+                    self.confirmed.result.headshots = heads.or(self.confirmed.result.headshots);
                 }
                 return "end";
             }
@@ -1165,6 +1208,11 @@ fn unknown_event_and_partial_list() {
 fn xp_without_scrolling() {
     assert_eq!(kill_total("Уничтожение противника [В) 1372"), Some(8));
     assert_eq!(kill_total("Enemy kills (13) 3500"), Some(13));
+    assert_eq!(kill_total("Enemy kills (0) 0"), Some(0));
+    assert_eq!(kill_total("Уничтожение противника (0) 0"), Some(0));
+    assert_eq!(experience_count("Headshots (0) 0", true), Some(0));
+    assert_eq!(kill_total("Enemy kills () 0"), None);
+    assert_eq!(kill_total("Enemy kills (O) 0"), None);
     assert_eq!(kill_total("Попадания в голову (7)"), None);
     assert_eq!(kill_total("Уничтожение противника 1372"), None);
     let mut s = Session {
@@ -1178,6 +1226,60 @@ fn xp_without_scrolling() {
     let v = s.finish();
     assert_eq!(v.kills, Some(13));
     assert_eq!(v.victims.len(), 10);
+}
+
+#[test]
+fn confirmed_zero_requires_evidence_and_never_overrides_rows() {
+    assert_eq!(Session::default().finish().kills, None);
+    let mut zero = Session {
+        xp_kills: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(zero.finish().kills, Some(0));
+    let mut contradictory = Session {
+        xp_kills: Some(0),
+        ..Default::default()
+    };
+    contradictory.confirmed.result.kills = Some(0);
+    contradictory.rows.insert(1, "SCAV".into());
+    assert_eq!(contradictory.finish().kills, Some(1));
+    for (a, b) in [(0, 3), (3, 0)] {
+        let mut conflict = Session {
+            xp_kills: Some(b),
+            ..Default::default()
+        };
+        conflict.confirmed.result.kills = Some(a);
+        assert_eq!(conflict.finish().kills, None);
+    }
+    let mut conflict = Session::default();
+    conflict.observe_experience_kills(Some(3));
+    conflict.observe_experience_kills(Some(0));
+    conflict.observe_experience_kills(Some(0));
+    assert_eq!(conflict.finish().kills, None);
+    let mut awarded = Session {
+        xp_kills: Some(0),
+        ..Default::default()
+    };
+    awarded
+        .confirmed
+        .result
+        .xp_parts
+        .insert("eliminations".into(), 300);
+    assert_eq!(awarded.finish().kills, None);
+    let mut combat_only = Session {
+        xp_kills: Some(0),
+        ..Default::default()
+    };
+    combat_only
+        .confirmed
+        .result
+        .xp_parts
+        .insert("combat".into(), 100);
+    assert_eq!(combat_only.finish().kills, Some(0));
+    let mut sparse = Session::default();
+    sparse.confirmed.result.kills = Some(1);
+    sparse.rows.insert(3, "SCAV".into());
+    assert_eq!(sparse.finish().kills, None);
 }
 
 #[test]

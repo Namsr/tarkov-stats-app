@@ -470,6 +470,14 @@ fn run() -> Result<(), &'static str> {
              xp_parts:[("combat",2782),("eliminations",1530),("headshots",962),("streak",252),("heavy_damage",38),("exploration",300),("exit",300),("healing",248),("treatment",166),("food",13),("bonus_pct",12)].into_iter().map(|(k,v)|(k.to_owned(),v)).collect(),
              victims:vec!["BEAR".into(),"SCAV".into()],
              details:[("North_7",164,"head","4"),("Степан Тихий",500,"right_arm","7.9")].into_iter().enumerate().map(|(i,(name,time,hit,distance))|combat::Kill{index:i as u32+1,faction:None,npc_id:None,name:Some(name.into()),weapon:Some("HK 417A2".into()),elapsed:Some(time),hit:Some(hit.into()),distance:Some(distance.into())}).collect(),..Default::default()};
+             for (id, sample) in [
+                 ("demo-5", combat::Stats { kills: Some(0), ..Default::default() }),
+                 ("demo-1", combat::Stats { kills: Some(3), ..Default::default() }),
+                 ("demo-3", combat::Stats { kills: Some(4), victims: vec!["SCAV".into()], ..Default::default() }),
+                 ("demo-4", combat::Stats { kills: Some(2), victims: vec!["SCAV".into(), "BOSS".into()], ..Default::default() }),
+             ] {
+                 db.execute("INSERT INTO raid_combat VALUES (?1,?2)", params![id, serde_json::to_string(&sample).unwrap()])?;
+             }
              db.execute("INSERT INTO raid_combat VALUES ('demo-0',?1)",[serde_json::to_string(&stats).unwrap()])
          }).map_err(|_| {
             text(
