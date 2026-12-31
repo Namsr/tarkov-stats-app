@@ -485,6 +485,20 @@ def upgrade_case():
     subprocess.run([str(candidate_setup),'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/APPUPDATE=1','/LANG=english','/DIR='+str(app),'/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS'],check=True,cwd=root,env=env,timeout=140)
     assert reg(UNINST,'DisplayVersion')=='0.6.2' and digest(exe)==candidate_binary
     assert (app/'PRIVACY.md').read_bytes()==(source/'PRIVACY.md').read_bytes()
+    if os.environ.get('QA_CANONICAL_NOTICE_CHECK')=='1':
+        # Canonical package copies exact original build notices before the
+        # synthetic next-version fixture is produced. Check installed bytes
+        # before updater relaunch. No notice or QA artifacts are published.
+        notice_dir=candidate/'verified-notices'
+        for name,installed in [
+            ('PRIVACY.md',app/'PRIVACY.md'),('LICENSE',app/'LICENSE'),
+            ('THIRD_PARTY_NOTICES.md',app/'THIRD_PARTY_NOTICES.md'),
+            ('Map-Thumbnails-License.md',app/'Map-Thumbnails-License.md'),
+            ('Rust-Crates.txt',app/'licenses'/'Rust-Crates.txt'),
+            ('COPYRIGHT-library.html',app/'licenses'/'COPYRIGHT-library.html'),
+        ]:
+            assert digest(installed)==digest(notice_dir/name), f'Canonical installed notice mismatch: {name}'
+        print('PASS canonical installed privacy, license and dependency notices exact before update.',flush=True)
     assert journal_rows()==rows and {n:reg(KEY,n) for n in names}==saved
     assert reg(KEY,V7,None) is None
     print('PASS official 0.6.1 -> exact 0.6.2 silent upgrade, synthetic journal/preferences preserved; legacy flags do not grant sharing.',flush=True)
