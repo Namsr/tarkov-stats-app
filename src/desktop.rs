@@ -1029,8 +1029,8 @@ unsafe extern "system" fn toggle_style(
                     7 => text("Ошибка передачи данных", "Upload failed"),
                     8 => text("Некоторые данные только на ПК", "Some data stayed local"),
                     9 => text(
-                        "Срок отправки истёк · данные на ПК",
-                        "Window expired · kept on this PC",
+                        "Не принято · данные на ПК",
+                        "Not accepted · kept on this PC",
                     ),
                     10 => text("Приём ограничен · ожидание", "Intake limited · queued"),
                     _ => text("Ожидает проверки", "Not checked yet"),
