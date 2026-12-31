@@ -70,17 +70,19 @@ if upgrade:
 # trusted QA TLS endpoint in this hosted VM, not production or any external host.
 openssl=shutil.which('openssl.exe') or r'C:\Program Files\Git\usr\bin\openssl.exe'
 assert Path(openssl).is_file()
-ca_cert=root/'qa-ca.pem';ca_key=root/'qa-ca-key.pem';leaf_cert=root/'qa-leaf.pem';leaf_key=root/'qa-leaf-key.pem';csr=root/'qa-leaf.csr'
+ca_cert=root/'qa-endpoint-trust.pem';ca_key=root/'qa-endpoint-key.pem'
+# Trust only a one-day self-signed endpoint certificate on this disposable VM.
+# Direct trust avoids any dependency on network certificate revocation services.
+leaf_cert=ca_cert;leaf_key=ca_key
 def openssl_run(args):
     p=subprocess.run([openssl,*args],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=40)
     assert p.returncode==0,'Ephemeral TLS certificate generation failed'
-openssl_run(['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-sha256','-subj','/CN=Tarkov Stats Disposable QA',
-             '-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign',
+openssl_run(['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-sha256','-subj','/CN=api.github.com',
+             '-addext','basicConstraints=critical,CA:TRUE',
+             '-addext','keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign,cRLSign',
+             '-addext','extendedKeyUsage=serverAuth',
+             '-addext','subjectAltName=DNS:api.github.com,DNS:github.com,DNS:tarkovstats.ru',
              '-keyout',str(ca_key),'-out',str(ca_cert)])
-openssl_run(['req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=api.github.com','-keyout',str(leaf_key),'-out',str(csr)])
-ext=root/'leaf-ext.txt'
-ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:api.github.com,DNS:github.com,DNS:tarkovstats.ru\n',encoding='ascii')
-openssl_run(['x509','-req','-in',str(csr),'-CA',str(ca_cert),'-CAkey',str(ca_key),'-CAcreateserial','-days','1','-sha256','-extfile',str(ext),'-out',str(leaf_cert)])
 thumb=hashlib.sha1(ssl.PEM_cert_to_DER_cert(ca_cert.read_text(encoding='ascii'))).hexdigest()
 
 class Mock:
@@ -178,17 +180,21 @@ threading.Thread(target=server.serve_forever,daemon=True).start()
 proxy=f'http://127.0.0.1:{server.server_address[1]}'
 env={k:v for k,v in os.environ.items() if not any(t in k.upper() for t in ('TOKEN','PASSWORD','PROXY','SSLKEYLOG','CURL_CA_BUNDLE','SSL_CERT_FILE','SSL_CERT_DIR'))}
 env['HTTPS_PROXY']=proxy;env['HTTP_PROXY']=proxy;env['NO_PROXY']=''
-cert_installed=False;fw_name='TarkovStats-Synthetic-QA-Curl'
+cert_installed=False;fw_installed=False;fw_name='TarkovStats-Synthetic-QA-Curl'
 def ps(code):
     p=subprocess.run(['pwsh','-NoProfile','-NonInteractive','-Command',code],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
-    assert p.returncode==0,'Disposable firewall setup failed'
+    assert p.returncode==0,'Disposable VM configuration failed: '+p.stderr.decode('utf-8','replace')[-350:]
 def blocked_app_setup():
-    global cert_installed
-    subprocess.run(['certutil.exe','-f','-user','-addstore','Root',str(ca_cert)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=40)
+    global cert_installed,fw_installed
+    # CurrentUser Root can trigger a modal trust prompt even with certutil -f.
+    # This is an administrative, disposable GitHub-hosted machine, not a user PC.
+    ps("$ErrorActionPreference='Stop'; Import-Certificate -FilePath '"+str(ca_cert)+"' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null")
     cert_installed=True
+    print('Disposable runner LocalMachine trust installed (removed in finally).',flush=True)
     # Block the exact system curl binary's non-loopback routes on this disposable
     # VM. Only this process-scoped proxy can serve synthetic HTTPS; no hosts/DNS changes.
     ps("$ErrorActionPreference='Stop'; New-NetFirewallRule -DisplayName '"+fw_name+"' -Direction Outbound -Action Block -Program '"+str(system_curl)+"' -RemoteAddress @('0.0.0.0/2','64.0.0.0/3','96.0.0.0/4','112.0.0.0/5','120.0.0.0/6','124.0.0.0/7','126.0.0.0/8','128.0.0.0/1','::/0') -Profile Any | Out-Null")
+    fw_installed=True
     out=subprocess.check_output([str(system_curl),'-q','--silent','--show-error','--fail','--proto','=https','--max-time','15',API],env=env,timeout=25)
     assert json.loads(out)==mock.meta,'HTTPS endpoint not locally trusted/served'
     print('PASS exact system curl verified local synthetic HTTPS using ephemeral runner-only CA (no insecure flags).',flush=True)
@@ -429,7 +435,8 @@ try:
 finally:
     try:stop_apps()
     finally:server.shutdown();server.server_close()
-    try:ps("Get-NetFirewallRule -DisplayName '"+fw_name+"' -ErrorAction SilentlyContinue | Remove-NetFirewallRule")
+    try:
+        if fw_installed:ps("Get-NetFirewallRule -DisplayName '"+fw_name+"' -ErrorAction SilentlyContinue | Remove-NetFirewallRule")
     finally:
-        if cert_installed:subprocess.run(['certutil.exe','-user','-delstore','Root',thumb],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+        if cert_installed:subprocess.run(['certutil.exe','-delstore','Root',thumb],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=True)
 
