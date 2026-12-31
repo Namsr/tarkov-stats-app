@@ -110,6 +110,9 @@ using System.Text;
 class Entry {
     [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
     static extern uint GetLongPathName(string path, StringBuilder full, uint size);
+    [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool MoveFileEx(string from, string to, uint flags);
     static string LongPath(string path) {
         var b=new StringBuilder(32768);
         uint n=GetLongPathName(Path.GetFullPath(path),b,(uint)b.Capacity);
@@ -117,6 +120,7 @@ class Entry {
     }
     static int Main(string[] args) {
         string root = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
+        if (args.Length!=0) root=Path.Combine(Path.GetDirectoryName(root),"installed app");
         if (!File.Exists(Path.Combine(root, "fixture-only"))) return 90;
         if (args.Length != 0) {
             if (Array.IndexOf(args, "/APPUPDATE=1") < 0) return 91;
@@ -132,7 +136,10 @@ class Entry {
                 String.Equals(received,root,StringComparison.OrdinalIgnoreCase)?"case":"long/short alias");
             File.WriteAllText(Path.Combine(root, "setup-started"), "yes");
             if (File.Exists(Path.Combine(root, "deny-install"))) return 5;
-            File.Copy(Path.Combine(root, "new-journal.exe"), Path.Combine(root, "test journal.exe"), true);
+            // Exercise a Windows installer-style rename into an existing installation.
+            string next=Path.Combine(root, "stage new file.tmp");
+            File.Copy(Path.Combine(root, "new-journal.exe"), next);
+            if (!MoveFileEx(next,Path.Combine(root,"test journal.exe"),1u)) return 96;
             return 0;
         }
 #if NEW
@@ -189,11 +196,15 @@ fn windows_handoff_verifies_installs_and_restarts_the_right_version() {
         ("installer error", "old", "install-5"),
     ] {
         // Spaces and an apostrophe in the directory exercise Windows argument quoting.
-        let dir = base.join(format!("test's folder {case}"));
+        let case_root = base.join(format!("test's folder {case}"));
+        fs::create_dir(&case_root).unwrap();
+        let dir = case_root.join("installed app");
+        let stage = case_root.join("download cache");
         fs::create_dir(&dir).unwrap();
+        fs::create_dir(&stage).unwrap();
         fs::write(dir.join("fixture-only"), []).unwrap();
         let app = dir.join("test journal.exe");
-        let setup = dir.join("Setup-test.exe");
+        let setup = stage.join("Setup-test.exe");
         fs::copy(&old, &setup).unwrap();
         fs::copy(&old, &app).unwrap();
         fs::copy(&new, dir.join("new-journal.exe")).unwrap();
@@ -202,7 +213,7 @@ fn windows_handoff_verifies_installs_and_restarts_the_right_version() {
             fs::write(dir.join("deny-install"), []).unwrap();
         }
         let d = Download {
-            pins: Pins::directories(&dir, false).unwrap(),
+            pins: Pins::directories(&stage, false).unwrap(),
             path: setup.clone(),
             hash: if case == "bad hash" {
                 "0".repeat(64)
