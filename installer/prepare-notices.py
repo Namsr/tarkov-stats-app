@@ -1,11 +1,13 @@
-"""Collect upstream notices for this locked Windows build. Run before ISCC."""
+"""Build the release EXE and collect its upstream notices. Run before ISCC."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target" / "notices"
@@ -51,6 +53,8 @@ def collect(target):
         for f in files:
             # Preserve the upstream wording, including its attribution; only normalize line endings.
             body = f.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+            if not body.strip():
+                raise ValueError(f"{name}: empty upstream notice {f.name}")
             key = hashlib.sha256(body.encode()).hexdigest()
             if key not in blocks:
                 blocks[key] = [body, []]
@@ -63,32 +67,79 @@ def collect(target):
     return "\n\n".join(sections) + "\n", len(packages)
 
 
+def write_atomic(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build(target, rustc):
+    # Cargo reports the executable it actually produced, even with a custom target directory.
+    args = ["cargo", "build", "--release", "--locked", "--target", target, "--message-format=json-render-diagnostics"]
+    env = dict(os.environ, RUSTC=rustc)
+    result = subprocess.run(args, cwd=ROOT, env=env, text=True, encoding="utf-8",
+                            stdout=subprocess.PIPE, check=True)
+    records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    paths = [Path(m["executable"]) for m in records
+             if m["reason"] == "compiler-artifact" and m["target"]["name"] == "tarkov-stats-app"
+             and m["target"]["kind"] == ["bin"] and m.get("executable")]
+    if len(paths) != 1 or not paths[0].is_file():
+        raise ValueError("Cargo did not identify precisely one application EXE")
+    return paths[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", help="Rust Windows target used for the installer EXE (defaults to rustc host)")
+    parser.add_argument("--target", help="x86-64 Windows target (defaults to the rustc host)")
     args = parser.parse_args()
-    version = output(["rustc", "-vV"])
+    OUT.mkdir(parents=True, exist_ok=True)
+    marker = OUT / "lock-sha.iss"
+    marker.unlink(missing_ok=True)  # Failure or interruption must leave no valid prior stamp.
+    rustc = shutil.which(os.environ.get("RUSTC") or "rustc")
+    if not rustc:
+        parser.error("Cannot find the release rustc compiler.")
+    version = output([rustc, "-vV"])
     host = re.search(r"^host: (\S+)$", version, re.M).group(1)
     target = args.target or host
     if not re.fullmatch(r"x86_64-pc-windows-(gnu|msvc|gnullvm)", target):
         parser.error("Pass --target for the x86-64 Windows binary being packaged.")
-    std_dir = Path(output(["rustc", "--print", "sysroot"])) / "share/doc/rust"
+    std_dir = Path(output([rustc, "--print", "sysroot"])) / "share/doc/rust"
     notice = std_dir / "COPYRIGHT-library.html"
-    if not notice.is_file() or not (std_dir / "licenses").is_dir():
-        parser.error("Install the rust-docs component for the matching release toolchain first.")
+    texts = sorted((std_dir / "licenses").glob("*.txt"))
+    if not notice.is_file() or not notice.stat().st_size or not texts or not all(f.stat().st_size for f in texts):
+        parser.error("Install complete rust-docs for the matching release toolchain first.")
+    lock, manifest = ROOT / "Cargo.lock", ROOT / "Cargo.toml"
+    initial = (digest(lock), digest(manifest))
+    exe = build(target, rustc)
     contents, n = collect(target)
-    OUT.mkdir(parents=True, exist_ok=True)
-    for f in sorted((std_dir / "licenses").glob("*.txt")):
+    contents = "Rust release toolchain:\n" + version + "\n\n" + contents
+    for f in texts:
         contents += "\n\nRust toolchain / " + f.name + "\n\n" + f.read_text(encoding="utf-8-sig")
-    (OUT / "Rust-Crates.txt").write_text(contents, encoding="utf-8", newline="\n")
-    shutil.copyfile(notice, OUT / "COPYRIGHT-library.html")
-    lock_hash = hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()
-    manifest_hash = hashlib.sha256((ROOT / "Cargo.toml").read_bytes()).hexdigest()
-    (OUT / "lock-sha.iss").write_text(
-        f'#define NoticeLockSHA "{lock_hash}"\n#define NoticeManifestSHA "{manifest_hash}"\n',
-        encoding="ascii",
-    )
-    print(f"Prepared upstream notices for {n} dependency versions and the Rust standard library ({target}).")
+    crate_out, std_out = OUT / "Rust-Crates.txt", OUT / "COPYRIGHT-library.html"
+    staged = ROOT / "target/release/tarkov-stats-app.exe"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    exe_bytes, crate_bytes, std_bytes = exe.read_bytes(), contents.encode("utf-8"), notice.read_bytes()
+    if exe.resolve() != staged.resolve():
+        write_atomic(staged, exe_bytes)
+    write_atomic(crate_out, crate_bytes)
+    write_atomic(std_out, std_bytes)
+    if initial != (digest(lock), digest(manifest)):
+        raise ValueError("Cargo inputs changed during packaging; run again.")
+    expected = {"NoticeLockSHA": initial[0], "NoticeManifestSHA": initial[1],
+                "NoticeExeSHA": hashlib.sha256(exe_bytes).hexdigest(),
+                "NoticeCratesSHA": hashlib.sha256(crate_bytes).hexdigest(),
+                "NoticeStdSHA": hashlib.sha256(std_bytes).hexdigest()}
+    stamp = "".join(f'#define {name} "{value}"\n' for name, value in expected.items())
+    write_atomic(marker, stamp.encode("ascii"))  # Must be the last write.
+    print(f"Prepared a Windows release binary and notices for {n} dependency versions ({target}).")
 
 
 if __name__ == "__main__":

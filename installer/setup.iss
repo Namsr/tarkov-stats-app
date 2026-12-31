@@ -1,6 +1,18 @@
 ﻿#include "..\target\notices\lock-sha.iss"
-#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\Cargo.lock")) != NoticeLockSHA || LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\Cargo.toml")) != NoticeManifestSHA
-#error Dependency notices are stale. Run python installer/prepare-notices.py before packaging.
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\Cargo.lock")) != NoticeLockSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\Cargo.toml")) != NoticeManifestSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\tarkov-stats-app.exe")) != NoticeExeSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\notices\Rust-Crates.txt")) != NoticeCratesSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
+#endif
+#if LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\notices\COPYRIGHT-library.html")) != NoticeStdSHA
+#error Package input changed. Run python installer/prepare-notices.py before packaging.
 #endif
 #ifdef Preview
 #define AppName "Tarkov Stats Preview"
