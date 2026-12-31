@@ -1,0 +1,39 @@
+name: Verify exact integrated APP head (MSVC)
+run-name: Integrated APP tree verification (tests only)
+on:
+  push:
+    branches: [verification/app062-integrated-dec31]
+permissions:
+  contents: read
+concurrency:
+  group: app062-integrated-verification
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      APP_REVISION: 87617cc823abb4e31c2bd0a1c42e5bc82c1e226d
+      APP_TREE: 9d02110498b0c79a6e8fd0ec55efcb691511ee5a
+    steps:
+      - name: Check out exact integrated head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.APP_REVISION }}
+          persist-credentials: false
+      - name: Verify source tree and run full mandatory tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows runner required' }
+          if ((git rev-parse HEAD).Trim() -ne $env:APP_REVISION -or (git rev-parse 'HEAD^{tree}').Trim() -ne $env:APP_TREE) { throw 'Wrong integrated tree' }
+          if (git status --porcelain) { throw 'Dirty integrated source' }
+          Write-Host "APP_REVISION=$env:APP_REVISION APP_TREE=$env:APP_TREE"
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC unavailable' }
+          $toolchain=rustc -vV; $toolchain
+          if ($toolchain -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Wrong Rust host' }
+          cargo +stable test --locked -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Integrated tests failed' }
+          if (git status --porcelain) { throw 'Tracked source changed' }
+
