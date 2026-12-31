@@ -100,6 +100,10 @@ english.Local=With sharing checked, Next allows new raid summaries (day, map, ou
 
 russian.SharePolicy=Политика приватности…
 english.SharePolicy=Privacy notice…
+russian.PolicyClose=Закрыть
+english.PolicyClose=Close
+russian.PolicyError=Не удалось открыть встроенную политику приватности. Повторите запуск установщика.
+english.PolicyError=Could not open the included privacy notice. Restart Setup and try again.
 
 russian.ClearData=Удалить с этого ПК журнал рейдов, настройки, калибровку, тестовые снимки и логи Tarkov Stats?%n%nОтменить это действие нельзя. Логи игры, отдельные резервные копии и уже отправленные данные сохранятся.%n%nНажмите «Нет», чтобы оставить журнал на ПК.
 english.ClearData=Delete the local journal, preferences, calibration, test captures and Tarkov Stats logs?%n%nThis cannot be undone. Game logs, separate backups and previously shared data will be kept.%n%nChoose No to keep the journal on this PC.
@@ -115,6 +119,7 @@ Source: "tarkov-stats.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\map-thumbnails\LICENSE.md"; DestDir: "{app}"; DestName: "Map-Thumbnails-License.md"
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\PRIVACY.md"; DestName: "TarkovStats-Privacy-Notice.md"; Flags: dontcopy noencryption
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\notices\Rust-Crates.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\target\notices\COPYRIGHT-library.html"; DestDir: "{app}\licenses"; Flags: ignoreversion
@@ -223,10 +228,63 @@ begin
 end;
 
 procedure ShowSharePolicy(Sender: TObject);
-var ErrorCode: Integer;
+var
+  Form: TSetupForm;
+  Memo: TNewMemo;
+  CloseButton: TNewButton;
+  Raw: AnsiString;
+  Policy, Path: String;
+  RussianAt: Integer;
 begin
-  if not ShellExec('open', 'https://github.com/Namsr/tarkov-stats-app/blob/main/PRIVACY.md', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then
-    MsgBox('https://github.com/Namsr/tarkov-stats-app/blob/main/PRIVACY.md', mbInformation, MB_OK);
+  Path := ExpandConstant('{tmp}\TarkovStats-Privacy-Notice.md');
+  if not FileExists(Path) then
+    ExtractTemporaryFile('TarkovStats-Privacy-Notice.md');
+  if not LoadStringFromFile(Path, Raw) then begin
+    MsgBox(CustomMessage('PolicyError'), mbError, MB_OK);
+    Exit;
+  end;
+  Policy := UTF8Decode(Raw);
+  RussianAt := Pos('## Русский', Policy);
+  if RussianAt > 0 then begin
+    if ActiveLanguage() = 'russian' then
+      Policy := Copy(Policy, RussianAt, Length(Policy))
+    else Policy := Copy(Policy, 1, RussianAt - 1);
+  end;
+  { Present the exact bundled notice as readable plain text, without Markdown markers. }
+  StringChangeEx(Policy, #13#10, #10, True);
+  StringChangeEx(Policy, #10, #13#10, True);
+  StringChangeEx(Policy, '**', '', True);
+  StringChangeEx(Policy, '## ', '', True);
+  StringChangeEx(Policy, '# ', '', True);
+  Form := CreateCustomForm(ScaleX(548), ScaleY(380), False, True);
+  try
+    Form.Caption := CustomMessage('SharePolicy');
+    Memo := TNewMemo.Create(Form);
+    Memo.Parent := Form;
+    Memo.Left := ScaleX(12);
+    Memo.Top := ScaleY(12);
+    Memo.Width := Form.ClientWidth - ScaleX(24);
+    Memo.Height := Form.ClientHeight - ScaleY(57);
+    Memo.ScrollBars := ssVertical;
+    Memo.WordWrap := True;
+    Memo.ReadOnly := True;
+    Memo.Text := Policy;
+    CloseButton := TNewButton.Create(Form);
+    CloseButton.Parent := Form;
+    CloseButton.Caption := CustomMessage('PolicyClose');
+    CloseButton.Top := Form.ClientHeight - ScaleY(34);
+    CloseButton.Width := Form.CalculateButtonWidth([CloseButton.Caption]);
+    CloseButton.Left := Form.ClientWidth - CloseButton.Width - ScaleX(12);
+    CloseButton.Height := ScaleY(23);
+    CloseButton.ModalResult := mrOk;
+    CloseButton.Default := True;
+    CloseButton.Cancel := True;
+    Form.ActiveControl := Memo;
+    Form.FlipAndCenterIfNeeded(True, WizardForm, False);
+    Form.ShowModal();
+  finally
+    Form.Free();
+  end;
 end;
 
 procedure ShowStartupHelp(Sender: TObject);
