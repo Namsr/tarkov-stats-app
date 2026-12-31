@@ -887,17 +887,24 @@ fn set_font(window: HWND, font: HFONT) {
 }
 
 fn set_caption(window: HWND, title: &str) {
+    layout_caption(window, title, true);
+}
+
+fn layout_caption(window: HWND, title: &str, force: bool) {
     unsafe {
         let caption = wide(title);
         let mut current = [0u16; 128];
-        if caption.len() > current.len() || {
+        let changed = caption.len() > current.len() || {
             let n =
                 GetWindowTextW(window, current.as_mut_ptr(), current.len() as i32).max(0) as usize;
             current[..=n] != caption[..]
-        } {
+        };
+        if changed {
             SetWindowTextW(window, caption.as_ptr());
         }
-        InvalidateRect(window, ptr::null(), 0);
+        if changed || force {
+            InvalidateRect(window, ptr::null(), 0);
+        }
     }
 }
 
@@ -1140,15 +1147,31 @@ unsafe extern "system" fn filter_style(
 
 fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
     unsafe {
-        MoveWindow(
-            window,
-            px(x),
-            px(y),
-            px(x + width) - px(x),
-            px(y + height) - px(y),
-            0,
-        )
-    };
+        let (width, height) = (px(x + width) - px(x), px(y + height) - px(y));
+        let (x, y) = (px(x), px(y));
+        let mut current = RECT::default();
+        let mut origin = POINT::default();
+        let parent = GetParent(window);
+        // A combo's window rect is its collapsed height, not its drop-down height.
+        let mut class = [0u16; 16];
+        GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
+        let combo = class.starts_with(&[67, 111, 109, 98, 111, 66, 111, 120, 0]);
+        if !combo
+            && GetWindowRect(window, &mut current) != 0
+            && ClientToScreen(parent, &mut origin) != 0
+            && (
+                current.left - origin.x,
+                current.top - origin.y,
+                current.right - current.left,
+                current.bottom - current.top,
+            ) == (x, y, width, height)
+        {
+            return;
+        }
+        if MoveWindow(window, x, y, width, height, 0) != 0 && IsWindowVisible(window) != 0 {
+            InvalidateRect(window, ptr::null(), 0);
+        }
+    }
 }
 
 // Reserve the same system gutter whether or not this particular filter needs it.
@@ -1550,6 +1573,10 @@ impl Journal {
         Self::sidebar(width) + 16
     }
     fn layout(&self, window: HWND) {
+        self.layout_page(window, false);
+    }
+
+    fn layout_page(&self, window: HWND, resizing: bool) {
         let (width, height) = size(window);
 
         self.layout_journal(width, height);
@@ -1587,14 +1614,16 @@ impl Journal {
             }
             InvalidateRect(window, ptr::null(), 0);
         }
-        self.show_page();
-        unsafe {
-            RedrawWindow(
-                window,
-                ptr::null(),
-                ptr::null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN,
-            );
+        self.show_page_impl(!resizing);
+        if !resizing {
+            unsafe {
+                RedrawWindow(
+                    window,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
         }
     }
 
@@ -1627,6 +1656,10 @@ impl Journal {
     }
 
     fn show_page(&self) {
+        self.show_page_impl(true);
+    }
+
+    fn show_page_impl(&self, force: bool) {
         unsafe {
             // Hidden features must not receive native focus or clicks (including
             // programmatic BM_CLICK); WM_COMMAND has its own independent guard.
@@ -1658,8 +1691,10 @@ impl Journal {
                 self.nav[0],
                 i32::from(self.has_raid_tab()),
             );
-            for button in [self.home, self.nav[0], self.settings] {
-                InvalidateRect(button, ptr::null(), 0);
+            if force {
+                for button in [self.home, self.nav[0], self.settings] {
+                    InvalidateRect(button, ptr::null(), 0);
+                }
             }
         }
         unsafe {
@@ -1672,7 +1707,7 @@ impl Journal {
                 },
             );
         }
-        self.stats_tab_label();
+        self.stats_tab_label(force);
         unsafe {
             ShowWindow(
                 self.english,
@@ -1695,7 +1730,9 @@ impl Journal {
                         SW_HIDE
                     },
                 );
-                InvalidateRect(tab, ptr::null(), 0);
+                if force {
+                    InvalidateRect(tab, ptr::null(), 0);
+                }
             }
         }
         let calendar_focus = self
@@ -1708,10 +1745,10 @@ impl Journal {
                     .copied()
             })
             .unwrap_or(self.today);
-        self.extra_visibility();
-        self.range_visibility();
-        set_caption(self.home, text("Журнал", "Journal"));
-        set_caption(self.nav[0], text("Рейд", "Raid"));
+        self.extra_visibility(force);
+        self.range_visibility(force);
+        layout_caption(self.home, text("Журнал", "Journal"), force);
+        layout_caption(self.nav[0], text("Рейд", "Raid"), force);
         unsafe {
             let showing = self.detail.is_some() && !self.settings_open;
             for control in self.modes {
@@ -1819,9 +1856,13 @@ impl Journal {
             InvalidateRect(h, ptr::null(), 0);
         }
     }
-    fn stats_tab_label(&self) {
-        set_caption(self.kills_tab, text("Убийства", "Kills"));
-        set_caption(self.stats_tab, text("Статистика и опыт", "Stats and XP"));
+    fn stats_tab_label(&self, force: bool) {
+        layout_caption(self.kills_tab, text("Убийства", "Kills"), force);
+        layout_caption(
+            self.stats_tab,
+            text("Статистика и опыт", "Stats and XP"),
+            force,
+        );
     }
     fn setting_labels(&self) {
         self.update_sync_hint();
@@ -1998,7 +2039,7 @@ impl Journal {
             let n = unsafe { GetWindowTextW(self.site, current.as_mut_ptr(), current.len() as i32) }
                 .max(0) as usize;
             if String::from_utf16_lossy(&current[..n]) != auth_label {
-                self.account_layout(size(window).0, &auth_label);
+                self.account_layout(size(window).0, &auth_label, true);
             }
         }
         let snapshot = self.data.try_lock().ok().and_then(|app| {
@@ -2395,7 +2436,7 @@ impl Journal {
                         let (w, h) = size(window);
                         self.stop_kills(window);
                         self.detail_offset = self.detail_offset.min(self.last_offset(w, h));
-                        self.layout(window);
+                        self.layout_page(window, true);
                     }
                 }
                 WM_PAINT => self.paint(window),
