@@ -507,6 +507,10 @@ fn run() -> Result<(), &'static str> {
         sync: "off",
     }));
     #[cfg(windows)]
+    if !demo_mode {
+        sync::apply_setup_choice(&data);
+    }
+    #[cfg(windows)]
     let _watcher = if demo_mode {
         None
     } else {
@@ -545,9 +549,7 @@ async fn monitor(app: Shared, folder: Option<PathBuf>, watch_game: bool) {
             last_scan = Some(Instant::now());
         }
         #[cfg(windows)]
-        if windows::APP_SERVICES_ENABLED
-            && last_sync.is_none_or(|last| last.elapsed() >= SCAN_INTERVAL)
-        {
+        if last_sync.is_none_or(|last| last.elapsed() >= SCAN_INTERVAL) {
             let data = app.clone();
             let _ = tokio::task::spawn_blocking(move || sync::tick(&data)).await;
             last_sync = Some(Instant::now());

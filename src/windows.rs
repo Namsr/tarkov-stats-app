@@ -155,9 +155,7 @@ pub fn watch_preference() -> Option<bool> {
     setting_flag(w!("WatchGame"))
 }
 
-// The production APP endpoints are not enabled for this release. Keep the
-// implementation and existing queue/credentials, but require a new explicit
-// consent version before any future reactivation.
+// Account login and online comparisons are not part of this upload-only candidate.
 pub(crate) const APP_SERVICES_ENABLED: bool = false;
 
 // Independent from sharing consent. Missing preference means check at startup.
@@ -173,28 +171,23 @@ pub fn save_automatic_updates(enabled: bool) -> bool {
     write_flag(w!("AutoUpdateChecks"), enabled)
 }
 
-pub fn sync_enabled() -> bool {
-    APP_SERVICES_ENABLED && setting_flag(w!("SyncConsentV4")).unwrap_or(false)
-}
-
-pub fn sharing_prompt_pending() -> bool {
-    APP_SERVICES_ENABLED
-        && (setting_flag(w!("SyncEnabled")).unwrap_or(false)
-            || setting_flag(w!("SyncConsentV3")).unwrap_or(false))
-        && !setting_flag(w!("SyncPromptedV4")).unwrap_or(false)
-        && !sync_enabled()
-}
-
-pub fn sharing_prompt_done() {
-    if APP_SERVICES_ENABLED {
-        write_flag(w!("SyncPromptedV4"), true);
+pub fn setup_share_choice() -> Option<bool> {
+    match read_number(w!("SetupNewRaidsV5")) {
+        Some(1) => Some(true),
+        Some(2) => Some(false),
+        _ => None,
     }
 }
-
-pub fn save_sync(enabled: bool) -> bool {
-    APP_SERVICES_ENABLED && write_flag(w!("SyncConsentV4"), enabled)
+pub fn setup_share_time() -> Option<String> {
+    setting_string(w!("SetupNewRaidsAtV5"))?.into_string().ok()
 }
-
+pub fn sync_enabled() -> bool {
+    // Preselection and old releases' SyncEnabled/ConsentV3/V4 are never consent.
+    setup_share_choice().is_none() && setting_flag(w!("ShareNewRaidsV5")).unwrap_or(false)
+}
+pub fn save_sync(enabled: bool) -> bool {
+    write_flag(w!("ShareNewRaidsV5"), enabled) && write_number(w!("SetupNewRaidsV5"), 0)
+}
 pub fn save_language(english: bool) -> bool {
     let lang = if english { w!("en") } else { w!("ru") };
     unsafe {

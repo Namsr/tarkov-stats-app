@@ -93,8 +93,10 @@ russian.Combat=Распознавать имена, оружие и дистан
 english.Combat=Read names, weapons and kill distances
 russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. Windows может запросить разрешение скрыть рамку.
 english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
-russian.Local=Журнал хранится на этом ПК. Вход в аккаунт и обмен статистикой временно недоступны.
-english.Local=Your journal stays on this PC. Account sign-in and statistics sharing are temporarily unavailable.
+russian.ShareNew=Участвовать в общей статистике новых рейдов
+english.ShareNew=Contribute new raids to community statistics
+russian.Local=С галочкой кнопка «Далее» разрешает отправку на Tarkov Stats: карта, минута начала, исход и боевые показатели под случайным ID установки, без имён, снимков и логов. Снимите галочку для локального режима. В настройках можно остановить отправку или удалить вклад.
+english.Local=With this box checked, Next allows Tarkov Stats to receive the map, start minute, result and combat stats under a random installation ID. No names, screenshots or logs. Uncheck to stay local. You can stop sharing or delete your contribution in Settings.
 
 russian.ClearData=Удалить с этого ПК журнал рейдов, настройки, калибровку, тестовые снимки и логи Tarkov Stats?%n%nОтменить это действие нельзя. Логи игры, отдельные резервные копии и уже отправленные данные сохранятся.%n%nНажмите «Нет», чтобы оставить журнал на ПК.
 english.ClearData=Delete the local journal, preferences, calibration, test captures and Tarkov Stats logs?%n%nThis cannot be undone. Game logs, separate backups and previously shared data will be kept.%n%nChoose No to keep the journal on this PC.
@@ -122,6 +124,8 @@ Type: files; Name: "{userstartup}\Tarkov Stats.lnk"; Check: FreshSettings
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TarkovStatsApp"; ValueData: """{app}\tarkov-stats-app.exe"" --watch-game"; Tasks: watchgame; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "TarkovStatsApp"; Check: FreshSettings and WatchDisabled; Flags: deletevalue
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "SetupNewRaidsAtV5"; ValueData: "{code:SetupShareTime}"; Check: ExchangeChoiceConfirmed
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SetupNewRaidsV5"; ValueData: "{code:SetupShareValue}"; Check: ExchangeChoiceConfirmed
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RaidOCR"; ValueData: "{code:Choice|0}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; ValueData: "{code:Choice|1}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetails"; ValueData: "{code:Choice|7}"; Flags: uninsdeletevalue; Check: FreshSettings
@@ -142,8 +146,23 @@ var
   LogsPage: TInputDirWizardPage;
   StartupHelp: TNewButton;
   Prefs: TWizardPage;
-  Recognition, Details: TNewCheckBox;
-  IncludeDetails: Boolean;
+  Recognition, Details, ShareNew: TNewCheckBox;
+  IncludeDetails, ShareReviewed: Boolean;
+  ShareReviewedAt: String;
+type
+  TShareSystemTime = record
+    Year, Month, DayOfWeek, Day, Hour, Minute, Second, Millis: Word;
+  end;
+procedure GetShareSystemTime(var T: TShareSystemTime);
+  external 'GetSystemTime@kernel32.dll stdcall';
+function SetupShareTime(Param: String): String;
+begin Result := ShareReviewedAt; end;
+function SetupShareValue(Param: String): String;
+begin if ShareNew.Checked then Result := '1' else Result := '2'; end;
+function ExchangeChoiceConfirmed(): Boolean;
+begin
+  Result := ShareReviewed and not WizardSilent and (ExpandConstant('{param:APPUPDATE|0}') <> '1');
+end;
 
 function FreshSettings(): Boolean;
 begin
@@ -166,7 +185,8 @@ var Selected: Boolean;
 begin
   Selected := Recognition.Checked;
   if Param = '3' then Selected := Selected and ReadChoice('Borderless')
-  else if Param = '7' then Selected := IncludeDetails;
+  else if Param = '7' then Selected := IncludeDetails
+  else if Param = '8' then Selected := ShareNew.Checked;
   if Selected then Result := '1' else Result := '0';
 end;
 
@@ -375,7 +395,10 @@ begin
     IncludeDetails := Existing = 1
   else IncludeDetails := not RegValueExists(HKCU, '{#SettingsKey}', 'CombatOCR') or ReadChoice('CombatOCR');
   Note('Capture', 48, 52);
-  Note('Local', 105, 48);
+  ShareNew := OptionBox('ShareNew', 0, 100);
+  if RegValueExists(HKCU, '{#SettingsKey}', 'ShareNewRaidsV5') then ShareNew.Checked := ReadChoice('ShareNewRaidsV5')
+  else ShareNew.Checked := True;
+  Note('Local', 127, 85);
   Recognition.OnClick := @UpdateOptions;
   Details.OnClick := @UpdateOptions;
   UpdateOptions(nil);
@@ -402,6 +425,7 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Folder: String;
+  T: TShareSystemTime;
 begin
   Result := True;
 #ifdef Preview
@@ -409,6 +433,11 @@ begin
   Exit;
 #endif
   if not FreshSettings() then Exit;
+  if (CurPageID = Prefs.ID) and not WizardSilent then begin
+    ShareReviewed := True;
+    GetShareSystemTime(T);
+    ShareReviewedAt := Format('%.4d-%.2d-%.2dT%.2d:%.2d:%.2d.%.3dZ', [T.Year,T.Month,T.Day,T.Hour,T.Minute,T.Second,T.Millis]);
+  end;
   if CurPageID <> LogsPage.ID then Exit;
   Folder := ResolveLogFolder(LogsPage.Values[0]);
   Result := Folder <> '';

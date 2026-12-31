@@ -12,11 +12,7 @@ pub(super) struct SettingsLayout {
 
 impl SettingsLayout {
     fn app_rows() -> i32 {
-        if crate::windows::APP_SERVICES_ENABLED {
-            4
-        } else {
-            3
-        }
+        4
     }
 
     pub(super) fn new(width: i32, height: i32) -> Self {
@@ -115,9 +111,15 @@ impl Journal {
         place(b[13], right - 148, tools, 148, 30);
         place(b[0], left + 10, app + 1, half - 18, row - 2);
         place(b[9], left + half + 6, app + 1, half - 16, row - 2);
-        if crate::windows::APP_SERVICES_ENABLED {
-            place(b[1], left + 10, app + row + 1, width - 20, row - 2);
-        }
+        let split = if self.demo { 0 } else { 162 };
+        place(b[1], left + 10, app + row + 1, width - 20 - split, row - 2);
+        place(
+            self.withdraw_button,
+            right - 158,
+            app + row + (row - 30) / 2,
+            148,
+            30,
+        );
         let updates = app + (SettingsLayout::app_rows() - 2) * row;
         place(
             self.auto_update_button,
