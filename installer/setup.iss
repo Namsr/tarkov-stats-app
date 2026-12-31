@@ -77,10 +77,8 @@ russian.Combat=Распознавать имена, оружие и дистан
 english.Combat=Read names, weapons and kill distances
 russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. Windows может запросить разрешение скрыть рамку.
 english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
-russian.Sharing=Обмен статистикой с сайтом
-english.Sharing=Share raid statistics with the website
-russian.Local=При первом включении приложение запросит согласие. Без него журнал останется на ПК.
-english.Local=The app asks for consent before sharing for the first time. Until then your journal stays on this PC.
+russian.Local=Журнал хранится на этом ПК. Вход в аккаунт и обмен статистикой временно недоступны.
+english.Local=Your journal stays on this PC. Account sign-in and statistics sharing are temporarily unavailable.
 
 russian.ClearData=Удалить с этого ПК журнал рейдов, настройки, калибровку, тестовые снимки и логи Tarkov Stats?%n%nОтменить это действие нельзя. Логи игры, отдельные резервные копии и уже отправленные данные сохранятся.%n%nНажмите «Нет», чтобы оставить журнал на ПК.
 english.ClearData=Delete the local journal, preferences, calibration, test captures and Tarkov Stats logs?%n%nThis cannot be undone. Game logs, separate backups and previously shared data will be kept.%n%nChoose No to keep the journal on this PC.
@@ -109,9 +107,6 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; 
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetails"; ValueData: "{code:Choice|7}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "BackgroundOCR"; ValueData: "{code:Choice|2}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless"; ValueData: "{code:Choice|3}"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncEnabled"; ValueData: "{code:Choice|4}"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncPromptedV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings
-Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "SyncConsentV3"; ValueData: "0"; Flags: uninsdeletevalue; Check: FreshSettings and NoSharing
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "WatchGame"; ValueData: "{code:WatchValue}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "Language"; ValueData: "{cm:AppLanguage}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
@@ -127,17 +122,12 @@ var
   LogsPage: TInputDirWizardPage;
   StartupHelp: TNewButton;
   Prefs: TWizardPage;
-  Recognition, Details, Sharing: TNewCheckBox;
+  Recognition, Details: TNewCheckBox;
   IncludeDetails: Boolean;
 
 function FreshSettings(): Boolean;
 begin
   Result := ExpandConstant('{param:APPUPDATE|0}') <> '1';
-end;
-
-function NoSharing(): Boolean;
-begin
-  Result := not Sharing.Checked;
 end;
 
 function ReadChoice(Name: String): Boolean;
@@ -156,7 +146,6 @@ var Selected: Boolean;
 begin
   Selected := Recognition.Checked;
   if Param = '3' then Selected := Selected and ReadChoice('Borderless')
-  else if Param = '4' then Selected := Sharing.Checked
   else if Param = '7' then Selected := IncludeDetails;
   if Selected then Result := '1' else Result := '0';
 end;
@@ -366,9 +355,7 @@ begin
     IncludeDetails := Existing = 1
   else IncludeDetails := not RegValueExists(HKCU, '{#SettingsKey}', 'CombatOCR') or ReadChoice('CombatOCR');
   Note('Capture', 48, 52);
-  Sharing := OptionBox('Sharing', 0, 105);
-  Sharing.Checked := ReadChoice('SyncConsentV3');
-  Note('Local', 129, 32);
+  Note('Local', 105, 48);
   Recognition.OnClick := @UpdateOptions;
   Details.OnClick := @UpdateOptions;
   UpdateOptions(nil);
