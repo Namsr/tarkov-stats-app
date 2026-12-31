@@ -1,40 +1,57 @@
 # Tarkov Stats
 
-A free, local raid journal for **Escape from Tarkov** on Windows. See where you survived, how a raid ended, and what you earned. No account is needed.
+[![Code license: MIT](https://img.shields.io/badge/Code_license-MIT-blue.svg)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D4.svg) ![Built with Rust](https://img.shields.io/badge/Built_with-Rust-CE422B.svg) ![Status: Beta](https://img.shields.io/badge/Status-Beta-yellow.svg)
 
-[Download the Windows installer](https://github.com/Namsr/tarkov-stats-app/releases/latest) · 23-second tour: [4K / 60 fps](https://github.com/Namsr/tarkov-stats-app/releases/download/v0.6.1/Tarkov-Stats-4K60.mp4) · [1080p / 60 fps](https://github.com/Namsr/tarkov-stats-app/releases/download/v0.6.1/Tarkov-Stats-1080p60.mp4)
+## See it in action
 
-![Journal filtered by date, with map survival, a calendar and recent raids](docs/journal.png)
+![Preview frame from the Tarkov Stats product tour](docs/screenshots/promo-preview.jpg)
 
-Pick a map, day, mode or character to filter your history. Open a raid to see the kills, shots, hits, damage and XP the app could recognize. A recorded zero is shown as **0**; missing information is not silently converted to zero.
+*Preview of the 23-second product tour, recorded with the actual app in demo mode. The full video will be added to the release assets when it is published.*
 
-![A raid showing its combat statistics and XP breakdown](docs/screenshots/raid-statistics.png)
+## What is Tarkov Stats?
 
-## First raid
+Tarkov Stats is a free, local raid journal for **Escape from Tarkov** on Windows. Track survival, time in raid, kills, combat performance and XP across maps, days, characters and game modes, whenever the underlying information is available.
 
-1. On 64-bit Windows 10 or 11, download **TarkovStatsSetup.exe** from Releases.
-2. Select your language and confirm the Tarkov **Logs** folder the installer found, or choose it manually. A fresh journal starts with new raids.
-3. After the raid, visit the result, statistics and XP pages normally. If recognition is enabled, the app reads the visible information locally. Fields the game never showed or the app could not read can remain empty.
+![Journal with map survival, a calendar and recent raids](docs/journal.png)
 
-Tarkov Stats reads the original game logs without changing them. Your journal stays on this PC. Account sign-in, online sharing and leaderboards are disabled in this version. Automatic GitHub update **checks** are on by default and have their own switch in Settings; downloading and installing an update is your choice. See the [privacy notice](PRIVACY.md).
+It reads the original game logs without changing them. After a raid, optional Windows screen recognition (OCR) reads result pages locally. Missing fields remain unknown; a recorded zero is displayed as **0**.
+
+![Combat statistics and XP breakdown](docs/screenshots/raid-statistics.png)
+
+## Resource use
+
+On one Windows 11 PC with a Ryzen 7 5800X3D, the isolated journal used about **34-45 MiB of working-set RAM** with 41-10,000 synthetic raids in two 60-second idle samples. Following rapid UI use, it used 41-53 MiB.
+
+The highest measured process CPU reading in four 15-second idle samples was **0.033% of total CPU capacity**. These are demo measurements, not live-game capture or OCR limits.
+
+## Data and privacy
+
+Your journal is stored on your PC under `%LOCALAPPDATA%\TarkovStatsApp`. No account is needed. Account sign-in, online sharing and leaderboards are disabled in the current source. Raid screen images are not saved by default. Automatic GitHub update checks are enabled by default and have their own switch; downloading and installing an update is your choice.
+
+Read the [privacy notice](PRIVACY.md) for what is recorded and how to keep or delete local data.
 
 <details>
-<summary>Settings and supported languages</summary>
+<summary>Settings and compact layout</summary>
 
-The app and installer support English and Russian. In Settings you can adjust result recognition and update checks. This is the actual English interface with synthetic demo data, not a mockup.
+The app and installer support English and Russian. These screenshots use synthetic demo raid records. The settings preview is illustrative, not the default configuration.
 
-![Recognition and update settings in the English app](docs/screenshots/settings.png)
+![English recognition and update settings](docs/screenshots/settings.png)
+
+![Compact journal layout](docs/journal-narrow.png)
 </details>
 
-The product tour is recorded with the v0.6.0 demo. The screenshots above are from the current journal.
+## Get the app
 
-## Build
+See [published versions and release notes](https://github.com/Namsr/tarkov-stats-app/releases). Features shown here describe the current source; older downloads may behave differently.
 
-On Windows, install a Rust toolchain, a C compiler compatible with that target (for bundled SQLite), Python 3.10+ and Inno Setup 6.7. With a minimal Rust installation, first run `rustup component add rust-docs` for the release toolchain. No installer is needed to explore the demo:
+On 64-bit Windows 10 or 11, install `TarkovStatsSetup.exe`, confirm the Tarkov Logs folder and play normally. A fresh journal starts with new raids.
 
-```powershell
-cargo run --locked -- --demo --lang en
-```
+<details>
+<summary>Build from source</summary>
+
+On Windows, install a Rust toolchain, a compatible C compiler for bundled SQLite, Python 3.10+ and Inno Setup 6.7. With a minimal Rust installation, first run `rustup component add rust-docs` for the release toolchain.
+
+Explore the demo with `cargo run --locked -- --demo --lang en`.
 
 To package a release locally:
 
@@ -43,8 +60,11 @@ python installer/prepare-notices.py
 ISCC.exe installer/setup.iss
 ```
 
-The release script builds the Windows executable and prepares the matching dependency notices. The installer is written to `target/installer/TarkovStatsSetup.exe`.
+The first command builds the Windows executable along with matching dependency notices. The installer is written to `target/installer/TarkovStatsSetup.exe`.
+</details>
 
 ## Credits
 
-The project’s own code is [MIT-licensed](LICENSE). Map artwork, game names and reference data are **not** granted under that license. See [third-party notices](THIRD_PARTY_NOTICES.md) and [map credits](assets/map-thumbnails/LICENSE.md). This is an independent community project, not an official Battlestate Games product.
+Developed by [Namsr](https://github.com/Namsr). The project's own code is [MIT-licensed](LICENSE); artwork and reference data are governed separately. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [map credits](assets/map-thumbnails/LICENSE.md). This is an independent community project, not an official Battlestate Games product.
+
+**Currently in beta.** Watch the repository for updates.
