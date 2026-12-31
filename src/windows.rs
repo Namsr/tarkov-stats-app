@@ -155,91 +155,39 @@ pub fn watch_preference() -> Option<bool> {
     setting_flag(w!("WatchGame"))
 }
 
+// The production APP endpoints are not enabled for this release. Keep the
+// implementation and existing queue/credentials, but require a new explicit
+// consent version before any future reactivation.
+pub(crate) const APP_SERVICES_ENABLED: bool = false;
+
 pub fn sync_enabled() -> bool {
-    setting_flag(w!("SyncConsentV3")).unwrap_or(false)
+    APP_SERVICES_ENABLED && setting_flag(w!("SyncConsentV4")).unwrap_or(false)
 }
 
 pub fn sharing_prompt_pending() -> bool {
-    setting_flag(w!("SyncEnabled")).unwrap_or(false)
-        && !setting_flag(w!("SyncPromptedV3")).unwrap_or(false)
+    APP_SERVICES_ENABLED
+        && (setting_flag(w!("SyncEnabled")).unwrap_or(false)
+            || setting_flag(w!("SyncConsentV3")).unwrap_or(false))
+        && !setting_flag(w!("SyncPromptedV4")).unwrap_or(false)
         && !sync_enabled()
 }
 
 pub fn sharing_prompt_done() {
-    write_flag(w!("SyncPromptedV3"), true);
-}
-
-pub fn save_sync(enabled: bool) -> bool {
-    write_flag(w!("SyncConsentV3"), enabled)
-}
-
-pub const RETENTION_DAYS: [u32; 4] = [3, 7, 14, 30];
-
-pub fn cleanup_enabled() -> bool {
-    setting_flag(w!("CleanupEnabled")).unwrap_or(false)
-}
-
-pub fn save_cleanup(enabled: bool) -> bool {
-    write_flag(w!("CleanupEnabled"), enabled)
-}
-
-pub fn retention_days() -> u32 {
-    let mut value = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            SETTINGS,
-            w!("RetentionDays"),
-            RRF_RT_REG_DWORD,
-            ptr::null_mut(),
-            (&mut value as *mut u32).cast(),
-            &mut size,
-        )
-    };
-    if status == 0 && RETENTION_DAYS.contains(&value) {
-        value
-    } else {
-        7
+    if APP_SERVICES_ENABLED {
+        write_flag(w!("SyncPromptedV4"), true);
     }
 }
 
-pub fn save_retention(days: u32) -> bool {
-    RETENTION_DAYS.contains(&days)
-        && unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                SETTINGS,
-                w!("RetentionDays"),
-                REG_DWORD,
-                (&days as *const u32).cast(),
-                4,
-            ) == 0
-        }
+pub fn save_sync(enabled: bool) -> bool {
+    APP_SERVICES_ENABLED && write_flag(w!("SyncConsentV4"), enabled)
 }
 
-pub fn unchanged_log_under(
-    root: &std::path::Path,
-    file: &std::path::Path,
-    modified: std::time::SystemTime,
-    length: u64,
-) -> bool {
-    use std::{fs, os::windows::fs::MetadataExt};
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-    let Some(parent) = file.parent() else {
-        return false;
-    };
-    fs::symlink_metadata(parent)
-        .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-        && fs::symlink_metadata(file).is_ok_and(|m| {
-            m.is_file()
-                && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                && m.modified().is_ok_and(|time| time == modified)
-                && m.len() == length
-        })
-        && file
-            .canonicalize()
-            .is_ok_and(|path| path.parent().and_then(std::path::Path::parent) == Some(root))
+// GitHub update checks carry no journal data. Keep the existing choice for
+// users who previously opted in, independently of the paused APP endpoint.
+pub fn update_checks_enabled() -> bool {
+    setting_flag(w!("SyncConsentV4"))
+        .or_else(|| setting_flag(w!("SyncConsentV3")))
+        .unwrap_or(false)
 }
 
 pub fn save_language(english: bool) -> bool {

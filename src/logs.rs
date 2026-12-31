@@ -180,6 +180,7 @@ fn application_with_queue(
     let mut previous = None;
     let mut preset = None;
     let mut server = false;
+    let mut transit = None;
     let mut matched = false;
     let mut matched_at = None;
     let mut mode = None;
@@ -189,7 +190,25 @@ fn application_with_queue(
             continue;
         };
         let msg = msg.trim_start();
+        // A map transition can start a new online raid without MatchingCompleted.
+        // Consume one explicit destination only, never a normal reconnect.
+        if msg.starts_with("Transit reconnect ") {
+            transit = timestamp(line)
+                .zip(field(msg, "location:").and_then(map_name))
+                .filter(|_| {
+                    field(msg, "status:") == Some("MatchWait")
+                        && field(msg, "raidMode:") == Some("Online")
+                });
+            if transit.is_some() {
+                current = None;
+                matched = false;
+                matched_at = None;
+                party = None;
+            }
+            continue;
+        }
         if msg.starts_with("MatchingCompleted:") {
+            transit = None;
             matched = true;
             preset = None;
             server = false;
@@ -220,6 +239,9 @@ fn application_with_queue(
             preset = preset_map(msg);
         }
         if msg.contains(" profileStatus") {
+            if !msg.starts_with("TRACE-NetworkGameCreate ") {
+                transit = None;
+            }
             server = true;
             current = None;
             if let Some(id) = field(msg, "shortId:").filter(|id| short_id(id))
@@ -231,6 +253,7 @@ fn application_with_queue(
             }
         }
         if msg.starts_with("GameStarted:") {
+            let destination = transit.take();
             if let Some((id, map, fast)) = current.take()
                 && let Some(time) = timestamp(line)
             {
@@ -239,7 +262,13 @@ fn application_with_queue(
                     id.to_ascii_uppercase(),
                     Event::Start {
                         map,
-                        initial: matched && !fast,
+                        initial: !fast
+                            && (matched
+                                || destination.is_some_and(|(start, target)| {
+                                    target == map
+                                        && time >= start
+                                        && time - start < chrono::Duration::hours(1)
+                                })),
                         fast,
                         estimate: None,
                         metrics: Metrics {
@@ -387,15 +416,9 @@ fn notifications(contents: &str, records: &mut Vec<Record>) {
 }
 
 pub fn scan(root: &Path) -> io::Result<Vec<Raid>> {
-    scan_files(root, |_, _| {})
+    scan_since(root, crate::IMPORT_START.get().copied())
 }
 
-pub fn scan_files(
-    root: &Path,
-    processed: impl FnMut(&fs::DirEntry, &fs::Metadata),
-) -> io::Result<Vec<Raid>> {
-    scan_since(root, crate::IMPORT_START.get().copied(), processed)
-}
 pub(crate) fn old_file(path: &Path, since: Option<DateTime<Utc>>) -> bool {
     since.is_some_and(|start| {
         path.metadata()
@@ -403,11 +426,7 @@ pub(crate) fn old_file(path: &Path, since: Option<DateTime<Utc>>) -> bool {
             .is_ok_and(|t| DateTime::<Utc>::from(t) < start)
     })
 }
-fn scan_since(
-    root: &Path,
-    since: Option<DateTime<Utc>>,
-    mut processed: impl FnMut(&fs::DirEntry, &fs::Metadata),
-) -> io::Result<Vec<Raid>> {
+fn scan_since(root: &Path, since: Option<DateTime<Utc>>) -> io::Result<Vec<Raid>> {
     let mut records = Vec::new();
     for dir in fs::read_dir(root)? {
         let dir = dir?;
@@ -431,35 +450,22 @@ fn scan_since(
                 continue;
             }
             if family.starts_with("application_") {
-                let metadata = file.metadata()?;
                 let contents = fs::read(file.path())?;
-                if contents.ends_with(b"\n")
-                    && contents
-                        .windows(b"|application|".len())
-                        .any(|line| line == b"|application|")
-                {
-                    processed(&file, &metadata);
-                }
                 apps.push_str(&String::from_utf8_lossy(&contents));
                 apps.push('\n');
             } else if family.starts_with("backend_") {
                 backend.push(file.path());
             } else if family.starts_with("network-connection_") {
-                // Optional evidence only. Never mark network logs for cleanup.
+                // Optional evidence only.
                 if let Ok(bytes) = fs::read(file.path()) {
                     network.push_str(&String::from_utf8_lossy(&bytes));
                     network.push('\n');
                 }
             } else if family.starts_with("push-notifications_") {
-                let metadata = file.metadata()?;
                 let contents = fs::read(file.path())?;
-                let previous = records.len();
                 let contents_text = String::from_utf8_lossy(&contents);
                 queue.extend(contents_text.lines().filter_map(queue_event));
                 notifications(&contents_text, &mut records);
-                if records.len() > previous && contents.ends_with(b"\n") {
-                    processed(&file, &metadata);
-                }
             }
         }
         let first = records.len();
@@ -748,16 +754,74 @@ fn fresh_scan_skips_old_files_and_filters_an_active_session() {
             "2025-01-03 {hour}:00:00.000|1|Info|application|MatchingCompleted:1\n2025-01-03 {hour}:00:01.000|1|Info|application|TRACE-NetworkGameCreate profileStatus : Location: TarkovStreets, shortId: '{id}'\n2025-01-03 {hour}:01:00.000|1|Info|application|GameStarted:1\n"
         )
     };
-    fs::write(&file, session("DEMO01", 10) + &session("DEMO02", 12)).unwrap();
+    let input = session("DEMO01", 10) + &session("DEMO02", 12);
+    fs::write(&file, &input).unwrap();
+    let additional = [
+        (
+            "push-notifications_000.log",
+            b"2025-01-03 10:00:00.000|1|Info|fixture|not a notification\n".as_slice(),
+        ),
+        (
+            "backend_000.log",
+            b"2025-01-03 10:00:00.000|1|Info|fixture|not a match request\n".as_slice(),
+        ),
+        (
+            "network-connection_000.log",
+            b"2025-01-03 10:00:00.000|1|Info|fixture|not a connection\n".as_slice(),
+        ),
+        ("other.txt", b"unrelated test fixture".as_slice()),
+    ];
+    for (name, bytes) in &additional {
+        fs::write(folder.join(name), bytes).unwrap();
+    }
     let start = timestamp("2025-01-03 11:00:00.000|").unwrap();
-    let all = scan_since(&path, None, |_, _| {}).unwrap();
-    let recent = scan_since(&path, Some(start), |_, _| {}).unwrap();
-    let skipped = scan_since(
-        &path,
-        Some(Utc::now() + chrono::Duration::days(1)),
-        |_, _| panic!("old log marked for cleanup"),
-    )
-    .unwrap();
+    let all = scan_since(&path, None).unwrap();
+    let recent = scan_since(&path, Some(start)).unwrap();
+    let skipped = scan_since(&path, Some(Utc::now() + chrono::Duration::days(1))).unwrap();
+
+    // Exercise the real monitor with old files (older than every former
+    // retention setting), as well as repeat imports. No game/registry changes.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+    let mut inputs = vec![file.clone()];
+    inputs.extend(additional.iter().map(|(name, _)| folder.join(name)));
+    let times: Vec<_> = inputs
+        .iter()
+        .map(|p| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            fs::metadata(p).unwrap().modified().unwrap()
+        })
+        .collect();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::SCHEMA).unwrap();
+    let app = std::sync::Arc::new(std::sync::Mutex::new(crate::App {
+        arena: Vec::new(),
+        db,
+        demo: true,
+        state: "loading",
+        sync: "off",
+    }));
+    for _ in 0..3 {
+        crate::tick(&app, Some(&path));
+        let state = app.lock().unwrap();
+        assert_eq!(state.state, "ready");
+        assert_eq!(crate::rows(&state.db, false).unwrap().len(), 2);
+        assert_eq!(fs::read(&file).unwrap(), input.as_bytes());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1 + additional.len());
+        for (name, bytes) in &additional {
+            assert_eq!(fs::read(folder.join(name)).unwrap(), *bytes);
+        }
+        for (p, time) in inputs.iter().zip(&times) {
+            assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), *time);
+        }
+    }
+    for (name, _) in &additional {
+        fs::remove_file(folder.join(name)).unwrap();
+    }
     fs::remove_file(file).unwrap();
     fs::remove_dir(folder).unwrap();
     fs::remove_dir(path).unwrap();
@@ -765,4 +829,51 @@ fn fresh_scan_skips_old_files_and_filters_an_active_session() {
     assert_eq!(recent.len(), 1);
     assert!(recent[0].started_at >= start);
     assert!(skipped.is_empty());
+}
+
+#[test]
+fn transit_needs_matching_destination_and_a_fresh_create() {
+    let source = "2026-12-01 10:00:00.000|1|Info|application|Transit reconnect status:MatchWait raidMode:Online location:Labyrinth settingsLocal:False
+2026-12-01 10:08:00.000|1|Info|application|TRACE-NetworkGameCreate profileStatus: Location: Labyrinth, shortId: DEMO09
+2026-12-01 10:09:00.000|1|Info|application|GameStarted:1";
+    for (input, expected) in [
+        (source.to_owned(), 1),
+        (
+            source.replace("location:Labyrinth", "location:Shoreline"),
+            0,
+        ),
+        (
+            source.replace("NetworkGameCreate", "NetworkGameReconnect"),
+            0,
+        ),
+        (source.replace("10:09:00", "11:09:00"), 0),
+        (source.replace("NetworkGameCreate", "Diagnostic"), 0),
+        (source.replace("Online", "Offline"), 0),
+        (source.replace("MatchWait", "Other"), 0),
+        (source.replace("10:09:00", "11:00:00"), 0),
+        (source.replace("10:09:00", "09:59:59"), 0),
+    ] {
+        let mut records = vec![];
+        application_with_queue(&input, &[], &[], &mut records);
+        let raids = assemble(records);
+        assert_eq!(raids.len(), expected);
+        if expected > 0 {
+            assert_eq!(raids[0].map, "labyrinth");
+            assert_eq!(raids[0].metrics.in_party, None);
+        }
+    }
+}
+
+#[test]
+fn invalid_transit_does_not_cancel_a_normal_start() {
+    let source = "2026-12-01 10:00:00.000|1|Info|application|MatchingCompleted:1
+2026-12-01 10:00:01.000|1|Info|application|TRACE-NetworkGameCreate profileStatus: Location: Woods, shortId: DEMO09
+2026-12-01 10:00:02.000|1|Info|application|Transit reconnect status:Other raidMode:Online location:Labyrinth
+2026-12-01 10:00:03.000|1|Info|application|GameStarted:1";
+    let mut records = vec![];
+    application_with_queue(source, &[], &[], &mut records);
+    let raids = assemble(records);
+    assert_eq!(raids.len(), 1);
+    assert_eq!(raids[0].map, "woods");
+    assert_eq!(raids[0].metrics.preparation, Some(3));
 }
