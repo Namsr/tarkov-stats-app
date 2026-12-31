@@ -392,6 +392,7 @@ struct Journal {
     regular_period: usize,
     navigation: navigation::Navigation,
     db_revision: Option<(u64, i64)>,
+    history_ready: bool,
     season_picker: HWND,
     season_start: NaiveDate,
     role: usize,
@@ -1550,6 +1551,7 @@ impl Journal {
             regular_period: 0,
             navigation: Default::default(),
             db_revision: None,
+            history_ready: false,
             season_picker,
             season_start,
             role,
@@ -2111,7 +2113,13 @@ impl Journal {
                 self.account_layout(size(window).0, &auth_label, true);
             }
         }
-        let snapshot = self.data.try_lock().ok().and_then(|app| {
+        let snapshot = match self.data.try_lock() {
+            Ok(app) => Some(app),
+            // Preserve the last confirmed state while the scanner briefly owns the DB.
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(_)) => None,
+        }
+        .and_then(|app| {
             let status = if app.state == "preview" {
                 text("Предпросмотр · только чтение", "Read-only preview")
             } else if app.demo {
@@ -2157,9 +2165,20 @@ impl Journal {
                 raids.extend_from_slice(&app.arena);
                 Some(raids)
             };
-            Some((status, raids, app.sync, revision))
+            Some((
+                status,
+                raids,
+                app.sync,
+                revision,
+                revision.is_some() && app.state == "ready",
+            ))
         });
-        if let Some((status, raids, account, revision)) = snapshot {
+        let ready = snapshot.as_ref().is_some_and(|s| s.4);
+        if ready != self.history_ready {
+            self.history_ready = ready;
+            unsafe { InvalidateRect(window, ptr::null(), 0) };
+        }
+        if let Some((status, raids, account, revision, _)) = snapshot {
             if self.account != account {
                 self.account = account;
                 self.update_sync_hint();

@@ -2,6 +2,8 @@ name: Raid log tests
 on:
   pull_request:
     paths:
+      - src/desktop.rs
+      - src/desktop/**
       - src/logs.rs
       - src/outcomes/pages/layout.rs
       - .github/workflows/transit.yml
