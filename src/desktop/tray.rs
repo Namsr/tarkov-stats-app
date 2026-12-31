@@ -159,6 +159,9 @@ pub(super) fn handle(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     if msg != CALLBACK || wp != 1 {
         return false;
     }
+    if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(window) } == 0 {
+        return true;
+    }
     unsafe {
         if lp as u32 == WM_LBUTTONUP {
             PostMessageW(window, SHOW_JOURNAL, 0, 0);

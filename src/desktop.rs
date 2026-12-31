@@ -7,6 +7,7 @@ mod settings;
 use settings::SettingsLayout;
 mod support;
 mod update;
+mod update_overlay;
 use journal::*;
 use update::{AUTO_UPDATE, CHECK_UPDATE, UPDATE, Updates};
 mod render;
@@ -404,6 +405,7 @@ struct Journal {
     manual_update_button: HWND,
     auto_updates: bool,
     updates: Updates,
+    update_overlay: Option<update_overlay::Overlay>,
     manual_check: bool,
     hover: Option<usize>,
     xp_animation: Option<std::time::Instant>,
@@ -576,7 +578,7 @@ pub fn run(
         }
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES | ICC_PROGRESS_CLASS,
         });
         let window = CreateWindowExW(
             if demo && !visible {
@@ -636,6 +638,15 @@ pub fn run(
             let result = GetMessageW(&mut message, ptr::null_mut(), 0, 0);
             if result <= 0 {
                 break;
+            }
+            if UI.with(|ui| {
+                ui.borrow()
+                    .as_ref()
+                    .is_some_and(|j| j.update_overlay.is_some())
+            }) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+                continue;
             }
             // Consume both halves here so a child control cannot synthesize a second browser command.
             if matches!(
@@ -1563,6 +1574,7 @@ impl Journal {
             manual_update_button,
             auto_updates: demo || crate::windows::automatic_updates(),
             updates: Updates::default(),
+            update_overlay: None,
             manual_check: false,
             hover: None,
             xp_animation: None,
@@ -2478,6 +2490,23 @@ impl Journal {
     }
 
     fn message(&mut self, window: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if message == update::UPDATE_FINISHED {
+            self.poll_update(window);
+            return Some(0);
+        }
+        if message == update::UPDATE_PROGRESS {
+            self.refresh_update_overlay(window);
+            return Some(0);
+        }
+        if let Some(overlay) = self.update_overlay.as_mut() {
+            match message {
+                WM_WINDOWPOSCHANGED | WM_SIZE => overlay.layout(),
+                WM_COMMAND | WM_APPCOMMAND | SHOW_JOURNAL | WM_CLOSE | DAY_COMMIT | WM_NOTIFY => {
+                    return Some(0);
+                }
+                _ => {}
+            }
+        }
         if message == WM_APPCOMMAND {
             let command = (lp >> 16) & 0xfff;
             if matches!(command, 1 | 2) {
@@ -2568,7 +2597,7 @@ impl Journal {
                 }
                 WM_TIMER => {
                     self.poll_update(window);
-                    if IsWindowVisible(window) != 0 {
+                    if self.update_overlay.is_none() && IsWindowVisible(window) != 0 {
                         self.refresh(window);
                     }
                 }
