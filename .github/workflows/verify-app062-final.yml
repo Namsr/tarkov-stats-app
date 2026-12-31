@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 5
     env:
       QA_CASE: preflight
-      APP_REVISION: 7ad2670e485c4c55def26a7c482d2b3e52451730
-      APP_TREE: 523ef68859d98d99aab1d2efde83927dab820681
+      APP_REVISION: 8c8c14f70e5ed7583b80cb0b340f547dbd35a99d
+      APP_TREE: 115d9d85287cb7a80877a32b060bb9ea15255712
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,8 +45,8 @@ jobs:
         case: [upgrade-standard, upgrade-separate, confirm, decline, decline-ru, capacity, policy-broken]
     env:
       QA_CASE: ${{ matrix.case }}
-      APP_REVISION: 7ad2670e485c4c55def26a7c482d2b3e52451730
-      APP_TREE: 523ef68859d98d99aab1d2efde83927dab820681
+      APP_REVISION: 8c8c14f70e5ed7583b80cb0b340f547dbd35a99d
+      APP_TREE: 115d9d85287cb7a80877a32b060bb9ea15255712
     steps:
       - name: Check out verification harness only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
