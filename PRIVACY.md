@@ -2,7 +2,7 @@
 
 ## English
 
-*Candidate policy for 0.6.2: production contribution remains disabled until the retention, protected backup/restore, aggregate-publication and deployment safeguards have been independently verified and the release is approved.*
+*Policy for the unreleased 0.6.2 installer candidate. Production contribution remains disabled until the retention, protected backup/restore, aggregate-publication and deployment safeguards have been independently verified and the release is approved. The receiving service must be active as well as sharing explicitly authorized before a contribution can be accepted.*
 
 **Your journal stays on your PC.** The published 0.6.1 release does not upload raids. In the 0.6.2 candidate, Setup preselects the option to contribute new raids, but registration, raid uploads and activity requests require an explicit choice: proceed through the interactive Setup disclosure with sharing checked, or turn the checkbox on in Settings. Leave it unchecked to stay local. An old preference or a silent upgrade is not fresh permission. There is no account sign-in or Google login in this candidate, and no public read API or online leaderboard for these shared statistics. Tarkov Stats reads Escape from Tarkov log files but does not edit or delete them. The journal and local diagnostics are under `%LOCALAPPDATA%\TarkovStatsApp`; some preferences are stored in your Windows profile.
 
@@ -30,7 +30,7 @@ Turn sharing off to stop future registration, raid and activity requests. An alr
 
 ## Русский
 
-*Политика кандидата 0.6.2: приём реальных данных остаётся выключенным до независимой проверки сроков хранения, защищённого резервного копирования и восстановления, публикации сводок и развёртывания, а также одобрения выпуска.*
+*Политика неопубликованного кандидата установщика 0.6.2. Приём реальных данных остаётся выключенным до независимой проверки сроков хранения, защищённого резервного копирования и восстановления, публикации сводок и развёртывания, а также одобрения выпуска. Для приёма требуется и явно подтверждённый обмен, и включённый сервис приёма.*
 
 **Журнал остаётся на вашем ПК.** Публичная 0.6.1 не отправляет рейды. В кандидате 0.6.2 участие предварительно отмечено в установщике, но для регистрации, отправки рейдов и запросов активности нужно явно подтвердить выбор: нажать «Далее» на странице установщика с включённой галочкой или включить её в настройках. Снимите галочку для локального режима. Старая настройка и тихое обновление не заменяют согласие. В этой версии нет входа в аккаунт через Google или иначе, а для передаваемой статистики нет публичного API чтения и сетевых рейтингов. Tarkov Stats читает журналы Escape from Tarkov, но не изменяет и не удаляет их. Журнал и локальная диагностика находятся в `%LOCALAPPDATA%\TarkovStatsApp`; часть настроек хранится в профиле Windows.
 
