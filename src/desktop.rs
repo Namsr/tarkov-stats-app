@@ -1029,11 +1029,10 @@ unsafe extern "system" fn toggle_style(
                     7 => text("Ошибка передачи данных", "Upload failed"),
                     8 => text("Некоторые данные только на ПК", "Some data stayed local"),
                     9 => text(
-                        "Срок некоторых уточнений истёк",
-                        "Some contributions expired",
+                        "Срок отправки истёк · данные на ПК",
+                        "Window expired · kept on this PC",
                     ),
                     10 => text("Приём ограничен · ожидание", "Intake limited · queued"),
-                    11 => text("Пилот закрыт · только на ПК", "Pilot closed · local only"),
                     _ => text("Ожидает проверки", "Not checked yet"),
                 },
                 COMBAT if !crate::windows::combat_details_enabled() => text(
@@ -1937,7 +1936,6 @@ impl Journal {
                         "partial" => 8,
                         "expired" => 9,
                         "limited" => 10,
-                        "pilot_closed" => 11,
                         _ => 0,
                     }
                 },
@@ -2196,8 +2194,8 @@ impl Journal {
                         "Some data stayed on this PC",
                     ),
                     (_, "expired") => text(
-                        "Некоторые сведения не отправлены: срок уточнения истёк",
-                        "Some data stayed local: its acceptance window expired",
+                        "Некоторые записи остались на ПК: срок приёма 14 дней истёк",
+                        "Some data stayed local: the 14-day acceptance window expired",
                     ),
                     (_, "off") => "",
                     (_, "local") => "",
@@ -2205,10 +2203,6 @@ impl Journal {
                     (_, "limited") => text(
                         "Приём ограничен, данные сохранены",
                         "Intake limited; records saved",
-                    ),
-                    (_, "pilot_closed") => text(
-                        "Пилот закрыт: журнал остаётся на ПК",
-                        "Pilot closed: journal stays local",
                     ),
                     _ => text("Синхронизация включена", "Sync enabled"),
                 }

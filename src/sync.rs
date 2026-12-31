@@ -13,7 +13,7 @@ use std::{
 const BASE: &str = "https://tarkovstats.ru/api/app/v3";
 const VERSION: u32 = 3;
 const DAY_MS: i64 = 86_400_000;
-const CORRECTION_DAYS: i64 = 30;
+const CORRECTION_DAYS: i64 = 14;
 const MAX_REQUEST: usize = 512 * 1024;
 const MAX_RESPONSE: u64 = 262_144;
 
@@ -134,7 +134,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS share_predating(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS share_days(id TEXT PRIMARY KEY,day INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS share_activity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),day INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS share_admission_stop(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+        DROP TABLE IF EXISTS share_admission_stop;
         CREATE TABLE IF NOT EXISTS share_local_window(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (400,410)));
         CREATE TABLE IF NOT EXISTS share_blocked(id TEXT PRIMARY KEY,reason INTEGER NOT NULL CHECK(reason IN (409,410)));")?;
     // The superseded v2 sharing draft never shipped to users. Its old consent, keys,
@@ -149,7 +149,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         != Some(6)
     {
         tx.execute_batch("DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
-            DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; DELETE FROM share_activity; DELETE FROM share_admission_stop; DELETE FROM share_v3; DROP TABLE IF EXISTS share_v2;
+            DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; DELETE FROM share_activity; DELETE FROM share_v3; DROP TABLE IF EXISTS share_v2;
             UPDATE share_choice SET state=0; DROP TABLE IF EXISTS share_contact;
             INSERT INTO share_policy VALUES(1,6) ON CONFLICT(singleton) DO UPDATE SET version=6;")?;
     }
@@ -289,7 +289,7 @@ fn begin_epoch(db: &mut Connection, cutoff: i64, new_blob: Option<&[u8]>) -> rus
     // Never replay pre-consent or paused snapshots (including queues from old versions).
     tx.execute_batch(
         "DELETE FROM share_outbox; DELETE FROM share_changed; DELETE FROM share_skipped;
-        DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; DELETE FROM share_admission_stop; INSERT INTO share_predating SELECT id FROM raids;",
+        DELETE FROM share_predating; DELETE FROM share_days; DELETE FROM share_local_window; DELETE FROM share_blocked; INSERT INTO share_predating SELECT id FROM raids;",
     )?;
     if let Some(blob) = new_blob {
         tx.execute(
@@ -939,23 +939,6 @@ fn tick_launch_at<T: FnOnce() -> io::Result<Reply>>(
         a.sync = "auth";
         return;
     };
-    if !reg {
-        match a.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM share_admission_stop)",
-            [],
-            |r| r.get::<_, bool>(0),
-        ) {
-            Ok(true) => {
-                a.sync = "pilot_closed";
-                return;
-            }
-            Ok(false) => {}
-            Err(_) => {
-                a.sync = "error";
-                return;
-            }
-        }
-    }
     if back.epoch != Some(cutoff) {
         *back = Retry {
             epoch: Some(cutoff),
@@ -1056,22 +1039,6 @@ fn tick_launch_at<T: FnOnce() -> io::Result<Reply>>(
                 queue_status(&a.db)
             };
         }
-        Ok(Reply { code: 409, .. }) if path == "register" => {
-            // Enrollment is permanently closed for this pilot. Persist the
-            // stop instead of retrying on every launch/UTC day or rotating ID.
-            // A new explicit consent epoch is the only local action that can
-            // make a new attempt; all earlier raids stay local.
-            a.sync = if a
-                .db
-                .execute("INSERT OR IGNORE INTO share_admission_stop VALUES(1)", [])
-                .is_ok()
-            {
-                "pilot_closed"
-            } else {
-                "error"
-            };
-            back.next = Some(Instant::now() + Duration::from_secs(86400));
-        }
         Ok(Reply {
             code: code @ (400 | 409 | 410 | 413 | 422),
             ..
@@ -1116,7 +1083,7 @@ fn tick_launch_at<T: FnOnce() -> io::Result<Reply>>(
                 let _ = a.db.execute("UPDATE share_v3 SET registered=0", []);
             }
             if code == 429 && path == "raids" && batch.len() > 1 {
-                // A pilot quota rejects the entire batch atomically. Keep every
+                // A receipt quota rejects the entire batch atomically. Keep every
                 // pending revision; after the full server backoff try one at a
                 // time, rather than hammering or discarding queued records.
                 back.single = true;
@@ -1867,8 +1834,8 @@ mod tests {
             let mut a = app.lock().unwrap();
             let blob = crypt(&[65; 80], true).unwrap();
             begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
-            add(&a.db, "a-stale", "woods", "2026-11-30T12:00:00Z");
-            add(&a.db, "b-boundary", "customs", "2026-12-01T12:00:00Z");
+            add(&a.db, "a-stale", "woods", "2026-12-16T12:00:00Z");
+            add(&a.db, "b-boundary", "customs", "2026-12-17T12:00:00Z");
             add(&a.db, "c-future", "labs", "2027-01-01T12:00:00Z");
         }
         tick_with(
@@ -1930,6 +1897,97 @@ mod tests {
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0].0, "a-stale");
         }
+    }
+
+    #[test]
+    fn offline_pending_raid_ages_out_at_fourteen_utc_days_before_retry() {
+        let app = test_app();
+        let mut back = Retry::default();
+        let day14 = ms("2026-12-31T12:00:00Z").unwrap().div_euclid(DAY_MS);
+        {
+            let mut a = app.lock().unwrap();
+            begin_epoch(&mut a.db, 1, Some(&crypt(&[37; 80], true).unwrap())).unwrap();
+            add(&a.db, "offline", "woods", "2026-12-17T12:00:00Z");
+        }
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |path, _, _| {
+                assert_eq!(path, "register");
+                Ok(|| reply(204))
+            },
+            day14,
+        );
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "raids");
+                assert_eq!(body.unwrap()["raids"].as_array().unwrap().len(), 1);
+                Ok(|| reply(503))
+            },
+            day14,
+        );
+        {
+            let a = app.lock().unwrap();
+            // The late OCR edit must not move this immutable UTC day forward.
+            a.db.execute(
+                "INSERT INTO raid_combat VALUES('offline','{\"victims\":[],\"kills\":0}')",
+                [],
+            )
+            .unwrap();
+        }
+        back.next = None; // machine comes back online after the UTC cutoff
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |path, _, body| {
+                assert_eq!(path, "activity", "expired raid must not leave the PC");
+                assert_eq!(body.unwrap(), json!({"version":3}));
+                Ok(|| reply(204))
+            },
+            day14 + 1,
+        );
+        tick_launch_at(
+            &app,
+            &mut back,
+            || true,
+            |_, _, _| -> io::Result<fn() -> io::Result<Reply>> {
+                panic!("expired raid or redundant heartbeat sent")
+            },
+            day14 + 1,
+        );
+        let a = app.lock().unwrap();
+        assert_eq!(a.sync, "expired");
+        assert_eq!(
+            a.db.query_row("SELECT count(*) FROM raids WHERE id='offline'", [], |r| r
+                .get::<_, u32>(
+                0
+            ))
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            a.db.query_row(
+                "SELECT reason FROM share_local_window WHERE id='offline'",
+                [],
+                |r| r.get::<_, u16>(0)
+            )
+            .unwrap(),
+            410
+        );
+        assert_eq!(
+            a.db.query_row(
+                "SELECT acked FROM share_outbox WHERE id='offline'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -2284,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn register_pilot_closed_persists_across_monitors_until_fresh_explicit_epoch() {
+    fn registration_capacity_retries_same_key_and_clears_only_obsolete_draft_stop() {
         let app = test_app();
         let key = [29; 80];
         let blob = crypt(&key, true).unwrap();
@@ -2292,55 +2350,64 @@ mod tests {
             let mut a = app.lock().unwrap();
             begin_epoch(&mut a.db, 1, Some(&blob)).unwrap();
             add(&a.db, "first", "woods", "2026-12-30T06:00:00Z");
-        }
-        let mut b = Retry::default();
-        tick_with(
-            &app,
-            &mut b,
-            || true,
-            |path, bearer, _| {
-                assert_eq!(path, "register");
-                assert_eq!(bearer, token(&key));
-                reply(409)
-            },
-        );
-        assert_eq!(app.lock().unwrap().sync, "pilot_closed");
-        let mut restarted = Retry::default();
-        tick_with(
-            &app,
-            &mut restarted,
-            || true,
-            |_, _, _| panic!("closed pilot retried after restart"),
-        );
-        {
-            let mut a = app.lock().unwrap();
-            assert_eq!(a.sync, "pilot_closed");
+            // Simulate the unreleased fixed-enrollment pilot draft. Upgrading
+            // removes its obsolete stop, without touching permission or data.
+            a.db.execute_batch("CREATE TABLE share_admission_stop(singleton INTEGER PRIMARY KEY); INSERT INTO share_admission_stop VALUES(1);").unwrap();
+            schema(&a.db).unwrap();
+            assert!(!a.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='share_admission_stop')",[], |r|r.get::<_,bool>(0)).unwrap());
+            assert_eq!(state(&a.db).unwrap(), 1);
             assert_eq!(credential(&a.db).unwrap(), key);
             assert_eq!(
                 a.db.query_row("SELECT count(*) FROM raids", [], |r| r.get::<_, u32>(0))
                     .unwrap(),
                 1
             );
-            // Only a new explicit consent epoch can retry the same credential;
-            // it marks the earlier raid local, even if enrollment later opens.
-            a.db.execute("UPDATE share_choice SET state=0", []).unwrap();
-            begin_epoch(&mut a.db, ms("2026-12-31T12:00:00Z").unwrap(), None).unwrap();
-            assert_eq!(
-                a.db.query_row("SELECT count(*) FROM share_admission_stop", [], |r| r
-                    .get::<_, u32>(0))
-                    .unwrap(),
-                0
+        }
+        let mut back = Retry::default();
+        for (code, delay) in [(429, 3600), (503, 120), (409, 60)] {
+            if back.next.is_some() {
+                tick_with(
+                    &app,
+                    &mut back,
+                    || true,
+                    |_, _, _| panic!("retry before server delay"),
+                );
+            }
+            back.next = None; // test advances past backoff
+            tick_with(
+                &app,
+                &mut back,
+                || true,
+                |path, bearer, body| {
+                    assert_eq!(path, "register");
+                    assert_eq!(bearer, token(&key));
+                    assert_eq!(body.unwrap(), json!({"version":3}));
+                    Ok(Reply {
+                        code,
+                        retry: Some(delay),
+                    })
+                },
+            );
+            assert!(back.next.unwrap() > Instant::now() + Duration::from_secs(delay - 1));
+            let a = app.lock().unwrap();
+            assert_eq!(a.sync, if code == 409 { "error" } else { "limited" });
+            assert!(
+                !a.db
+                    .query_row("SELECT registered FROM share_v3", [], |r| r
+                        .get::<_, bool>(0))
+                    .unwrap()
             );
             assert_eq!(
-                a.db.query_row("SELECT count(*) FROM share_predating", [], |r| r
+                a.db.query_row("SELECT count(*) FROM share_outbox WHERE acked=0", [], |r| r
                     .get::<_, u32>(0))
                     .unwrap(),
                 1
             );
         }
+        back.next = None;
         tick_with(
             &app,
-            &mut restarted,
+            &mut back,
             || true,
             |path, bearer, _| {
                 assert_eq!(path, "register");
@@ -2350,14 +2417,20 @@ mod tests {
         );
         tick_with(
             &app,
-            &mut restarted,
+            &mut back,
             || true,
-            |_, _, _| panic!("earlier raid sent after fresh enrollment"),
+            |path, bearer, body| {
+                assert_eq!(path, "raids");
+                assert_eq!(bearer, token(&key));
+                assert_eq!(body.unwrap()["raids"].as_array().unwrap().len(), 1);
+                reply(204)
+            },
         );
+        assert_eq!(credential(&app.lock().unwrap().db).unwrap(), key);
     }
 
     #[test]
-    fn pilot_backpressure_keeps_both_raids_unacked_and_honors_server_delay() {
+    fn receipt_backpressure_keeps_both_raids_unacked_and_honors_server_delay() {
         let app = test_app();
         let blob = crypt(&[42; 80], true).unwrap();
         {
