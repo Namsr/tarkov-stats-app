@@ -13,9 +13,9 @@ pub(super) struct SettingsLayout {
 impl SettingsLayout {
     fn app_rows() -> i32 {
         if crate::windows::APP_SERVICES_ENABLED {
-            3
+            4
         } else {
-            2
+            3
         }
     }
 
@@ -118,6 +118,21 @@ impl Journal {
         if crate::windows::APP_SERVICES_ENABLED {
             place(b[1], left + 10, app + row + 1, width - 20, row - 2);
         }
+        let updates = app + (SettingsLayout::app_rows() - 2) * row;
+        place(
+            self.auto_update_button,
+            left + 10,
+            updates + 1,
+            width - 190,
+            row - 2,
+        );
+        place(
+            self.manual_update_button,
+            right - 169,
+            updates + (row - 30) / 2,
+            159,
+            30,
+        );
         let lang = app + (SettingsLayout::app_rows() - 1) * row + (row - 32) / 2;
         place(b[2], right - 158, lang, 66, 32);
         place(self.english, right - 84, lang, 66, 32);
