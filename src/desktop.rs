@@ -403,7 +403,6 @@ struct Journal {
     calendar_counts: BTreeMap<NaiveDate, Stats>,
     ranked_maps: Vec<(String, u32)>,
     map_role: usize,
-    highlighted_map: Option<String>,
     map_stats: BTreeMap<String, Stats>,
     bars: [HWND; 2],
     history: HWND,
@@ -1545,7 +1544,6 @@ impl Journal {
             calendar_counts: BTreeMap::new(),
             ranked_maps: Vec::new(),
             map_role: 0,
-            highlighted_map: None,
             map_stats: BTreeMap::new(),
             bars,
             history,
@@ -2253,7 +2251,6 @@ impl Journal {
             self.ranked_maps = maps;
         }
         if switched || changed {
-            self.highlighted_map.clone_from(&self.chosen);
             unsafe {
                 if resized {
                     SendMessageW(
@@ -2266,20 +2263,11 @@ impl Journal {
                 if (switched || resized || anchor != top) && !self.ranked_maps.is_empty() {
                     scroll::restore_top(self.maps, self.bars[1], anchor);
                 }
-                InvalidateRect(self.maps, ptr::null(), 0);
             }
-        } else if self.highlighted_map != self.chosen {
-            // The catalogue is unchanged. Only the two selection states can differ.
-            for (index, (slug, _)) in self.ranked_maps.iter().enumerate() {
-                if Some(slug) == self.highlighted_map.as_ref() || Some(slug) == self.chosen.as_ref()
-                {
-                    unsafe {
-                        SendMessageW(self.maps, LVM_REDRAWITEMS, index, index as LPARAM);
-                    }
-                }
-            }
-            self.highlighted_map.clone_from(&self.chosen);
         }
+        // The small catalogue's outcome colors may change even if the same maps
+        // have the same raid counts (a date change or newly recognized outcome).
+        unsafe { InvalidateRect(self.maps, ptr::null(), 0) };
         if self.selected_day.is_none() {
             self.range.anchor = None;
         }
@@ -3244,31 +3232,33 @@ impl Journal {
         let Some(canvas) = Canvas::begin(d.hdc, row, Layer::Locations) else {
             return CDRF_DODEFAULT as LRESULT;
         };
-        self.location_row(&canvas, row, d.dwItemSpec);
+        self.location_row(
+            &canvas,
+            row,
+            d.dwItemSpec,
+            scroll::hover_index(self.maps) == Some(d.dwItemSpec),
+        );
         CDRF_SKIPDEFAULT as LRESULT
     }
 
-    fn location_row(&self, dc: &Canvas, row: RECT, index: usize) {
+    fn location_row(&self, dc: &Canvas, row: RECT, index: usize, hovered: bool) {
         let Some((slug, n)) = self.ranked_maps.get(index) else {
             return;
         };
         let active = self.chosen.as_ref() == Some(slug);
         unsafe {
             let row = logical(row);
-            let hovered = scroll::hovered(self.maps, index);
             let tint = self.map_stats.get(slug).map_or(MUTED, |s| s.color());
             fill(
                 dc,
                 &row,
-                if hovered {
+                if hovered || active {
                     scroll::tint(tint)
-                } else if active {
-                    0x221f14
                 } else {
                     PANEL
                 },
             );
-            if hovered {
+            if hovered || active {
                 fill(dc, &RECT { right: 3, ..row }, tint);
             }
             let y = (row.top + row.bottom) / 2;
@@ -3335,10 +3325,20 @@ impl Journal {
                 if active { TEXT } else { MUTED },
                 34,
             );
+            // The chosen map keeps its statistics color. Keyboard focus remains
+            // independently visible as a matching right edge, never a white outline.
             if GetFocus() == self.maps
+                && SendMessageW(self.maps, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
                 && SendMessageW(self.maps, LVM_GETITEMSTATE, index, LVIS_FOCUSED as LPARAM) != 0
             {
-                frame(dc, &row, TEXT);
+                fill(
+                    dc,
+                    &RECT {
+                        left: row.right - 3,
+                        ..row
+                    },
+                    tint,
+                );
             }
         }
     }
@@ -3621,7 +3621,15 @@ impl Journal {
             return CDRF_DODEFAULT as LRESULT;
         };
         let dc = &canvas;
-        self.history_row(dc, logical(row), space, r, start, d.dwItemSpec);
+        self.history_row(
+            dc,
+            logical(row),
+            space,
+            r,
+            start,
+            d.dwItemSpec,
+            scroll::hover_index(self.history) == Some(d.dwItemSpec),
+        );
         CDRF_SKIPDEFAULT as LRESULT
     }
     fn paint_arena(&self, dc: &Canvas, width: i32, pos: usize) {

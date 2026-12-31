@@ -19,19 +19,26 @@ fn track(h: HWND) {
 fn y(lp: LPARAM) -> i32 {
     (lp >> 16) as i16 as i32
 }
-pub(super) fn hovered(list: HWND, index: usize) -> bool {
+fn cursor_position(list: HWND) -> Option<POINT> {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt) == 0 || WindowFromPoint(pt) != list {
-            return false;
+            return None;
         }
-        ScreenToClient(list, &mut pt);
-        let mut hit = LVHITTESTINFO {
-            pt,
-            ..Default::default()
-        };
-        SendMessageW(list, LVM_HITTEST, 0, &mut hit as *mut _ as LPARAM) == index as isize
+        (ScreenToClient(list, &mut pt) != 0).then_some(pt)
     }
+}
+pub(super) fn hover_index(list: HWND) -> Option<usize> {
+    let index = unsafe { GetWindowLongPtrW(list, GWLP_USERDATA) } - 1;
+    usize::try_from(index).ok()
+}
+// Use the same rounded pixel offset as the animated row rectangles.
+fn motion_hit(first: usize, y: i32, height: i32, point: i32, count: usize) -> Option<usize> {
+    if point < 0 || point < y || height <= 0 {
+        return None;
+    }
+    let index = first.checked_add(((point as i64 - y as i64) / height as i64) as usize)?;
+    (index < count).then_some(index)
 }
 fn hover(list: HWND, pos: Option<POINT>) {
     unsafe {
@@ -53,6 +60,13 @@ fn hover(list: HWND, pos: Option<POINT>) {
             }
         }
     }
+}
+fn hover_cursor(list: HWND) {
+    let point = cursor_position(list);
+    if point.is_some() {
+        track(list);
+    }
+    hover(list, point);
 }
 pub(super) fn tint(c: u32) -> u32 {
     let channel = |i: u32| ((17 * 4 + ((c >> i) & 255)) / 5) << i;
@@ -171,6 +185,7 @@ impl Motion {
 thread_local! {
     static MOTION: std::cell::Cell<Option<Motion>> = const { std::cell::Cell::new(None) };
     static DELTA: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static STOP_CLICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub(super) fn cancel_history(list: HWND) {
     DELTA.set(0);
@@ -249,6 +264,11 @@ fn paint_motion(list: HWND, m: Motion) -> bool {
         let pos = m.position();
         let mut idx = pos.floor() as usize;
         let mut y = -(pos.fract() * h as f64).round() as i32;
+        // The native top index is not committed until the animation finishes.
+        // Sample the pointer once and hit-test the actual frame, not the native list.
+        let hovered = cursor_position(list)
+            .filter(|p| (0..list_width_px(list)).contains(&p.x) && (0..r.bottom).contains(&p.y))
+            .and_then(|p| motion_hit(idx, y, h, p.y, j.entries.len()));
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(list, &mut ps);
         if let Some(dc) = Canvas::begin(hdc, r, Layer::History) {
@@ -273,6 +293,7 @@ fn paint_motion(list: HWND, m: Motion) -> bool {
                         raid,
                         start.with_timezone(&Local),
                         idx,
+                        hovered == Some(idx),
                     );
                 }
                 y += h;
@@ -305,6 +326,7 @@ fn paint_list(list: HWND) -> bool {
             fill(&dc, &logical(client), PANEL);
             let width = list_width_px(list);
             let first = SendMessageW(list, LVM_GETTOPINDEX, 0, 0) as usize;
+            let hovered = hover_index(list);
             let count = if history {
                 j.entries.len()
             } else {
@@ -329,10 +351,11 @@ fn paint_list(list: HWND) -> bool {
                                 raid,
                                 start.with_timezone(&Local),
                                 index,
+                                hovered == Some(index),
                             );
                         }
                     } else {
-                        j.location_row(&dc, row, index);
+                        j.location_row(&dc, row, index, hovered == Some(index));
                     }
                 }
             }
@@ -384,6 +407,10 @@ unsafe extern "system" fn list_events(
             };
             let delta = (wp >> 16) as i16 as i32;
             if GetDlgCtrlID(list) == HISTORY as i32 {
+                if STOP_CLICK.get() {
+                    return 0;
+                }
+                hover_cursor(list);
                 wheel(list, bar, t, delta);
                 return 0;
             }
@@ -392,6 +419,47 @@ unsafe extern "system" fn list_events(
             }
         }
         if GetDlgCtrlID(list) == HISTORY as i32 {
+            // A click on a moving frame must never activate the native list's
+            // different, not-yet-committed row. First click stops the motion;
+            // subsequent clicks use the stable native coordinates.
+            if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+                && let Some(m) = MOTION.get()
+            {
+                stop(list);
+                DELTA.set(0);
+                if let Some(t) = thumb(list, bar) {
+                    go(list, t, m.position().round() as i32);
+                }
+                STOP_CLICK.set(true);
+                SetCapture(list);
+                hover_cursor(list);
+                UpdateWindow(list);
+                InvalidateRect(bar, ptr::null(), 0);
+                return 0;
+            }
+            // A fresh down (outside the active-motion case) supersedes a
+            // swallowed click whose release might have been lost with capture.
+            if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                STOP_CLICK.set(false);
+            }
+            if STOP_CLICK.get() {
+                if msg == WM_LBUTTONUP {
+                    STOP_CLICK.set(false);
+                    if GetCapture() == list {
+                        ReleaseCapture();
+                    }
+                    hover_cursor(list);
+                    return 0;
+                }
+                if matches!(msg, WM_CAPTURECHANGED | WM_CANCELMODE | WM_NCDESTROY)
+                    || msg == WM_SHOWWINDOW && wp == 0
+                {
+                    STOP_CLICK.set(false);
+                    if matches!(msg, WM_CANCELMODE | WM_SHOWWINDOW) && GetCapture() == list {
+                        ReleaseCapture();
+                    }
+                }
+            }
             if msg == WM_TIMER && wp == WHEEL_TIMER {
                 if let Some(m) = MOTION.get() {
                     if m.finished() {
@@ -399,6 +467,10 @@ unsafe extern "system" fn list_events(
                         if let Some(t) = thumb(list, bar) {
                             go(list, t, m.target);
                         }
+                        hover_cursor(list);
+                        // Commit the stable frame before allowing a queued click
+                        // to hit its native coordinates.
+                        UpdateWindow(list);
                     } else {
                         InvalidateRect(list, ptr::null(), 0);
                     }
@@ -428,38 +500,24 @@ unsafe extern "system" fn list_events(
             msg,
             WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | LVM_SCROLL | LVM_ENSUREVISIBLE
         );
-        if scrolling {
+        let geometry_changed = matches!(msg, WM_SIZE | LVM_SETITEMCOUNT | LVM_SETIMAGELIST);
+        // Commit one current hit before native processing can synchronously
+        // paint. A captured mouse outside the list has no hovered row.
+        if msg == WM_MOUSEMOVE {
+            hover_cursor(list);
+        } else if scrolling || msg == LEAVE || msg == WM_SHOWWINDOW {
             hover(list, None);
         }
         let result = DefSubclassProc(list, msg, wp, lp);
-        match msg {
-            WM_MOUSEMOVE => {
-                track(list);
-                hover(
-                    list,
-                    Some(POINT {
-                        x: lp as i16 as i32,
-                        y: y(lp),
-                    }),
-                );
+        if scrolling || geometry_changed || msg == WM_LBUTTONDOWN || msg == WM_SHOWWINDOW && wp != 0
+        {
+            hover_cursor(list);
+            if scrolling {
+                InvalidateRect(list, ptr::null(), 0);
             }
-            LEAVE | WM_SHOWWINDOW => hover(list, None),
-            WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | LVM_SCROLL | LVM_ENSUREVISIBLE
-            | WM_LBUTTONDOWN => {
-                let mut pt = POINT::default();
-                GetCursorPos(&mut pt);
-                if WindowFromPoint(pt) == list {
-                    ScreenToClient(list, &mut pt);
-                    hover(list, Some(pt));
-                } else {
-                    hover(list, None);
-                }
-                if scrolling {
-                    InvalidateRect(list, ptr::null(), 0);
-                }
+            if scrolling || msg == WM_LBUTTONDOWN {
                 InvalidateRect(data as HWND, ptr::null(), 0);
             }
-            _ => {}
         }
         result
     }
@@ -638,6 +696,16 @@ pub(super) fn sync(list: HWND, bar: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn animated_hover_matches_painted_pixel_boundaries() {
+        assert_eq!(motion_hit(4, -12, 39, 0, 20), Some(4));
+        assert_eq!(motion_hit(4, -12, 39, 26, 20), Some(4));
+        assert_eq!(motion_hit(4, -12, 39, 27, 20), Some(5));
+        assert_eq!(motion_hit(4, -12, 39, 66, 20), Some(6));
+        assert_eq!(motion_hit(4, -12, 39, 27, 5), None);
+        assert_eq!(motion_hit(4, -12, 39, -1, 20), None);
+        assert_eq!(motion_hit(4, 0, 0, 0, 20), None);
+    }
     #[test]
     fn scrolling_is_monotone_and_stops_at_target() {
         for (from, target, slope) in [(0., 3, 0.), (1., 6, 6.), (4., 0, -10.)] {
