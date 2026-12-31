@@ -70,7 +70,9 @@ struct Stats {
     counts: [u32; 5],
     kills: u32,
     known_kills: u32,
+    evidenced_kills: u32,
     kd_raids: u32,
+    kd_classified_raids: u32,
     kd_kills: u32,
     kd_deaths: u32,
     kd_pmc: u32,
@@ -89,26 +91,39 @@ impl Stats {
         if let Some(i) = outcome_index(r) {
             self.counts[i] += 1;
         }
-        if let Some(k) = r.combat.as_ref().and_then(|c| c.kills) {
-            self.kills += k;
-            self.known_kills += 1;
-            if outcome_index(r).is_some() && r.arena.is_none() {
-                self.kd_raids += 1;
-                self.kd_kills += k;
-                if let Some(stats) = &r.combat
-                    && stats.victims.len() <= k as usize
-                {
-                    for side in &stats.victims {
-                        match side.as_str() {
-                            "PMC" | "BEAR" | "USEC" => self.kd_pmc += 1,
-                            "SCAV" | "BOSS" | "SNIPER" | "RAIDER" | "ROGUE" | "GUARD"
-                            | "CULTIST" | "UNTAR" | "BLACK_DIVISION" | "INFECTED" | "GOON"
-                            | "SMUGGLER" | "RUAF" => self.kd_other += 1,
-                            _ => {}
+        if let Some(combat) = &r.combat {
+            use crate::combat::KillCount;
+            match combat.kill_total() {
+                KillCount::Exact(k) => {
+                    self.kills += k;
+                    self.known_kills += 1;
+                    self.evidenced_kills += 1;
+                    // K/D remains a cohort with exact counts and known outcomes.
+                    // Faction totals are lower bounds until every row is classified.
+                    if outcome_index(r).is_some() && r.arena.is_none() {
+                        self.kd_raids += 1;
+                        self.kd_kills += k;
+                        let pmc = combat.pmc_kills();
+                        let other = combat.other_kills();
+                        if let KillCount::Exact(n) | KillCount::AtLeast(n) = pmc {
+                            self.kd_pmc += n;
                         }
+                        if let KillCount::Exact(n) | KillCount::AtLeast(n) = other {
+                            self.kd_other += n;
+                        }
+                        if matches!(pmc, KillCount::Exact(_))
+                            && matches!(other, KillCount::Exact(_))
+                        {
+                            self.kd_classified_raids += 1;
+                        }
+                        self.kd_deaths += u32::from(r.outcome.as_deref() == Some("killed"));
                     }
                 }
-                self.kd_deaths += u32::from(r.outcome.as_deref() == Some("killed"));
+                KillCount::AtLeast(k) => {
+                    self.kills += k;
+                    self.evidenced_kills += 1;
+                }
+                KillCount::Unknown => {}
             }
         }
         if length.is_some() && actual(r).is_none() {
@@ -126,6 +141,30 @@ impl Stats {
             self.seconds += t;
             self.timed += 1;
         }
+    }
+    fn kills_label(self) -> String {
+        use crate::combat::KillCount;
+        if self.evidenced_kills == 0 {
+            KillCount::Unknown.label()
+        } else if self.known_kills == self.raids {
+            KillCount::Exact(self.kills).label()
+        } else {
+            KillCount::AtLeast(self.kills).label()
+        }
+    }
+    fn faction_kd(self, count: u32) -> String {
+        if self.kd_deaths == 0 {
+            return "-".into();
+        }
+        if self.kd_classified_raids == self.kd_raids {
+            return format!("{:.2}", count as f64 / self.kd_deaths as f64);
+        }
+        if count == 0 {
+            return "-".into();
+        }
+        // Floor the displayed lower bound so rounding cannot overstate it.
+        let hundredths = u64::from(count) * 100 / u64::from(self.kd_deaths);
+        format!("\u{2265} {}.{:02}", hundredths / 100, hundredths % 100)
     }
     fn kd(self) -> String {
         if self.kd_deaths == 0 {
@@ -3963,6 +4002,83 @@ mod dashboard_tests {
         assert_eq!(pve.len(), MAPS.len());
         assert!(pve.iter().all(|m| m.1 == 0));
     }
+    #[test]
+    fn period_totals_use_the_same_kill_evidence_as_raid_cards() {
+        let mut row = RaidRow {
+            combat: None,
+            id: "fixture".into(),
+            map: "woods".into(),
+            started_at: String::new(),
+            ended_at: None,
+            estimated_end: None,
+            role: Some("pmc".into()),
+            screen_seconds: None,
+            outcome: Some("killed".into()),
+            mode: None,
+            in_party: None,
+            preparation: None,
+            network: None,
+            arena: None,
+            reconnects: 0,
+            fast_reconnects: 0,
+        };
+        use crate::combat::{KillCount, Stats as Combat};
+        let summarize = |row: &RaidRow| {
+            let mut s = Stats::default();
+            s.add(row, None);
+            s
+        };
+        let empty = summarize(&row);
+        assert_eq!(empty.kills_label(), KillCount::Unknown.label());
+        assert_eq!(empty.kd_raids, 0);
+        let mut false_zero = Combat {
+            kills: Some(0),
+            ..Default::default()
+        };
+        false_zero.xp_parts.insert("eliminations".into(), 100);
+        row.combat = Some(false_zero);
+        let conflict = summarize(&row);
+        assert_eq!(conflict.kills_label(), KillCount::Unknown.label());
+        assert_eq!(conflict.kd_raids, 0);
+        for role in ["pmc", "scav"] {
+            row.role = Some(role.into());
+            row.combat = Some(Combat {
+                kills: Some(0),
+                ..Default::default()
+            });
+            let zero = summarize(&row);
+            assert_eq!(zero.kills_label(), "0");
+            assert_eq!(zero.kd(), "0.00");
+            assert_eq!(zero.faction_kd(zero.kd_pmc), "0.00");
+            assert_eq!(zero.faction_kd(zero.kd_other), "0.00");
+        }
+        row.combat = Some(Combat {
+            kills: Some(4),
+            victims: vec!["SCAV".into()],
+            ..Default::default()
+        });
+        let mut mixed = summarize(&row);
+        assert_eq!(mixed.kills_label(), "4");
+        assert_eq!(mixed.kd(), "4.00");
+        assert_eq!(mixed.faction_kd(mixed.kd_pmc), "-");
+        assert_eq!(mixed.faction_kd(mixed.kd_other), "\u{2265} 1.00");
+        assert_eq!(mixed.kd_classified_raids, 0);
+        row.combat = Some(Combat {
+            victims: vec!["USEC".into(), "SCAV".into()],
+            ..Default::default()
+        });
+        let partial = summarize(&row);
+        assert_eq!(partial.kills_label(), KillCount::AtLeast(2).label());
+        assert_eq!(partial.kd_raids, 0);
+        mixed.add(&row, None);
+        row.combat = None;
+        mixed.add(&row, None);
+        assert_eq!(mixed.kills_label(), KillCount::AtLeast(6).label());
+        assert_eq!((mixed.kd_raids, mixed.raids, mixed.kd_deaths), (1, 3, 1));
+        assert_eq!(mixed.kd(), "4.00");
+        assert_eq!(mixed.faction_kd(mixed.kd_pmc), "-");
+    }
+
     #[test]
     fn survival_counts_run_throughs_but_ignores_unknowns() {
         let mut row = RaidRow {
