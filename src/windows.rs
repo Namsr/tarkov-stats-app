@@ -65,16 +65,28 @@ pub fn set_english(english: bool) {
     LANGUAGE.store(if english { 2 } else { 1 }, Ordering::Relaxed);
 }
 
-pub fn text<'a>(russian: &'a str, english: &'a str) -> &'a str {
+fn english_selected() -> bool {
     let lang = LANGUAGE.load(Ordering::Relaxed);
-    let english_selected = if lang == 0 {
-        let value = setting_string(w!("Language")).is_some_and(|lang| lang == "en");
+    if lang == 0 {
+        let value =
+            setting_string(w!("Language")).map_or_else(|| !russian_ui(), |lang| lang == "en");
         set_english(value);
         value
     } else {
         lang == 2
-    };
-    if english_selected { english } else { russian }
+    }
+}
+
+pub fn text<'a>(russian: &'a str, english: &'a str) -> &'a str {
+    if english_selected() { english } else { russian }
+}
+
+fn russian_ui() -> bool {
+    unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x19 }
+}
+
+pub fn dialog_language() -> u16 {
+    if english_selected() { 0x0409 } else { 0x0419 }
 }
 
 pub fn logs_folder() -> Option<PathBuf> {
@@ -412,27 +424,317 @@ pub fn borderless() -> bool {
     setting_flag(w!("Borderless")).unwrap_or(false)
 }
 pub fn save_borderless(v: bool) -> bool {
-    write_flag(w!("Borderless"), v)
+    let saved = write_flag(w!("Borderless"), v);
+    if saved {
+        mark_border_choice();
+    }
+    saved
 }
 pub fn capture_enabled() -> bool {
     ocr_enabled() || combat_enabled()
 }
-pub fn request_borderless() -> bool {
+fn should_offer_borderless(capture: bool, enabled: bool, asked: bool) -> bool {
+    capture && !enabled && !asked
+}
+
+fn mark_border_choice() {
+    write_flag(w!("BorderPromptV1"), true);
+}
+
+pub fn border_offer_needed() -> bool {
+    should_offer_borderless(
+        capture_enabled(),
+        borderless(),
+        setting_flag(w!("BorderPromptV1")) == Some(true),
+    )
+}
+
+pub fn offer_borderless(owner: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
+    if !border_offer_needed() {
+        return;
+    }
+    match handle_border_access(owner, border_access(), true) {
+        Some(true) => {
+            if !save_borderless(true) {
+                crate::desktop::show_border_message(
+                    owner,
+                    text("Не удалось сохранить настройку", "Could not save setting"),
+                    MB_ICONERROR,
+                );
+            }
+        }
+        Some(false) => mark_border_choice(),
+        // An unavailable API is not a user decision. A future launch may try again.
+        None => {}
+    }
+}
+
+// Windows need not prompt again if desktop capture is already allowed.
+fn confirm_borderless(owner: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let message = text(
+        "Скрыть жёлтую рамку при захвате окна Tarkov после рейда?\n\nЕсли выбрать «Нет», распознавание продолжит работать с рамкой. Выбор можно изменить в настройках Tarkov Stats.",
+        "Hide the yellow border when capturing the Tarkov window after raids?\n\nIf you choose No, recognition will continue with the border visible. You can change this in Tarkov Stats settings.",
+    );
+    let answer = crate::desktop::show_border_message(
+        owner,
+        message,
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+    );
+    answer == IDYES
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BorderAccess {
+    AlreadyAllowed,
+    Granted,
+    Declined,
+    NeedsSettings,
+    DeniedBySystem,
+    NotDeclaredByApp,
+    Unsupported,
+    Unavailable,
+}
+
+use winrt::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus as Access;
+
+fn resolve_border_access(
+    current: Option<Access>,
+    request: impl FnOnce() -> Option<Access>,
+) -> BorderAccess {
+    // A definitive denial is not a pending consent prompt. In particular,
+    // settings cannot supply a missing package capability or override policy.
+    match current {
+        Some(Access::DeniedByUser) => return BorderAccess::NeedsSettings,
+        Some(Access::DeniedBySystem) => return BorderAccess::DeniedBySystem,
+        Some(Access::NotDeclaredByApp) => return BorderAccess::NotDeclaredByApp,
+        _ => {}
+    }
+    // The documented borderless capability requires RequestAccessAsync.
+    // Even an allowed preflight must not replace the actual request result.
+    match request() {
+        Some(Access::Allowed) if current == Some(Access::Allowed) => BorderAccess::AlreadyAllowed,
+        Some(Access::Allowed) => BorderAccess::Granted,
+        // A refusal after a request might be a fresh decision; do not nag by
+        // immediately telling the user to reverse it in Settings.
+        Some(Access::DeniedByUser) => BorderAccess::Declined,
+        Some(Access::DeniedBySystem) => BorderAccess::DeniedBySystem,
+        Some(Access::NotDeclaredByApp) => BorderAccess::NotDeclaredByApp,
+        _ => BorderAccess::Unavailable,
+    }
+}
+
+fn border_access() -> BorderAccess {
     use winrt::{
+        Foundation::Metadata::ApiInformation,
         Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
-        Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
+        Security::Authorization::AppCapabilityAccess::AppCapability,
         Win32::System::WinRT::*,
+        core::h,
     };
     unsafe {
-        if RoInitialize(RO_INIT_MULTITHREADED).is_err() {
-            return false;
+        // A native UI thread may already have a different COM apartment.
+        // Balance a successful initialization, and do not call WinRT if both
+        // initialization modes failed.
+        if RoInitialize(RO_INIT_MULTITHREADED)
+            .or_else(|_| RoInitialize(RO_INIT_SINGLETHREADED))
+            .is_err()
+        {
+            return BorderAccess::Unavailable;
         }
-        let granted =
-            GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-                .and_then(|op| op.join())
-                .is_ok_and(|status| status == AppCapabilityAccessStatus::Allowed);
+        let result = match ApiInformation::IsTypePresent(h!(
+            "Windows.Graphics.Capture.GraphicsCaptureAccess"
+        )) {
+            Ok(false) => BorderAccess::Unsupported,
+            Err(_) => BorderAccess::Unavailable,
+            Ok(true) => {
+                let current = AppCapability::Create(h!("graphicsCaptureWithoutBorder"))
+                    .and_then(|cap| cap.CheckAccess())
+                    .ok();
+                resolve_border_access(current, || {
+                    GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+                        .and_then(|op| op.join())
+                        .ok()
+                })
+            }
+        };
         RoUninitialize();
-        granted
+        result
+    }
+}
+
+// Some(false) means the permission is currently unavailable by a definitive
+// decision; None means the request failed without establishing a decision.
+fn handle_border_access(
+    owner: windows_sys::Win32::Foundation::HWND,
+    access: BorderAccess,
+    automatic: bool,
+) -> Option<bool> {
+    match access {
+        BorderAccess::AlreadyAllowed if automatic => Some(confirm_borderless(owner)),
+        BorderAccess::AlreadyAllowed | BorderAccess::Granted => Some(true),
+        BorderAccess::Declined => Some(false),
+        BorderAccess::NeedsSettings => retry_borderless(owner),
+        BorderAccess::Unavailable => {
+            if !automatic {
+                explain_border_access(owner, access);
+            }
+            None
+        }
+        _ => {
+            if !automatic || access != BorderAccess::Unsupported {
+                explain_border_access(owner, access);
+            }
+            Some(false)
+        }
+    }
+}
+
+pub fn request_borderless(owner: windows_sys::Win32::Foundation::HWND) -> bool {
+    let decision = handle_border_access(owner, border_access(), false);
+    if decision == Some(false) {
+        mark_border_choice();
+    }
+    decision == Some(true)
+}
+
+fn explain_border_access(owner: windows_sys::Win32::Foundation::HWND, access: BorderAccess) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION;
+    let message = match access {
+        BorderAccess::DeniedBySystem => text(
+            "Windows запрещает скрытие рамки на этом устройстве. Приложение не может отменить системный запрет. Распознавание продолжит работать с рамкой.",
+            "Windows blocks borderless capture on this device. The app cannot override the system restriction. Recognition continues with the border visible.",
+        ),
+        BorderAccess::NotDeclaredByApp => text(
+            "Этой версии Tarkov Stats недоступно разрешение Windows на скрытие рамки. Ничего дополнительно скачивать не нужно. Распознавание продолжит работать с рамкой.",
+            "This version of Tarkov Stats cannot obtain Windows permission to hide the border. No extra download is needed. Recognition continues with the border visible.",
+        ),
+        BorderAccess::Unsupported => text(
+            "Эта версия Windows не поддерживает скрытие рамки. Распознавание может работать с рамкой.",
+            "This Windows version does not support hiding the border. Recognition can still run with the border.",
+        ),
+        BorderAccess::Unavailable => text(
+            "Не удалось проверить разрешение на скрытие рамки. Распознавание продолжит работать с рамкой. Позже можно повторить проверку в настройках Tarkov Stats.",
+            "Could not check permission to hide the border. Recognition continues with the border visible. You can retry later in Tarkov Stats settings.",
+        ),
+        BorderAccess::NeedsSettings => text(
+            "Разрешение Windows не изменилось. Распознавание продолжит работать с рамкой. Можно повторить проверку в настройках Tarkov Stats.",
+            "Windows permission has not changed. Recognition continues with the border visible. You can retry in Tarkov Stats settings.",
+        ),
+        _ => return,
+    };
+    crate::desktop::show_border_message(owner, message, MB_ICONINFORMATION);
+}
+
+fn retry_borderless(owner: windows_sys::Win32::Foundation::HWND) -> Option<bool> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::*};
+    let msg = text(
+        "Windows не разрешает скрыть жёлтую рамку. Открыть параметры Windows?\n\nЧтобы скрыть рамку в Tarkov Stats, разрешите приложениям отключать границу снимка экрана. Это разрешение может затронуть и другие приложения.\n\nЕсли выбрать «Нет», распознавание продолжит работать с рамкой.",
+        "Windows is blocking borderless capture. Open Windows settings?\n\nTo hide the border in Tarkov Stats, allow apps to turn off the screenshot border. This permission may also affect other apps.\n\nChoose No to keep recognition running with the border.",
+    );
+    if crate::desktop::show_border_message(
+        owner,
+        msg,
+        MB_ICONINFORMATION | MB_YESNO | MB_DEFBUTTON2,
+    ) != IDYES
+    {
+        return Some(false);
+    }
+    let opened = unsafe {
+        ShellExecuteW(
+            owner,
+            w!("open"),
+            w!("ms-settings:privacy-graphicscapturewithoutborder"),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            > 32
+    };
+    let prompt = if opened {
+        text(
+            "После изменения параметров Windows нажмите «Повтор», чтобы проверить доступ и скрыть рамку в Tarkov Stats.",
+            "After changing Windows settings, select Retry to check access and hide the border in Tarkov Stats.",
+        )
+    } else {
+        text(
+            "Не удалось открыть параметры Windows. Проверьте раздел «Конфиденциальность и безопасность» → «Границы снимков экрана» и нажмите «Повтор».",
+            "Could not open Windows settings. Check Privacy & security → Screenshot borders, then select Retry.",
+        )
+    };
+    if crate::desktop::show_border_message(owner, prompt, MB_RETRYCANCEL | MB_ICONINFORMATION)
+        != IDRETRY
+    {
+        return Some(false);
+    }
+    // A single recheck is enough; policy/manifest failures must not loop back to Settings.
+    let access = border_access();
+    match access {
+        BorderAccess::AlreadyAllowed | BorderAccess::Granted => Some(true),
+        BorderAccess::Declined => Some(false),
+        BorderAccess::Unavailable => {
+            explain_border_access(owner, access);
+            None
+        }
+        _ => {
+            explain_border_access(owner, access);
+            Some(false)
+        }
+    }
+}
+
+#[test]
+fn border_access_respects_windows_decisions() {
+    for (status, expected) in [
+        (Access::DeniedByUser, BorderAccess::NeedsSettings),
+        (Access::DeniedBySystem, BorderAccess::DeniedBySystem),
+        (Access::NotDeclaredByApp, BorderAccess::NotDeclaredByApp),
+    ] {
+        assert_eq!(
+            resolve_border_access(Some(status), || panic!("must not request again")),
+            expected
+        );
+    }
+    // A positive/unknown preflight still requires the native request; a
+    // refusal must never immediately present a second request to reverse it.
+    for current in [
+        None,
+        Some(Access::UserPromptRequired),
+        Some(Access::Allowed),
+    ] {
+        let granted = if current == Some(Access::Allowed) {
+            BorderAccess::AlreadyAllowed
+        } else {
+            BorderAccess::Granted
+        };
+        for (result, expected) in [
+            (Some(Access::Allowed), granted),
+            (Some(Access::DeniedByUser), BorderAccess::Declined),
+            (Some(Access::DeniedBySystem), BorderAccess::DeniedBySystem),
+            (
+                Some(Access::NotDeclaredByApp),
+                BorderAccess::NotDeclaredByApp,
+            ),
+            (Some(Access::UserPromptRequired), BorderAccess::Unavailable),
+            (None, BorderAccess::Unavailable),
+        ] {
+            assert_eq!(resolve_border_access(current, || result), expected);
+        }
+    }
+}
+
+#[test]
+fn border_prompt_requires_capture_without_previous_choice() {
+    for capture in [false, true] {
+        for enabled in [false, true] {
+            for asked in [false, true] {
+                assert_eq!(
+                    should_offer_borderless(capture, enabled, asked),
+                    (capture, enabled, asked) == (true, false, false)
+                );
+            }
+        }
     }
 }
 

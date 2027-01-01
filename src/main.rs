@@ -327,12 +327,7 @@ fn run() -> Result<(), &'static str> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--request-borderless") => {
-                if !windows::request_borderless() || !windows::save_borderless(true) {
-                    return Err(text(
-                        "Windows не разрешила убрать рамку. Нужен пакет с разрешением graphicsCaptureWithoutBorder и согласие пользователя.",
-                        "Windows did not grant borderless capture. A package with graphicsCaptureWithoutBorder and user approval are required.",
-                    ));
-                }
+                windows::offer_borderless(std::ptr::null_mut());
                 return Ok(());
             }
             Some("--arena-logs") => {
