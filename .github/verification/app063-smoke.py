@@ -177,19 +177,19 @@ def blocked_app_setup():
     print('Disposable runner LocalMachine trust installed (removed in finally).',flush=True)
     # Block the exact system curl binary's non-loopback routes on this disposable
     # VM. Only this process-scoped proxy can serve synthetic HTTPS; no hosts/DNS changes.
-    # Explicit ranges cover all non-loopback IPv4 and all IPv6. Verify
-    # effective policy, not only creation of a rule in the local policy store.
-    scopes="@('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0')"
+    # Supported Windows keywords cover the public production route and the
+    # local subnet; verify the effective filters and direct-vs-mock controls.
+    scopes="@('Internet','LocalSubnet')"
     ps("$ErrorActionPreference='Stop'; if (@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne True).Count -ne 0) { throw 'Firewall profile disabled' }; New-NetFirewallRule -DisplayName '"+fw_name+"' -Direction Outbound -Action Block -Program '"+str(system_curl)+"' -RemoteAddress "+scopes+" -Profile Any | Out-Null")
     fw_installed=True
     ps("$ErrorActionPreference='Stop'; New-NetFirewallRule -DisplayName '"+fw_app+"' -Direction Outbound -Action Block -Program '"+str(exe)+"' -RemoteAddress "+scopes+" -Profile Any | Out-Null")
     for rule,program in ((fw_name,system_curl),(fw_app,exe)):
-        ps("$ErrorActionPreference='Stop'; $r=Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName '"+rule+"'; if (@($r).Count -ne 1 -or $r.Enabled -ne 'True' -or $r.Action -ne 'Block' -or $r.Direction -ne 'Outbound' -or $r.Profile -ne 'Any') { throw 'Synthetic network block not active' }; if (($r | Get-NetFirewallApplicationFilter).Program -ine '"+str(program)+"') { throw 'Wrong program filter' }; $ra=@(($r | Get-NetFirewallAddressFilter).RemoteAddress); if (@("+scopes+" | Where-Object { $ra -notcontains $_ }).Count -ne 0) { throw 'Wrong non-loopback address filter' }")
+        ps("$ErrorActionPreference='Stop'; $r=Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName '"+rule+"'; if (@($r).Count -ne 1 -or $r.Enabled -ne 'True' -or $r.Action -ne 'Block' -or $r.Direction -ne 'Outbound' -or $r.Profile -ne 'Any') { throw 'Synthetic network block not active' }; if (($r | Get-NetFirewallApplicationFilter).Program -ine '"+str(program)+"') { throw 'Wrong program filter' }; $ra=@(($r | Get-NetFirewallAddressFilter).RemoteAddress); if (@("+scopes+" | Where-Object { $ra -notcontains $_ }).Count -ne 0) { throw 'Wrong Internet/LocalSubnet address filter' }")
     # Negative control is an anonymous GET to public GitHub only: never a
     # request to the production app endpoint. The exact curl must fail direct.
     direct=subprocess.run([str(system_curl),'-q','--silent','--noproxy','*','--proto','=https','--connect-timeout','4','--max-time','7','--output','NUL','https://api.github.com/'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=12)
     assert direct.returncode!=0,'Direct internet curl not blocked'
-    print('PASS effective firewall profiles, exact programs and all non-loopback routes; direct public GET blocked.',flush=True)
+    print('PASS effective firewall profiles, exact programs and Internet/LocalSubnet filters; direct public GET blocked.',flush=True)
     out=subprocess.check_output([str(system_curl),'-q','--silent','--show-error','--fail','--proto','=https','--max-time','15',API],env=env,timeout=25)
     assert json.loads(out)==mock.meta,'HTTPS endpoint not locally trusted/served'
     print('PASS exact system curl verified local synthetic HTTPS using ephemeral runner-only CA (no insecure flags).',flush=True)

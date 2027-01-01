@@ -32,6 +32,28 @@ jobs:
           path: source
           ref: ${{ env.APP_REVISION }}
           persist-credentials: false
+      - name: Check supported firewall filters before expensive builds
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted runner required' }
+          if (@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne True).Count -ne 0) { throw 'Firewall profile disabled' }
+          $program=Join-Path $env:SystemRoot 'System32\curl.exe'
+          $name='TarkovStats-Disposable-Egress-Preflight'
+          try {
+            New-NetFirewallRule -DisplayName $name -Direction Outbound -Action Block -Program $program -RemoteAddress @('Internet','LocalSubnet') -Profile Any | Out-Null
+            $rule=Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName $name
+            if ($rule.Action -ne 'Block' -or $rule.Enabled -ne 'True' -or $rule.Direction -ne 'Outbound' -or $rule.Profile -ne 'Any' -or ($rule | Get-NetFirewallApplicationFilter).Program -ine $program) { throw 'Firewall preflight effective policy mismatch' }
+            $remote=@(($rule | Get-NetFirewallAddressFilter).RemoteAddress)
+            if ($remote -notcontains 'Internet' -or $remote -notcontains 'LocalSubnet') { throw 'Firewall preflight address mismatch' }
+            $PSNativeCommandUseErrorActionPreference=$false
+            & $program -q --silent --noproxy '*' --proto '=https' --connect-timeout 4 --max-time 7 --output NUL 'https://api.github.com/'
+            if ($LASTEXITCODE -eq 0) { throw 'Direct public GET not blocked' }
+            $global:LASTEXITCODE=0
+            Write-Host 'PASS disposable firewall support and direct public GET blocked; positive local TLS control runs before installation.'
+          } finally {
+            Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          }
       - name: Official MSVC toolchain and exact full test suite
         working-directory: source
         shell: pwsh
