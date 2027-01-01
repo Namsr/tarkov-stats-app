@@ -47,6 +47,7 @@ use crate::{RaidRow, Shared, TOKEN_ENV, rows, text};
 
 const CLASS: *const u16 = w!("TarkovStatsJournalV3");
 const SHOW_JOURNAL: u32 = WM_APP + 1;
+const OFFER_BORDERLESS: u32 = WM_APP + 2;
 const BACKGROUND: u32 = 0x090909;
 const PANEL: u32 = 0x111111;
 const INPUT: u32 = 0x151717;
@@ -333,7 +334,63 @@ const TILE_MAPS: &[&str] = &[
 thread_local! {
     static RETURN_LISTS: std::cell::Cell<Option<[HWND; 2]>> = const { std::cell::Cell::new(None) };
     static DEFERRED_PAINT: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static BORDER_OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static UI: RefCell<Option<Journal>> = const { RefCell::new(None) };
+}
+
+// Claim only an eligible interactive opening; guard against nested message
+// loops and repeated tray/shortcut activation without persisting transient errors.
+fn claim_border_prompt(attempted: &std::cell::Cell<bool>, eligible: bool) -> bool {
+    eligible && !attempted.replace(true)
+}
+
+fn queue_border_prompt(window: HWND) {
+    unsafe {
+        PostMessageW(window, OFFER_BORDERLESS, 0, 0);
+    }
+}
+
+fn offer_border_prompt(window: HWND) {
+    let ready = UI.with(|slot| {
+        slot.try_borrow().is_ok_and(|ui| {
+            ui.as_ref().is_some_and(|j| {
+                !j.demo && j.update_overlay.is_none() && !j.fade.is_some_and(|(_, hiding)| hiding)
+            })
+        })
+    });
+    let interactive = ready
+        && unsafe {
+            IsWindowVisible(window) != 0
+                && IsIconic(window) == 0
+                && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(window) != 0
+        };
+    if !interactive || !crate::windows::border_offer_needed() {
+        return;
+    }
+    if !BORDER_OFFERED.with(|attempted| claim_border_prompt(attempted, true)) {
+        return;
+    }
+    // Native modal dialogs pump window messages: do not hold UI's RefCell.
+    crate::windows::offer_borderless(window);
+    UI.with(|slot| {
+        if let Ok(mut ui) = slot.try_borrow_mut()
+            && let Some(j) = ui.as_mut()
+        {
+            j.borderless = crate::windows::borderless();
+            j.setting_labels();
+        }
+    });
+    flush_paint(window);
+}
+
+#[test]
+fn border_prompt_claims_the_first_eligible_window_only() {
+    let attempted = std::cell::Cell::new(false);
+    assert!(!claim_border_prompt(&attempted, false));
+    assert!(!attempted.get()); // hidden/background launch is not a decision
+    assert!(claim_border_prompt(&attempted, true));
+    assert!(!claim_border_prompt(&attempted, true)); // shortcut/tray or modal re-entry
+    assert!(!claim_border_prompt(&attempted, false));
 }
 
 fn defer_paint(control: HWND) {
@@ -617,6 +674,7 @@ pub fn run(
         if visible {
             ShowWindow(window, SW_SHOWNORMAL);
             focus_control(first);
+            queue_border_prompt(window);
         }
         let mut message = MSG::default();
         loop {
@@ -764,6 +822,10 @@ unsafe extern "system" fn handle_message(
         return 1;
     }
     if tray::handle(window, message, wp, lp) {
+        return 0;
+    }
+    if message == OFFER_BORDERLESS {
+        offer_border_prompt(window);
         return 0;
     }
     if message == WM_DESTROY {
@@ -2657,6 +2719,7 @@ impl Journal {
                     } else {
                         self.period
                     });
+                    queue_border_prompt(window);
                 }
                 WM_LBUTTONDOWN if GetFocus() == self.setting_buttons[11] => {
                     self.commit_volume(window);
@@ -2966,9 +3029,13 @@ impl Journal {
                                 self.demo || crate::windows::save_background(!self.background)
                             }
                             BORDERLESS => {
-                                self.demo
-                                    || ((self.borderless || crate::windows::request_borderless())
-                                        && crate::windows::save_borderless(!self.borderless))
+                                if !self.demo
+                                    && !self.borderless
+                                    && !crate::windows::request_borderless(window)
+                                {
+                                    return Some(0);
+                                }
+                                self.demo || crate::windows::save_borderless(!self.borderless)
                             }
                             _ => false,
                         };
@@ -2982,14 +3049,7 @@ impl Journal {
                         } else {
                             show_message(
                                 window,
-                                if id == BORDERLESS {
-                                    text(
-                                        "Рамка остаётся. Нужен пакет с разрешением Windows на захват без рамки.",
-                                        "Border remains visible. Requires a package with Windows borderless capture permission.",
-                                    )
-                                } else {
-                                    text("Не удалось сохранить настройку", "Could not save setting")
-                                },
+                                text("Не удалось сохранить настройку", "Could not save setting"),
                                 MB_ICONERROR,
                             );
                         }
@@ -3590,6 +3650,18 @@ fn size(window: HWND) -> (i32, i32) {
     let mut rect = RECT::default();
     unsafe { GetClientRect(window, &mut rect) };
     (dip(rect.right), dip(rect.bottom))
+}
+
+pub(crate) fn show_border_message(window: HWND, message: &str, flags: MESSAGEBOX_STYLE) -> i32 {
+    unsafe {
+        MessageBoxExW(
+            window,
+            wide(message).as_ptr(),
+            w!("Tarkov Stats"),
+            flags,
+            crate::windows::dialog_language(),
+        )
+    }
 }
 
 fn show_message(window: HWND, message: &str, flags: MESSAGEBOX_STYLE) -> i32 {

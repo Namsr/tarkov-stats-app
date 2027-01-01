@@ -19,7 +19,7 @@
 #else
 #define AppName "Tarkov Stats"
 #endif
-#define AppVersion "0.6.2"
+#define AppVersion "0.6.3"
 #define PrivacyNoticeSHA LowerCase(GetSHA256OfFile(AddBackslash(SourcePath) + "..\PRIVACY.md"))
 #ifdef Preview
 #define SettingsKey "Software\TarkovStatsWizardPreview"
@@ -92,8 +92,8 @@ russian.CaptionOCR=Распознавать данные рейда (выжив�
 english.CaptionOCR=Read raid data (survival, kills, statistics)
 russian.Combat=Распознавать имена, оружие и дистанцию
 english.Combat=Read names, weapons and kill distances
-russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. Windows может запросить разрешение скрыть рамку.
-english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. Windows may ask to hide the border.
+russian.Capture=Захват окна игры до 90 секунд после рейда, даже после Alt+Tab. По умолчанию снимки не сохраняются. В конце установки можно выбрать, скрывать ли жёлтую рамку.
+english.Capture=Capture lasts up to 90 seconds after a raid, even after Alt+Tab. Images are not saved by default. You can choose whether to hide the yellow border at the end of Setup.
 russian.ShareNew=Делиться статистикой рейдов и активности
 english.ShareNew=Share raid and activity statistics
 russian.Local=Для общей статистики Tarkov Stats: временный ID установки и ежедневная активность, даже без рейдов.
@@ -143,6 +143,7 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "RaidOCR"; Va
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatOCR"; ValueData: "{code:Choice|1}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "CombatDetails"; ValueData: "{code:Choice|7}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "BackgroundOCR"; ValueData: "{code:Choice|2}"; Flags: uninsdeletevalue; Check: FreshSettings
+Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: none; ValueName: "BorderPromptV1"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "Borderless"; ValueData: "{code:Choice|3}"; Flags: uninsdeletevalue; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "LogsPath"; ValueData: "{code:LogFolder}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
 Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: dword; ValueName: "WatchGame"; ValueData: "{code:WatchValue}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: FreshSettings
@@ -150,7 +151,9 @@ Root: HKCU; Subkey: "{#SettingsKey}"; ValueType: string; ValueName: "Language"; 
 
 [Run]
 Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--initialize-journal"; Flags: waituntilterminated runhidden; Check: FreshSettings
+#ifndef Preview
 Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--request-borderless"; Check: WantBorder; Flags: waituntilterminated skipifsilent
+#endif
 Filename: "{app}\tarkov-stats-app.exe"; Parameters: "--watch-game"; Tasks: watchgame; Flags: nowait runhidden skipifsilent
 Filename: "{app}\tarkov-stats-app.exe"; Description: "{cm:OpenJournal}"; Flags: postinstall nowait skipifsilent
 
